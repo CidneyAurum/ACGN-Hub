@@ -78,6 +78,32 @@ test("an outstanding task action disables repeated writes and submits pause only
   expect(mockNetwork.calls.filter((call) => call.method === "aria2.pause")).toHaveLength(1);
 });
 
+test("a direct download keeps its place in the queue across refreshes and resumes its original job", async ({ page, mockNetwork }) => {
+  const busy = savedTask(12, "占用下载名额", "http");
+  const partial = { ...savedTask(13, "等待续传的文件", "http"), state: "paused" };
+  const status = { totalLength: "1000", completedLength: "200", downloadSpeed: "0", files: [] };
+  mockNetwork.aria2Statuses.set(busy.engineTaskId, { ...status, status: "active" });
+  mockNetwork.aria2Statuses.set(partial.engineTaskId, { ...status, status: "paused" });
+  await page.addInitScript(({ tasks, directory }) => {
+    localStorage.setItem("acgn-hub.download-tasks.v1", JSON.stringify(tasks));
+    localStorage.setItem("acgn-hub.settings.v1", JSON.stringify({ incomingDirectory: directory, maxConcurrentDownloads: 1, autoRenameDownloads: false }));
+  }, { tasks: [busy, partial], directory: busy.directory });
+  await page.goto("/#/downloads");
+  const row = page.locator("article.task-row").filter({ hasText: partial.filename });
+  const refresh = page.getByRole("button", { name: "刷新", exact: true });
+  await row.getByRole("button", { name: "继续", exact: true }).click();
+  await refresh.click();
+  await expect(refresh).toBeEnabled();
+  await expect(row.locator('[data-state="queued"]')).toBeVisible();
+  expect(mockNetwork.calls.filter((call) => call.method === "aria2.unpause")).toHaveLength(0);
+  mockNetwork.aria2Statuses.set(busy.engineTaskId, { ...status, status: "complete", completedLength: "1000" });
+  await refresh.click();
+  await expect(row.locator('[data-state="downloading"]')).toBeVisible();
+  await expect(row).toContainText("200 B / 1000 B");
+  expect(mockNetwork.calls.filter((call) => call.method === "aria2.unpause").map((call) => call.params.at(-1))).toEqual([partial.engineTaskId]);
+  expect(mockNetwork.calls.filter((call) => call.method === "aria2.addUri")).toHaveLength(0);
+});
+
 test("changing the default BT engine explains its scope and keeps an existing task on its original engine", async ({ page, mockNetwork }) => {
   const task = savedTask(10, "原引擎任务样本");
   await page.addInitScript((record) => {

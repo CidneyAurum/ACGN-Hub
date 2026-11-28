@@ -87,6 +87,31 @@ describe("SqliteTaskRepository with an isolated SQLite database", () => {
     await expect(reopened.list()).resolves.toEqual([updated]);
   });
 
+  it("preserves the fresh output marker across reopen and clears it after a new handle is saved", async () => {
+    const repository = new SqliteTaskRepository();
+    await repository.initialize();
+    await repository.insert({ ...task, freshOutputRequired: true });
+    const reopened = new SqliteTaskRepository();
+    await reopened.initialize();
+    await expect(reopened.findById(task.id)).resolves.toMatchObject({ freshOutputRequired: true });
+    await reopened.update({ ...task, engineTaskId: "0123456789abcdef" });
+    expect(await reopened.findById(task.id)).not.toHaveProperty("freshOutputRequired");
+  });
+
+  it("reopens an unanswered aria2 submission with its exact planned output names", async () => {
+    const repository = new SqliteTaskRepository();
+    await repository.initialize();
+    const pending = { id: "0123456789abcdef", filenames: ["原文件.zip", "隔离文件.zip"] };
+    const unconfirmed = { ...task, filename: "隔离文件.zip", pendingAria2: pending, state: "queued" as const };
+    await repository.insert(unconfirmed);
+    const reopened = new SqliteTaskRepository();
+    await reopened.initialize();
+    await expect(reopened.findById(task.id)).resolves.toMatchObject({ filename: "隔离文件.zip", pendingAria2: pending });
+    await expect(reopened.update({ ...unconfirmed, pendingAria2: { ...pending, filenames: ["..\\其它.zip"] } })).rejects.toThrow("记录无效");
+    await reopened.update({ ...unconfirmed, pendingAria2: undefined, engineTaskId: pending.id, state: "downloading" });
+    expect(await reopened.findById(task.id)).not.toHaveProperty("pendingAria2");
+  });
+
   it("adds missing columns while preserving legacy rows without an endpoint", async () => {
     state.db!.exec(`CREATE TABLE download_tasks (
       id TEXT PRIMARY KEY, engine_id TEXT NOT NULL, engine_task_id TEXT, source_url TEXT NOT NULL, protocol TEXT NOT NULL,

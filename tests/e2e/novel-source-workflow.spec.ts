@@ -12,6 +12,66 @@ const volumes = [
 ];
 const authorCredits = [{ name: author, position: "author" }];
 
+test("a volume download reads chapters in parallel and publishes the ordered TXT once", async ({ page }) => {
+  test.skip(process.env.E2E_PREVIEW === "1", "The native write boundary uses the development module route.");
+  const writes: Array<{ content: string; outputPath: string }> = [];
+  await page.exposeFunction("__e2eWriteNovel", (name: string, payload: { content: string; outputPath: string }) => {
+    expect(name).toBe("write_text_file");
+    writes.push(payload);
+  });
+  await page.route(/\/src\/infrastructure\/sources\/lnovel-source-provider\.ts(?:\?.*)?$/, async (route) => {
+    const response = await route.fetch();
+    const source = (await response.text())
+      .replace(/import\s*\{\s*invoke\s*\}\s*from\s*["'][^"']+["'];?/, "const invoke = window.__e2eWriteNovel;")
+      .replace(/import\s*\{\s*isTauriRuntime\s*\}\s*from\s*["'][^"']+["'];?/, "const isTauriRuntime = () => true;");
+    expect(source).toContain("const invoke = window.__e2eWriteNovel;");
+    expect(source).toContain("const isTauriRuntime = () => true;");
+    return route.fulfill({ response, body: source });
+  });
+  await page.addInitScript(() => {
+    localStorage.setItem("acgn-hub.settings.v1", JSON.stringify({ incomingDirectory: "D:\\ACGN-E2E\\Incoming", obsidianEbookDirectory: "D:\\ACGN-E2E\\Books" }));
+  });
+  const firstVolume = volumes[0];
+  const chapterIds = [100, 101, 102];
+  const requests: number[] = [];
+  let releaseFirst!: () => void;
+  const firstChapterGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  await page.route(`${baseUrl}/api/bili/**`, async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    let data: unknown;
+    if (path === "/api/bili/novels") data = [{ nid: 88, name: title, authors: authorCredits }];
+    else if (path === "/api/bili/novel/88") data = { nid: 88, name: title, volumes: [firstVolume] };
+    else if (path.endsWith(`/vol/${firstVolume.vid}`)) data = { nid: 88, vid: firstVolume.vid, name: firstVolume.title,
+      chapters: chapterIds.map((cid) => ({ nid: 88, vid: firstVolume.vid, cid, title: `章节 ${cid}` })) };
+    else {
+      const cid = Number(path.match(/\/chapter\/(\d+)$/)?.[1]);
+      expect(chapterIds).toContain(cid);
+      requests.push(cid);
+      if (cid === 100) await firstChapterGate;
+      data = { nid: 88, vid: firstVolume.vid, cid, title: `章节 ${cid}`, content: `<p>固定正文 ${cid}</p>` };
+    }
+    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ ok: true, data }) });
+  });
+
+  try {
+    await page.goto("/#/resources?type=novel&provider=lnovel");
+    await page.getByRole("searchbox").fill(title);
+    await page.getByRole("button", { name: "启用此来源并搜索", exact: true }).click();
+    await page.getByRole("button", { name: "选择作品并查看资源", exact: true }).click();
+    await page.getByRole("region", { name: "作品资源", exact: true }).getByRole("button", { name: /下载本卷/ }).click();
+    await expect.poll(() => [...requests].sort()).toEqual(chapterIds);
+    expect(writes).toHaveLength(0);
+    releaseFirst();
+    await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("acgn-hub.local-download-tasks.v1") ?? "[]")))
+      .toMatchObject([{ kind: "novel", stage: "completed", completedUnits: 3, totalUnits: 3 }]);
+    expect(writes).toHaveLength(1);
+    expect(writes[0].outputPath).toMatch(/^D:\\ACGN-E2E\\Books\\.*\.txt$/);
+    expect([...writes[0].content.matchAll(/固定正文 (\d+)/g)].map((match) => Number(match[1]))).toEqual(chapterIds);
+  } finally {
+    releaseFirst();
+  }
+});
+
 test("LNovel opens distinct volumes of the selected work and restores them after reload", async ({ page }) => {
   const searchKeyword = author;
   const calls: string[] = [];

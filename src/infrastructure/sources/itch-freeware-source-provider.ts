@@ -16,7 +16,9 @@ const BASE = "https://itch.io";
 const MAX_TEXT = 3 * 1024 * 1024;
 interface CatalogueEntry {
   id: string; page: string; gameId: number; title: string; aliases: string[]; author: string;
-  vndbId: string; fallbackLanguages: string[]; filePattern: RegExp; labelArchive?: "zip";
+  vndbId?: string; fallbackLanguages: string[]; filePattern: RegExp;
+  labelArchive?: "zip" | ((uploadId: string, name: string, platforms: string[]) => "zip" | "apk" | undefined);
+  versionFromName?: RegExp; contentNote?: string; htmlGame?: true; shortStory?: true;
 }
 /** Audited, author-owned complete freeware only. This is not a site-wide search.
  * Current pages/files are fetched again; paid extras never enter the catalogue. */
@@ -30,6 +32,28 @@ const CATALOGUE: readonly CatalogueEntry[] = [
   { id: "zephyo/missed-message", page: "https://zephyo.itch.io/missed-message", gameId: 415035,
     title: "missed messages.", aliases: ["missed messages", "missed message"], author: "angela he", vndbId: "v25774",
     fallbackLanguages: ["en"], filePattern: /^missedmessages(?:Windows|Linux)?\.zip$/i },
+  { id: "izumi-games/cyber-obsession", page: "https://izumi-games.itch.io/cyber-obsession", gameId: 4014918,
+    title: "Cyber Obsession", aliases: ["CyberObsession"], author: "Izumi Games",
+    fallbackLanguages: ["en", "zh-Hans", "zh-Hant", "pt-br", "fr", "ru"],
+    filePattern: /^CyberObsession-\d+(?:\.\d+){1,3}-(?:(?:pc|mac)\.zip|release\.apk)$/i,
+    versionFromName: /^CyberObsession-(\d+(?:\.\d+){1,3})-/i,
+    contentNote: "作者提示含成熟及敏感题材、闪烁和惊吓效果。" },
+  { id: "yorubox/mistbound", page: "https://yorubox.itch.io/mistbound", gameId: 4778481,
+    title: "Mistbound", aliases: [], author: "YoruBox", htmlGame: true, shortStory: true,
+    fallbackLanguages: ["en", "zh", "zh-Hant"], filePattern: /^Mistbound-\d+(?:\.\d+){1,3}-(?:pc|mac)\.zip$/i,
+    versionFromName: /^Mistbound-(\d+(?:\.\d+){1,3})-/i,
+    contentNote: "作者预计阅读约 5–10 分钟，含轻度恐怖题材。" },
+  { id: "konayachi/the-ice-cream-culprit", page: "https://konayachi.itch.io/the-ice-cream-culprit", gameId: 2825774,
+    title: "The Ice Cream Culprit", aliases: ["冰淇淋嫌疑犯"], author: "Konayachi",
+    fallbackLanguages: ["en", "zh-Hans"], htmlGame: true, shortStory: true,
+    labelArchive: (id, name, platforms) => {
+      if (id === "17295655" && name.endsWith("(Android)") && platforms.join(",") === "and") return "apk";
+      if (id === "17295654" && name.endsWith("(Windows & Linux)") && platforms.join(",") === "win,lin") return "zip";
+      if (id === "17295656" && name.endsWith("(Mac)") && platforms.join(",") === "mac") return "zip";
+    },
+    filePattern: /^The Ice Cream Culprit v1\.4\.13i \((?:Windows & Linux|Mac|Android)\)$/i,
+    versionFromName: /\bv(\d+(?:\.\d+){1,3}[a-z]?)\b/i,
+    contentNote: "作者标注四个结局、约 5–15 分钟，并声明未使用生成式 AI。" },
 ];
 
 interface HtmlNode { tag: string; attributes: Record<string, string>; children: HtmlNode[]; text: string; order?: Array<string | HtmlNode> }
@@ -42,7 +66,7 @@ const htmlParser = new XMLParser({ preserveOrder: true, ignoreAttributes: false,
   stopNodes: ["*.script", "*.style"], trimValues: false, parseTagValue: false });
 const viewSchema = z.object({ generate_download_url: z.string().url(), game: z.object({ id: z.number().int().positive(), slug: z.string(), min_price: z.number(), actual_price: z.number() }) });
 const issuedSchema = z.object({ url: z.string().min(1).max(16_384), external: z.boolean().optional() });
-const LANGUAGE_LABELS: Record<string, string> = { "zh-Hans": "简体中文", "zh-Hant": "繁体中文", zh: "中文", en: "英文", ja: "日文", ko: "韩文", fr: "法文", de: "德文", es: "西班牙文", "es-419": "拉丁美洲西班牙文", ru: "俄文", pt: "葡萄牙文", "pt-br": "巴西葡萄牙文", id: "印尼文", pl: "波兰文", vi: "越南文", cs: "捷克文", fa: "波斯文" };
+const LANGUAGE_LABELS: Record<string, string> = { "zh-Hans": "简体中文", "zh-Hant": "繁体中文", zh: "中文", en: "英文", ja: "日文", ko: "韩文", fr: "法文", de: "德文", es: "西班牙文", "es-419": "拉丁美洲西班牙文", ru: "俄文", uk: "乌克兰文", pt: "葡萄牙文", "pt-br": "巴西葡萄牙文", id: "印尼文", pl: "波兰文", vi: "越南文", cs: "捷克文", fa: "波斯文" };
 const PLATFORM_LABELS: Record<string, string> = { win: "Windows", lin: "Linux", mac: "macOS", and: "Android" };
 
 export class ItchFreewareSourceProvider implements SourceProvider {
@@ -69,7 +93,7 @@ export class ItchFreewareSourceProvider implements SourceProvider {
     const explicit = entryForInput(query.keyword);
     const terms = sourceSearchTerms(query.keyword, query.aliases, 4);
     const entries = explicit ? [explicit] : CATALOGUE.filter((entry) => matchesGalgameTitle(terms,
-      [entry.title, ...entry.aliases, entry.vndbId]));
+      [entry.title, ...entry.aliases, ...(entry.vndbId ? [entry.vndbId] : [])]));
     const results = await Promise.allSettled(entries.map(async (entry) => this.toSearchResult(await this.loadGame(entry))));
     throwIfAborted(this.signal);
     const successes = results.filter((result) => result.status === "fulfilled");
@@ -80,26 +104,28 @@ export class ItchFreewareSourceProvider implements SourceProvider {
   async listResources(sourceItemId: string): Promise<ResourceItem[]> {
     const entry = entryById(sourceItemId);
     const { game, uploads } = await this.freeDownloads(entry);
+    const resourceTypeLabel = entry.shortStory ? "完整短篇" : "完整游戏";
     return uploads.map((upload) => {
       const languageLabels = game.languages.map((lang) => LANGUAGE_LABELS[lang] ?? lang);
       const platformLabels = upload.platforms.map((platform) => PLATFORM_LABELS[platform] ?? platform);
       const originalUrl = `${entry.page}?acgn_upload=${upload.id}`;
       const filename = friendlyFilename(game, upload);
       return { id: `itch_freeware:${entry.id}:${upload.id}`, sourceId: this.id, sourceItemId: entry.id,
-        title: `${game.title} · 完整游戏 · ${platformLabels.join(" / ") || "平台待确认"}${upload.version ? ` · ${upload.version}` : ""}`,
+        title: `${game.title} · ${resourceTypeLabel} · ${platformLabels.join(" / ") || "平台待确认"}${upload.version ? ` · ${upload.version}` : ""}`,
         protocol: "http", targetUrl: originalUrl, format: upload.format.toUpperCase(),
         ...(languageLabels.length ? { language: languageLabels.join(" / ") } : {}),
-        metadata: { downloadMode: "direct_file", needsFreshDownloadTarget: true, resourceType: "game", resourceTypeLabel: "完整游戏",
+        metadata: { downloadMode: "direct_file", needsFreshDownloadTarget: true, resourceType: "game", resourceTypeLabel,
           resourceLabel: "作者官方免费发行", official: true, freeware: true, curatedCatalogue: true, catalogueSize: CATALOGUE.length,
           sourceUrl: entry.page, itchGamePage: entry.page, itchCatalogueId: entry.id, itchGameId: entry.gameId, itchUploadId: upload.id,
-          vndbId: entry.vndbId, originalFileName: upload.name, downloadFileName: filename,
+          ...(entry.vndbId ? { vndbId: entry.vndbId } : {}), originalFileName: upload.name, downloadFileName: filename,
           languages: game.languages, languageLabels, platforms: upload.platforms, platformLabels,
           ...(upload.sizeLabel ? { size: upload.sizeLabel + "（来源约数）", sizeLabel: upload.sizeLabel } : {}),
           ...(upload.version ? { version: upload.version } : {}),
-          searchTerms: ["官方", "免费", "完整游戏", ...languageLabels, ...(game.languages.some((lang) => lang.startsWith("zh")) ? ["中文"] : []),
+          searchTerms: ["官方", "免费", resourceTypeLabel, ...languageLabels, ...(game.languages.some((lang) => lang.startsWith("zh")) ? ["中文"] : []),
             ...platformLabels, ...(upload.platforms.includes("and") ? ["安卓"] : []), ...entry.aliases],
           warnings: ["这是作者授权免费发行的精选作品目录，不是 itch.io 全站搜索；不会将画集、付费附加包、试玩或补丁当作完整游戏。",
-            "文件地址由源站在实际下载时签发；下载完成后需自行解压或安装，应用不会运行游戏。", "语言以作者作品页标注为准，未启动游戏逐句核验。"] },
+            "文件地址由源站在实际下载时签发；下载完成后需自行解压或安装，应用不会运行游戏。", "语言以作者作品页标注为准，未启动游戏逐句核验。",
+            ...(entry.contentNote ? [entry.contentNote] : [])] },
         createdAt: new Date().toISOString() } satisfies ResourceItem;
     });
   }
@@ -128,7 +154,7 @@ export class ItchFreewareSourceProvider implements SourceProvider {
 
   private async loadGame(entry: CatalogueEntry): Promise<GamePage> {
     const body = await this.request(entry.page);
-    const view = readViewOptions(body);
+    const view = readViewOptions(body, entry.htmlGame === true);
     if (view.game.id !== entry.gameId || view.game.slug !== new URL(entry.page).pathname.slice(1) || view.generate_download_url !== `${entry.page}/download_url`) {
       throw new Error("itch.io 作者页面的作品身份发生变化，请在原站核对");
     }
@@ -149,8 +175,8 @@ export class ItchFreewareSourceProvider implements SourceProvider {
       aliases: [game.entry.title, ...game.entry.aliases],
       ...(game.coverUrl ? { coverUrl: game.coverUrl } : {}),
       raw: { sourceUrl: game.entry.page, description: game.description, originalTitle: game.entry.aliases[0] ?? game.entry.title,
-        authors: [game.entry.author], editionLabel: "作者官方免费完整游戏", languages: game.languages, curatedCatalogue: true,
-        warnings: ["精选作者官方免费作品，不是 itch.io 全站搜索；作品数量有限。"] } };
+        authors: [game.entry.author], editionLabel: game.entry.shortStory ? "作者官方免费完整短篇" : "作者官方免费完整游戏", languages: game.languages, curatedCatalogue: true,
+        warnings: ["精选作者官方免费作品，不是 itch.io 全站搜索；作品数量有限。", ...(game.entry.contentNote ? [game.entry.contentNote] : [])] } };
   }
 
   private async freeDownloads(entry: CatalogueEntry): Promise<FreeDownloads> {
@@ -202,13 +228,14 @@ function entryById(id: string): CatalogueEntry {
 }
 function entryForInput(input: string): CatalogueEntry | undefined {
   const value = input.trim();
-  const entry = CATALOGUE.find((item) => item.id === value || item.vndbId.toLowerCase() === value.toLowerCase());
+  const entry = CATALOGUE.find((item) => item.id === value || item.vndbId?.toLowerCase() === value.toLowerCase());
   if (entry) return entry;
   try { const url = new URL(value); if (url.username || url.password) return; return CATALOGUE.find((item) => url.origin + url.pathname.replace(/\/$/, "") === item.page); } catch { return; }
 }
-function readViewOptions(body: string): z.infer<typeof viewSchema> {
+function readViewOptions(body: string, htmlGame: boolean): z.infer<typeof viewSchema> {
   // The published init call contains JSON. Parse data only; never evaluate JS.
-  const raw = /\binit_ViewGame\([^,]+,\s*(\{[\s\S]*?\})\);/.exec(body)?.[1];
+  const pattern = htmlGame ? /\binit_ViewHtmlGame\([^,]+,\s*(\{[\s\S]*?\})\);/ : /\binit_ViewGame\([^,]+,\s*(\{[\s\S]*?\})\);/;
+  const raw = pattern.exec(body)?.[1];
   const parsed = viewSchema.safeParse(raw ? parseJson(raw) : undefined);
   if (!parsed.success) throw new Error("itch.io 作者公开目录格式发生变化，请在原站确认");
   return parsed.data;
@@ -272,20 +299,24 @@ function readUploads(root: HtmlNode, entry: CatalogueEntry): Upload[] {
     const platforms = [/(?:^|\s)icon-windows8(?:\s|$)/.test(classes) ? "win" : "", /(?:^|\s)icon-tux(?:\s|$)/.test(classes) ? "lin" : "",
       /(?:^|\s)icon-apple(?:\s|$)/.test(classes) ? "mac" : "", /(?:^|\s)icon-android(?:\s|$)/.test(classes) ? "and" : ""].filter(Boolean);
     if (!platforms.length) continue;
-    const format = name.match(/\.(zip|apk)$/i)?.[1].toLowerCase() ?? entry.labelArchive;
+    const id = button.attributes["data-upload_id"];
+    const format = name.match(/\.(zip|apk)$/i)?.[1].toLowerCase()
+      ?? (typeof entry.labelArchive === "function" ? entry.labelArchive(id, name, platforms) : entry.labelArchive);
     if (!format) continue;
     const size = nodes.find((node) => hasClass(node, "file_size"));
     const sizeLabel = size ? content(size).replace(/\s+/g, " ").trim() : undefined;
-    const versionText = content(card).match(/\bVersion\s+(\d+(?:\.\d+)*(?:[-\w.]*)?)/i)?.[1] ?? name.match(/\(v(\d+(?:\.\d+)*)\)/i)?.[1];
-    items.set(button.attributes["data-upload_id"], { id: button.attributes["data-upload_id"], name, platforms, format,
+    const versionText = entry.versionFromName?.exec(name)?.[1] ?? content(card).match(/\bVersion\s+(\d+(?:\.\d+)*(?:[-\w.]*)?)/i)?.[1] ?? name.match(/\(v(\d+(?:\.\d+)*)\)/i)?.[1];
+    items.set(id, { id, name, platforms, format,
       ...(sizeLabel && /^\d+(?:\.\d+)?\s*[KMGT]?I?B$/i.test(sizeLabel) ? { sizeLabel } : {}), ...(versionText ? { version: versionText } : {}) });
     if (items.size >= 20) break;
   }
   return [...items.values()].sort((a, b) => Number(b.platforms.includes("win")) - Number(a.platforms.includes("win")));
 }
 function friendlyFilename(game: GamePage, upload: Upload): string {
-  const chinese = game.languages.some((lang) => lang.startsWith("zh"));
-  const language = chinese ? game.languages.includes("zh-Hans") && game.languages.includes("zh-Hant") ? "简繁中文" : game.languages.includes("zh-Hant") ? "繁体中文" : "中文" : game.languages.includes("en") ? "英文" : "语言待确认";
+  const simplified = game.languages.includes("zh-Hans");
+  const traditional = game.languages.includes("zh-Hant");
+  const language = simplified && traditional ? "简繁中文" : simplified ? "简体中文" : traditional ? "繁体中文"
+    : game.languages.some((lang) => lang.startsWith("zh")) ? "中文" : game.languages.includes("en") ? "英文" : "语言待确认";
   return sanitizeFileName(`${game.title} - ${language} - ${upload.platforms.map((p) => PLATFORM_LABELS[p] ?? p).join("-")}${upload.version ? ` - v${upload.version}` : ""}.${upload.format}`);
 }
 function safeCoverUrl(value?: string): string | undefined {

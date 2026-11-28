@@ -3,12 +3,15 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import MediaPoster from "@/components/MediaPoster.vue";
 import SourceGuide from "@/components/SourceGuide.vue";
-import { searchSourceCandidates, type SourceCandidate, type SourceFailure } from "@/application/resource-discovery";
+import { searchSourceCandidates, type SourceCandidate, type SourceFailure, type SourceSearchProgress } from "@/application/resource-discovery";
 import { filterSourcesForPlatform, getSourcePriority, sourcePlatformUnavailableReason, sourceSupportsType } from "@/infrastructure/sources/source-catalog";
 import { useSourceConfigStore } from "@/stores/source-config";
 import { useMediaLibraryStore } from "@/stores/media-library";
 import { useSearchSessionStore } from "@/stores/search-session";
 import type { Media, MediaType } from "@/domain/media";
+import type { SourceConfig } from "@/domain/source";
+import type { SourceProvider } from "@/application/source-ports";
+import { createSourceProvider } from "@/infrastructure/sources/create-source-provider";
 import { isAndroidRuntime, isTauriRuntime } from "@/shared/runtime";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { DEFAULT_RESOURCE_SOURCE_CONFIGS } from "@/infrastructure/sources/default-sources";
@@ -27,12 +30,37 @@ const searched = ref(false);
 const error = ref("");
 const candidates = ref<SourceCandidate[]>([]);
 const failures = ref<SourceFailure[]>([]);
+const nextPages = ref(new Map<string, { config: SourceConfig; page: number; error?: string }>());
+const loadingPageSourceId = ref("");
 const searchedSourceNames = ref<string[]>([]);
 const completedSourceCount = ref(0);
 const searchCancelled = ref(false);
 let requestGeneration = 0;
 let selectionToken = 0;
 let sourceInitializationFinished = false;
+// Keep per-query adapter observations (such as upstream page size) across
+// "load more" and same-page retry; a new query gets fresh adapter instances.
+const searchProviders = new Map<string, { identity: string; provider: SourceProvider }>();
+// Operational fields identify a query. Renaming a source or recording health
+// must not discard its results, while disable/edit/re-enable cannot revive an
+// in-flight response from the previous configuration.
+const querySources = new Map<string, string>();
+function sourceIdentity(config: SourceConfig): string {
+  return JSON.stringify([config.id, config.type, config.url, config.token ?? "", config.enabled]);
+}
+function searchProvider(config: SourceConfig): SourceProvider {
+  const identity = sourceIdentity(config);
+  let cached = searchProviders.get(config.id);
+  if (!cached || cached.identity !== identity) {
+    cached = { identity, provider: createSourceProvider(config) };
+    searchProviders.set(config.id, cached);
+  }
+  return cached.provider;
+}
+function currentQuerySource(config: SourceConfig): boolean {
+  const identity = sourceIdentity(config);
+  return querySources.get(config.id) === identity && enabledSources.value.some((source) => source.id === config.id && sourceIdentity(source) === identity);
+}
 interface SearchContext { type: MediaType; keyword: string; sourceId: string }
 const resultContext = ref<SearchContext>();
 const types: Array<{ value: MediaType; label: string }> = [
@@ -40,7 +68,7 @@ const types: Array<{ value: MediaType; label: string }> = [
   { value: "novel", label: "小说" }, { value: "visual_novel", label: "Galgame" },
 ];
 const categorySources = computed(() => [...sources.configs, ...DEFAULT_RESOURCE_SOURCE_CONFIGS.filter((preset) =>
-  (preset.type === "vndb_release" || sourceSupportsType(preset, "visual_novel") && preset.type !== "rss" || ["lnovel", "wenku8_epub"].includes(preset.type)) &&
+  (preset.type === "vndb_release" || sourceSupportsType(preset, "visual_novel") && preset.type !== "rss" || ["lnovel", "wenku8_epub", "author_novel"].includes(preset.type)) &&
   !sources.configs.some((config) => config.id === preset.id || config.type === preset.type && config.url.replace(/\/+$/, "") === preset.url.replace(/\/+$/, "")))].filter((config) => sourceSupportsType(config, type.value))
   .sort((left, right) => Number(right.enabled) - Number(left.enabled) || getSourcePriority(left, type.value) - getSourcePriority(right, type.value)));
 const compatibleSources = computed(() => filterSourcesForPlatform(categorySources.value));
@@ -74,17 +102,21 @@ onMounted(async () => {
   sourceInitializationFinished = true;
   chooseDefaultSource();
 });
-onUnmounted(() => { requestGeneration += 1; });
+onUnmounted(() => { requestGeneration += 1; searchProviders.clear(); querySources.clear(); });
 function invalidateSearch(): void {
   selectionToken += 1;
   requestGeneration += 1; loading.value = false; searched.value = false;
   candidates.value = []; failures.value = []; error.value = ""; selecting.value = ""; searchedSourceNames.value = [];
   completedSourceCount.value = 0; searchCancelled.value = false;
+  nextPages.value.clear(); loadingPageSourceId.value = "";
+  searchProviders.clear();
+  querySources.clear();
   resultContext.value = undefined;
 }
 function cancelSearch(): void {
   requestGeneration += 1;
   loading.value = false;
+  loadingPageSourceId.value = "";
   searchCancelled.value = true;
 }
 watch(type, () => { invalidateSearch(); chooseDefaultSource(); });
@@ -121,9 +153,28 @@ async function rememberRoute(): Promise<void> {
   const sourceId = searchingAll.value ? "all" : selectedSource.value?.id;
   await router.replace({ query: { ...route.query, type: type.value, q: keyword.value.trim(), provider, sourceId } });
 }
-watch(() => sources.configs, () => {
-  if (sourceInitializationFinished) chooseDefaultSource();
-});
+watch(() => JSON.stringify(sources.configs.map(sourceIdentity).sort()), () => {
+  if (!sourceInitializationFinished) return;
+  reconcileQuerySources();
+  chooseDefaultSource();
+}, { flush: "sync" });
+function reconcileQuerySources(): void {
+  const stale = new Set([...querySources.keys()].filter((id) => {
+    const current = enabledSources.value.find((source) => source.id === id);
+    return !current || sourceIdentity(current) !== querySources.get(id);
+  }));
+  if (!stale.size) return;
+  if (!searchingAll.value || stale.size === querySources.size) {
+    invalidateSearch(); error.value = "来源配置已更改，请重新搜索。"; return;
+  }
+  const selected = candidates.value.find((choice) => candidateKey(choice) === selecting.value);
+  if (selected && stale.has(selected.config.id)) { selectionToken++; selecting.value = ""; }
+  for (const id of stale) { querySources.delete(id); searchProviders.delete(id); nextPages.value.delete(id); }
+  candidates.value = candidates.value.filter((choice) => !stale.has(choice.config.id));
+  failures.value = failures.value.filter((failure) => !stale.has(failure.config.id));
+  if (stale.has(loadingPageSourceId.value)) loadingPageSourceId.value = "";
+  error.value = "部分来源配置已更改，相关旧结果已移除；可重新搜索读取最新配置。";
+}
 function chooseDefaultSource(): void {
   const requestedSourceId = typeof route.query.sourceId === "string" ? route.query.sourceId : undefined;
   if (requestedSourceId === "all") { selectedSourceId.value = "all"; return; }
@@ -138,7 +189,7 @@ function chooseDefaultSource(): void {
 }
 
 async function search(): Promise<void> {
-  if (loading.value || selecting.value) return;
+  if (loading.value || loadingPageSourceId.value || selecting.value) return;
   error.value = "";
   if (!keyword.value.trim()) { error.value = "输入作品名称，也可以输入此来源支持的作品 ID 或链接。"; return; }
   const source = selectedSource.value;
@@ -157,6 +208,9 @@ async function search(): Promise<void> {
   const generation = ++requestGeneration;
   let resultsLocated = false;
   loading.value = true; searched.value = true; candidates.value = []; failures.value = [];
+  nextPages.value.clear();
+  searchProviders.clear();
+  querySources.clear();
   resultContext.value = submitted;
   completedSourceCount.value = 0; searchCancelled.value = false;
   try {
@@ -167,13 +221,16 @@ async function search(): Promise<void> {
     }
     if (generation !== requestGeneration) return;
     const searchSources = allSources ? [...enabledSources.value] : enabled ? [enabled] : [];
+    for (const config of searchSources) querySources.set(config.id, sourceIdentity(config));
     searchedSourceNames.value = searchSources.map((config) => config.name);
     const result = await searchSourceCandidates({ keyword: requestedKeyword, mediaType: requestedType, sources: searchSources,
       onSourceResult: (progress) => {
         if (generation !== requestGeneration) return;
         completedSourceCount.value = progress.completed;
+        if (!currentQuerySource(progress.config)) return;
         candidates.value = [...candidates.value, ...progress.candidates].sort((left, right) => right.score - left.score);
         if (progress.failure) failures.value = [...failures.value, progress.failure];
+        updateNextPage(progress);
         if (isAndroidRuntime() && candidates.value.length && !resultsLocated) {
           resultsLocated = true;
           void nextTick(() => {
@@ -181,17 +238,61 @@ async function search(): Promise<void> {
           });
         }
       },
-    });
+    }, searchProvider);
     if (generation !== requestGeneration) return;
-    candidates.value = [...result.candidates].sort((left, right) => right.score - left.score); failures.value = result.failures;
+    candidates.value = result.candidates.filter((choice) => currentQuerySource(choice.config)).sort((left, right) => right.score - left.score);
+    failures.value = result.failures.filter((failure) => currentQuerySource(failure.config));
   } catch (cause) { if (generation === requestGeneration) error.value = cause instanceof Error ? cause.message : "来源暂时不可用，请换一个来源重试"; }
   finally { if (generation === requestGeneration) loading.value = false; }
+}
+
+function updateNextPage(progress: SourceSearchProgress): void {
+  const id = progress.config.id;
+  if (progress.failure) nextPages.value.set(id, { config: progress.config, page: progress.page, error: progress.failure.message });
+  else if (progress.hasMore) nextPages.value.set(id, { config: progress.config, page: progress.page + 1 });
+  else nextPages.value.delete(id);
+}
+
+async function loadMore(config: SourceConfig): Promise<void> {
+  const context = resultContext.value;
+  const next = nextPages.value.get(config.id);
+  if (!context || !matchesSearchContext(context) || !next || loadingPageSourceId.value || loading.value || selecting.value) return;
+  const currentSource = enabledSources.value.find((item) => item.id === config.id && sourceIdentity(item) === sourceIdentity(config));
+  if (!currentSource || !currentQuerySource(config)) { nextPages.value.delete(config.id); error.value = "来源配置已更改，请重新搜索。"; return; }
+  const generation = requestGeneration;
+  loadingPageSourceId.value = config.id;
+  searchCancelled.value = false;
+  nextPages.value.set(config.id, { config, page: next.page });
+  try {
+    await searchSourceCandidates({ keyword: context.keyword, mediaType: context.type, sources: [currentSource], page: next.page,
+      onSourceResult(progress) {
+        if (generation !== requestGeneration || !matchesSearchContext(context)) return;
+        if (!currentQuerySource(config)) {
+          nextPages.value.delete(config.id); error.value = "来源配置已更改，请重新搜索。"; return;
+        }
+        updateNextPage(progress);
+        if (!progress.failure) failures.value = failures.value.filter((failure) => failure.config.id !== config.id);
+        else failures.value = failures.value.map((failure) => failure.config.id === config.id ? progress.failure! : failure);
+        const keys = new Set(candidates.value.map(candidateKey));
+        const additions = progress.candidates.filter((choice) => {
+          const key = candidateKey(choice);
+          if (keys.has(key)) return false;
+          keys.add(key); return true;
+        });
+        candidates.value = [...candidates.value, ...additions];
+      },
+    }, searchProvider);
+  } catch (cause) {
+    if (generation === requestGeneration && currentQuerySource(config)) nextPages.value.set(config.id, { config, page: next.page,
+      error: cause instanceof Error ? cause.message : "暂时无法读取此页" });
+  } finally { if (generation === requestGeneration && loadingPageSourceId.value === config.id) loadingPageSourceId.value = ""; }
 }
 
 async function selectWork(choice: SourceCandidate): Promise<void> {
   const context = resultContext.value;
   if (selecting.value || !context || !matchesSearchContext(context) || !candidates.value.some((current) => current === choice)) return;
   const { candidate, config, provider } = choice;
+  if (!currentQuerySource(config)) { error.value = "此来源的配置已更改，原结果已失效，请重新搜索。"; return; }
   const generation = requestGeneration;
   const selectedType = context.type;
   const selectedKeyword = context.keyword;
@@ -217,7 +318,7 @@ async function selectWork(choice: SourceCandidate): Promise<void> {
       media.metadata.sourceSaveError = cause instanceof Error ? cause.message : "作品尚未保存，当前会话仍可查看来源章节";
       session.remember([{ media, score: choice.score, reason: "exact" }]);
     }
-    if (generation !== requestGeneration || !matchesSearchContext(context)) return;
+    if (generation !== requestGeneration || !matchesSearchContext(context) || !currentQuerySource(config)) return;
     await router.push("/media/" + encodeURIComponent(media.id));
   } finally {
     if (ownedSelection === selectionToken) selecting.value = "";
@@ -239,8 +340,8 @@ function candidateKey(choice: SourceCandidate): string { return `${choice.config
     <form @submit.prevent="search">
       <label class="resource-keyword"><span>作品名称 / 来源作品 ID</span><input v-model="keyword" type="search" placeholder="例如：葬送的芙莉莲、我想成为影之强者" autocomplete="off" /></label>
       <label class="resource-source"><span>检索来源</span><select v-model="selectedSourceId"><option value="all">全部已启用来源（{{ enabledSources.length }}）</option><option v-if="!compatibleSources.length" value="">暂无适用来源</option><option v-for="source in compatibleSources" :key="source.id" :value="source.id">{{ source.name }}{{ source.enabled ? '' : ' · 未启用' }}</option></select></label>
-      <button class="primary-button" :disabled="loading || sources.loading" type="submit">{{ loading ? '正在检索…' : selectedSource && !selectedSource.enabled ? '启用此来源并搜索' : '搜索来源' }}</button>
-      <button v-if="loading" class="ghost-button" type="button" @click="cancelSearch">停止等待</button>
+      <button class="primary-button" :disabled="loading || !!loadingPageSourceId || sources.loading" type="submit">{{ loading ? '正在检索…' : selectedSource && !selectedSource.enabled ? '启用此来源并搜索' : '搜索来源' }}</button>
+      <button v-if="loading || loadingPageSourceId" class="ghost-button" type="button" @click="cancelSearch">停止等待</button>
     </form>
     <SourceGuide v-if="selectedSource" :config="selectedSource" compact />
     <p v-for="source in unavailableSources" :key="source.id" class="resource-source-note">{{ sourcePlatformUnavailableReason(source) }}</p>
@@ -252,7 +353,7 @@ function candidateKey(choice: SourceCandidate): string { return `${choice.config
     <p v-for="failure in failures" :key="failure.config.id" class="error-message" role="alert">{{ failure.config.name }}：{{ failure.message }}</p>
   </section>
   <section v-if="loading && !candidates.length" class="resource-state" role="status"><span class="loading-spinner"></span><h2>正在读取来源目录</h2><p>只查询作品列表；确认作品后才会加载章节。</p></section>
-  <section v-else-if="searched && !candidates.length && !failures.length && !error" class="resource-state"><h2>{{ searchingAll ? '已启用来源中没有找到对应作品' : '这个来源没有找到对应作品' }}</h2><p>试试中文系列名、原名或更短的关键词，也可以换一个来源。</p></section>
+  <section v-else-if="searched && !candidates.length && !nextPages.size && !failures.length && !error" class="resource-state"><h2>{{ searchingAll ? '已启用来源中没有找到对应作品' : '这个来源没有找到对应作品' }}</h2><p>试试中文系列名、原名或更短的关键词，也可以换一个来源。</p></section>
   <section v-else-if="!searched" class="resource-state"><span class="resource-state-symbol">✦</span><h2>不必先找到元数据条目</h2><p>小说、漫画和动画都可以直接查来源。选择原作，避免把同人、番外或另一季当成目标作品。</p></section>
   <section v-if="candidates.length" aria-label="来源作品候选">
     <div class="resource-result-heading"><h2>确认你要的作品</h2><span>{{ candidates.length }} 个候选 · 选择后加入作品库并查看资源</span></div>
@@ -263,10 +364,19 @@ function candidateKey(choice: SourceCandidate): string { return `${choice.config
       </article>
     </div>
   </section>
+  <div v-if="nextPages.size" class="resource-more-actions">
+    <div v-for="[, next] in nextPages" :key="next.config.id">
+      <button class="ghost-button" type="button" :disabled="loading || !!loadingPageSourceId || !!selecting" @click="loadMore(next.config)">
+        {{ next.config.name }} · {{ loadingPageSourceId === next.config.id ? '正在加载…' : next.error ? `重试第 ${next.page} 页` : '加载更多作品' }}
+      </button>
+      <p v-if="next.error && !failures.some((failure) => failure.config.id === next.config.id)" class="error-message" role="alert">{{ next.error }}</p>
+    </div>
+  </div>
 </template>
 
 <style scoped>
 .resource-result-heading{scroll-margin-top:110px}
+.resource-more-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:12px;margin:22px 0}.resource-more-actions button{min-height:40px}
 .resource-search-sources{font-size:11px;line-height:1.9;color:#846698;margin:17px 0 0}.resource-search-sources>span{color:#a18caf}
 .resource-page-intro{display:flex;align-items:center;justify-content:space-between;gap:24px;margin-bottom:28px}.resource-kicker{font-size:11px;letter-spacing:1.8px;color:#a47db8;margin:0 0 10px}.resource-page-intro h1{font-size:29px;color:#4f3e65;margin:0 0 9px;letter-spacing:-.7px}.resource-page-intro p:last-child{color:#96869f;font-size:13px;margin:0}.resource-search-panel{border:1px solid #ecdfef;border-radius:16px;background:linear-gradient(120deg,#fffafd,#faf8ff);padding:23px 25px;margin-bottom:25px}.resource-type-tabs{display:flex;gap:9px;margin-bottom:22px}.resource-type-tabs button{border:1px solid transparent;background:transparent;border-radius:7px;padding:8px 19px;color:#9c8aa6;cursor:pointer}.resource-type-tabs button.active{background:#ede4f5;color:#8d60aa;border-color:#e3d4ed}.resource-search-panel form{display:flex;align-items:flex-end;gap:13px}.resource-search-panel label{display:flex;flex-direction:column;gap:9px}.resource-search-panel label>span{font-size:11px;color:#8e7c9b}.resource-keyword{flex:1;min-width:0}.resource-source{width:230px}.resource-search-panel input,.resource-search-panel select{width:100%;box-sizing:border-box;background:#fff;border:1px solid #e4dcea;border-radius:8px;padding:12px;font-size:13px;color:#645070}.resource-search-panel .primary-button{white-space:nowrap;min-height:42px}.resource-source-note{font-size:11px;line-height:1.8;color:#a38bae;margin:16px 0 0}.resource-state{padding:60px 20px;text-align:center;color:#ad9cb6}.resource-state h2{font-size:17px;font-weight:500;margin-top:16px;color:#8b739c}.resource-state p{font-size:12px;line-height:1.8}.resource-state-symbol{font-size:38px;color:#d2bbdf}.resource-result-heading{display:flex;align-items:center;justify-content:space-between;margin:28px 0 17px}.resource-result-heading h2{font-size:17px;color:#675073}.resource-result-heading span{font-size:11px;color:#ad99b8}.resource-work-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:17px}.resource-work-card{display:flex;gap:17px;padding:16px;background:#fff;border:1px solid #eee5f1;border-radius:13px}.resource-work-cover{width:95px;height:135px;flex-shrink:0;border-radius:7px;overflow:hidden;background:#f2ebf6}.resource-work-cover :deep(img){width:100%;height:100%;object-fit:cover}.resource-work-content{min-width:0;display:flex;flex-direction:column;align-items:flex-start;flex:1}.resource-work-source{font-size:9px;color:#b095c0}.resource-work-content h3{font-size:14px;line-height:1.6;font-weight:600;color:#685176;margin:8px 0 5px;overflow-wrap:anywhere}.resource-work-year{font-size:11px;color:#b5a6bf;margin:0 0 8px}.resource-match-warning{font-size:10px;line-height:1.6;color:#bb8b69;margin:0 0 8px}.resource-work-content button{margin-top:auto;font-size:11px}.resource-work-content .small-button{border-color:#e6d9ef;color:#996cb1;background:#fcf9ff}@media(max-width:900px){.resource-search-panel form{flex-wrap:wrap}.resource-keyword{flex-basis:100%}.resource-source{flex:1}.resource-result-heading{align-items:flex-start;gap:10px;flex-direction:column}.resource-work-grid{grid-template-columns:1fr}}@media(max-width:600px){.resource-page-intro{align-items:flex-start;flex-direction:column}.resource-page-intro h1{font-size:24px}.resource-search-panel{padding:18px}.resource-type-tabs button{padding:8px 13px}.resource-work-grid{grid-template-columns:1fr}.resource-work-cover{width:76px;height:112px}}
 </style>

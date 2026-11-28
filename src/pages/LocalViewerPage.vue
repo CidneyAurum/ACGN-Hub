@@ -616,7 +616,8 @@ function handleKey(event: KeyboardEvent): void {
 function videoMetadata(event: Event): void {
   const current = event.currentTarget as HTMLVideoElement;
   if (current !== video.value || session.value?.kind !== "video" || current.dataset.viewerSession !== session.value.sessionId) return;
-  videoError.value = "";
+  // Metadata can arrive after a decoder error. Retrying opens a fresh session.
+  if (videoError.value) return;
   const position = clampVideoPosition(rememberedPosition, current.duration);
   if (position !== undefined) { try { current.currentTime = position; } catch { /* Unseekable containers may reject seeking. */ } }
   rememberedPosition = undefined;

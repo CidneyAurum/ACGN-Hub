@@ -11,11 +11,13 @@ const SIGNED = "https://itchio-mirror.abc123.r2.cloudflarestorage.com/game-file?
 const query = { keyword: "one night hot springs", aliases: [], mediaType: "visual_novel" as const };
 const response = (body: string, status = 200) => ({ status, text: async () => body });
 
-function main(options: { id?: number; slug?: string; minPrice?: number; actualPrice?: number; page?: string; languages?: string[] } = {}) {
+function main(options: { id?: number; slug?: string; minPrice?: number; actualPrice?: number; page?: string; languages?: string[]; htmlGame?: boolean } = {}) {
   const page = options.page ?? PAGE;
+  const initializer = options.htmlGame ? "init_ViewHtmlGame" : "init_ViewGame";
   return `<html><head><meta property="og:image" content="https://img.itch.zone/cover.png"><meta name="csrf_token" value="${CSRF}"></head>
   <body><div class="formatted_description">A complete visual novel, with a free original release.</div><div class="game_info_panel_widget"><table><tr><td>Languages</td><td>${(options.languages ?? ["en", "ja", "zh_Hans", "zh_Hant"]).map((language) => `<a href="https://itch.io/games/lang-${language}">${language}</a>`).join("")}</td></tr></table></div>
-  <script>init_ViewGame('#game', ${JSON.stringify({ generate_download_url: `${page}/download_url`, game: { id: options.id ?? 226937, slug: options.slug ?? "one-night-hot-springs", min_price: options.minPrice ?? 0, actual_price: options.actualPrice ?? 0 } })});</script></body></html>`;
+  <script>${initializer}('#game', ${JSON.stringify({ generate_download_url: `${page}/download_url`, game: { id: options.id ?? 226937, slug: options.slug ?? "one-night-hot-springs", min_price: options.minPrice ?? 0, actual_price: options.actualPrice ?? 0,
+    ...(options.htmlGame ? { type_name: "html", play_url: `${page}/rp/browser-payload`, hit_url: `${page}/rh/browser-hit` } : {}) } })});</script></body></html>`;
 }
 function purchase(direct = true) { return `<html><head><meta name="csrf_token" value="${CSRF}"></head><body>${direct ? '<a class="direct_download_btn" href="">No thanks, just take me to the downloads</a>' : '<form>Pay at least $5</form>'}</body></html>`; }
 function upload(id: string, name: string, icons = ["windows8"], downloadable = true) {
@@ -109,6 +111,120 @@ describe("itch.io audited complete freeware", () => {
       .mockResolvedValueOnce(response(downloadPage(upload("3509369", "Butterfly Soup - PC (v2.20)").replace("Version 1.55", "Version 2.20"))));
     const resources = await provider(fetcher).listResources("brianna-lei/butterfly-soup");
     expect(resources).toMatchObject([{ title: expect.stringContaining("2.20"), format: "ZIP", language: "英文 / 繁体中文", metadata: { downloadFileName: expect.stringMatching(/^蝴蝶汤 - 繁体中文 - Windows.*\.zip$/) } }]);
+  });
+
+  it("loads Cyber Obsession without a VNDB id and labels the actual three platform files", async () => {
+    const page = "https://izumi-games.itch.io/cyber-obsession";
+    const id = "izumi-games/cyber-obsession";
+    const homepage = main({ page, id: 4014918, slug: "cyber-obsession", languages: [] });
+    const cards = [upload("20779960", "CyberObsession-2.3.0-release.apk", ["android"]),
+      upload("20779959", "CyberObsession-2.3.0-mac.zip", ["apple"]),
+      upload("20779958", "CyberObsession-2.3.0-pc.zip", ["windows8", "tux"]),
+      upload("5", "CyberObsession-2.3.0-artbook.zip")].join("").replaceAll("Version 1.55", "3 days ago");
+    const fetcher = vi.fn<TextFetcher>()
+      .mockResolvedValueOnce(response(homepage))
+      .mockResolvedValueOnce(response(homepage)).mockResolvedValueOnce(response(purchase()))
+      .mockResolvedValueOnce(response(JSON.stringify({ url: `${page}/download/${ISSUED_KEY}` })))
+      .mockResolvedValueOnce(response(downloadPage(cards)))
+      .mockResolvedValueOnce(response(homepage)).mockResolvedValueOnce(response(purchase()))
+      .mockResolvedValueOnce(response(JSON.stringify({ url: `${page}/download/${ISSUED_KEY}` })))
+      .mockResolvedValueOnce(response(downloadPage(cards))).mockResolvedValueOnce(response(JSON.stringify({ url: SIGNED })));
+    const source = provider(fetcher);
+    const [result] = await source.search({ ...query, keyword: page });
+    expect(result).toMatchObject({ title: "Cyber Obsession", sourceItemId: id, raw: { languages: expect.arrayContaining(["zh-Hans", "zh-Hant"]) } });
+    const files = await source.listResources(id);
+    expect(files).toHaveLength(3);
+    expect(files[0]).toMatchObject({ targetUrl: `${page}?acgn_upload=20779958`, metadata: { version: "2.3.0", platforms: ["win", "lin"],
+      downloadFileName: "Cyber Obsession - 简繁中文 - Windows-Linux - v2.3.0.zip" } });
+    expect(files.map(({ metadata, format }) => [metadata.platforms, format])).toEqual([[['win', 'lin'], 'ZIP'], [['and'], 'APK'], [['mac'], 'ZIP']]);
+    expect(files.every(({ metadata }) => !Object.prototype.hasOwnProperty.call(metadata, "vndbId"))).toBe(true);
+    expect(files[0].metadata.warnings).toContain("作者提示含成熟及敏感题材、闪烁和惊吓效果。");
+    expect(fetcher.mock.calls.some(([url]) => url.includes("/file/"))).toBe(false);
+    expect(await source.resolve(files[0].id)).toMatchObject({ url: SIGNED, filename: "Cyber Obsession - 简繁中文 - Windows-Linux - v2.3.0.zip" });
+    expect(fetcher.mock.calls[9][0]).toBe(`${page}/file/20779958`);
+  });
+
+  it("loads the author's current simplified-Chinese Ice Cream Culprit packages without requiring extensions", async () => {
+    const page = "https://konayachi.itch.io/the-ice-cream-culprit";
+    const id = "konayachi/the-ice-cream-culprit";
+    const homepage = main({ page, id: 2825774, slug: "the-ice-cream-culprit", languages: ["en", "zh_Hans"], htmlGame: true });
+    const cards = [
+      upload("17295654", "The Ice Cream Culprit v1.4.13i (Windows & Linux)", ["windows8", "tux"]),
+      upload("17295656", "The Ice Cream Culprit v1.4.13i (Mac)", ["apple"]),
+      upload("17295655", "The Ice Cream Culprit v1.4.13i (Android)", ["android"]),
+      upload("9999", "The Ice Cream Culprit v1.4.13i (Android)", ["android"]),
+      upload("17295655", "The Ice Cream Culprit v1.4.13i (Android)", ["windows8"]),
+    ].join("");
+    const fetcher = vi.fn<TextFetcher>()
+      .mockResolvedValueOnce(response(homepage))
+      .mockResolvedValueOnce(response(homepage))
+      .mockResolvedValueOnce(response(purchase()))
+      .mockResolvedValueOnce(response(JSON.stringify({ url: `${page}/download/${ISSUED_KEY}` })))
+      .mockResolvedValueOnce(response(downloadPage(cards)))
+      .mockResolvedValueOnce(response(homepage)).mockResolvedValueOnce(response(purchase()))
+      .mockResolvedValueOnce(response(JSON.stringify({ url: `${page}/download/${ISSUED_KEY}` })))
+      .mockResolvedValueOnce(response(downloadPage(cards)))
+      .mockResolvedValueOnce(response(JSON.stringify({ url: SIGNED, external: false })));
+    const source = provider(fetcher);
+    const result = await source.search({ ...query, keyword: "冰淇淋嫌疑犯" });
+    expect(result).toMatchObject([{ sourceItemId: id, raw: { languages: ["en", "zh-Hans"], authors: ["Konayachi"] } }]);
+    const resources = await source.listResources(id);
+    expect(resources).toHaveLength(3);
+    expect(resources[0]).toMatchObject({ format: "ZIP", language: "英文 / 简体中文", metadata: { version: "1.4.13i", platforms: ["win", "lin"] } });
+    expect(resources[2]).toMatchObject({ format: "APK", metadata: { platforms: ["and"] } });
+    const android = await source.resolve(resources[2].id);
+    expect(android).toMatchObject({ filename: "The Ice Cream Culprit - 简体中文 - Android - v1.4.13i.apk", url: SIGNED });
+    expect(fetcher.mock.calls.at(-1)?.[0]).toBe(page + "/file/17295655");
+    expect(resources.map((item) => item.id)).toEqual([
+      `itch_freeware:${id}:17295654`, `itch_freeware:${id}:17295656`, `itch_freeware:${id}:17295655`,
+    ]);
+  });
+
+  it("lists Mistbound's complete short-story ZIPs while ignoring the HTML5 player", async () => {
+    const page = "https://yorubox.itch.io/mistbound";
+    const id = "yorubox/mistbound";
+    const homepage = main({ page, id: 4778481, slug: "mistbound", htmlGame: true, languages: ["en", "zh", "zh_Hant"] });
+    const download = `${page}/download/${ISSUED_KEY}`;
+    const cards = [upload("18387909", "Mistbound-1.0-mac.zip", ["apple"]), upload("18387910", "Mistbound-1.0-pc.zip", ["windows8", "tux"]),
+      upload("111", "Mistbound-1.0-web.zip", []), upload("112", "Mistbound-1.0-pc-demo.zip"), upload("113", "AnotherGame-1.0-pc.zip")].join("");
+    const fetcher = vi.fn<TextFetcher>(async (url) => {
+      switch (url) {
+        case page: return response(homepage);
+        case `${page}/purchase`: return response(purchase());
+        case `${page}/download_url`: return response(JSON.stringify({ url: download }));
+        case download: return response(downloadPage(cards));
+        case `${page}/file/18387910`: return response(JSON.stringify({ url: SIGNED }));
+        default: throw new Error("Unexpected request outside the author's free file routes");
+      }
+    });
+    const source = provider(fetcher);
+    await expect(source.search({ ...query, keyword: "Mistbound" })).resolves.toMatchObject([{ sourceItemId: id, raw: {
+      editionLabel: "作者官方免费完整短篇", languages: ["en", "zh", "zh-Hant"], warnings: expect.arrayContaining([expect.stringContaining("5–10 分钟")]),
+    } }]);
+    const files = await source.listResources(id);
+    expect(files).toHaveLength(2);
+    expect(files[0]).toMatchObject({ id: `itch_freeware:${id}:18387910`, title: "Mistbound · 完整短篇 · Windows / Linux · 1.0", targetUrl: `${page}?acgn_upload=18387910`,
+      language: "英文 / 中文 / 繁体中文", metadata: { resourceType: "game", resourceTypeLabel: "完整短篇", languages: ["en", "zh", "zh-Hant"], platforms: ["win", "lin"],
+        downloadFileName: "Mistbound - 繁体中文 - Windows-Linux - v1.0.zip" } });
+    expect(files[1]).toMatchObject({ id: `itch_freeware:${id}:18387909`, format: "ZIP", metadata: { platforms: ["mac"] } });
+    expect(JSON.stringify(files)).not.toMatch(/browser-payload|browser-hit|简体/);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([page, page, `${page}/purchase`, `${page}/download_url`, download]);
+    await expect(source.resolve(files[0].id)).resolves.toEqual({ protocol: "http", url: SIGNED, filename: "Mistbound - 繁体中文 - Windows-Linux - v1.0.zip" });
+    expect(fetcher.mock.calls.slice(5).map(([url]) => url)).toEqual([page, `${page}/purchase`, `${page}/download_url`, download, `${page}/file/18387910`]);
+  });
+
+  it("requires the specific initializer and free work identity before author route access", async () => {
+    await expect(provider(vi.fn<TextFetcher>().mockResolvedValue(response(main({ htmlGame: true })))).search(query)).rejects.toThrow("目录格式发生变化");
+    const mistbound = { page: "https://yorubox.itch.io/mistbound", id: 4778481, slug: "mistbound" };
+    for (const [homepage, error] of [
+      [main(mistbound), "目录格式发生变化"],
+      [main({ ...mistbound, htmlGame: true, id: 1 }), "作品身份发生变化"],
+      [main({ ...mistbound, htmlGame: true, actualPrice: 1 }), "不再免费"],
+    ] as const) {
+      const fetcher = vi.fn<TextFetcher>().mockResolvedValue(response(homepage));
+      await expect(provider(fetcher).listResources("yorubox/mistbound")).rejects.toThrow(error);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    }
   });
 
   it("recreates a cold saved file and asks the ordinary free endpoint for a fresh CDN URL", async () => {

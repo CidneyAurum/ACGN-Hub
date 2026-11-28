@@ -67,6 +67,8 @@ export interface MockNetwork {
   aria2Statuses: Map<string, Record<string, unknown>>;
   aria2StatusErrors: Map<string, string>;
   aria2ActionGates: Map<string, Promise<void>>;
+  loseNextAria2AddReceipt: boolean;
+  aria2LostAddReceipts: string[];
 }
 
 const coverSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="560" viewBox="0 0 400 560"><defs><linearGradient id="g" x2="1" y2="1"><stop stop-color="#adccb9"/><stop offset="1" stop-color="#334f64"/></linearGradient></defs><path fill="url(#g)" d="M0 0h400v560H0z"/><circle cx="292" cy="127" r="55" fill="#e6e9c9" opacity=".8"/><path fill="#557d7a" d="m0 360 110-140 106 110 70-75 114 130v175H0z"/><path fill="#254955" d="m0 442 140-99 150 108 110-54v163H0z"/><path fill="#d7e0d4" d="m175 438 27-151 22 151-15 83h-20z"/><path fill="#e8e7d8" d="m181 290 41-1-11-39-19 1z"/></svg>`;
@@ -75,7 +77,8 @@ export const test = base.extend<{ mockNetwork: MockNetwork; browserErrors: strin
   mockNetwork: [async ({ page }, use, testInfo) => {
     const network: MockNetwork = { aria2Failure: false, searchEmpty: false, completeTransfers: false, calls: [], unexpected: [], taskStates: new Map(), sourceCalls: [],
       seasonCalls: [], seasonNamesByQuarter: false, seasonFailures: new Set(), seasonGates: new Map(),
-      aria2Statuses: new Map(), aria2StatusErrors: new Map(), aria2ActionGates: new Map() };
+      aria2Statuses: new Map(), aria2StatusErrors: new Map(), aria2ActionGates: new Map(), loseNextAria2AddReceipt: false, aria2LostAddReceipts: [] };
+    const reservedPaths = new Map<string, string>();
     await page.route("**/*", async (route) => {
       const request = route.request();
       const url = new URL(request.url());
@@ -147,14 +150,30 @@ export const test = base.extend<{ mockNetwork: MockNetwork; browserErrors: strin
         }
         let result: unknown = "OK";
         if (input.method === "aria2.getVersion") result = { version: "1.37.0" };
-        if (input.method === "aria2.addUri") { result = (network.taskStates.size + 1).toString(16).padStart(16, "0"); network.taskStates.set(String(result), "active"); }
+        if (input.method === "aria2.addUri") {
+          const options = params[1] as { gid?: string; dir?: string; out?: string } | undefined;
+          const gid = options?.gid ?? network.calls.filter((call) => call.method === "aria2.addUri").length.toString(16).padStart(16, "0");
+          if (options?.gid && (network.taskStates.has(gid) || network.aria2Statuses.has(gid))) {
+            return json({ jsonrpc: "2.0", id: input.id, error: { code: 1, message: "No URI to download." } });
+          }
+          result = gid;
+          network.taskStates.set(gid, "active");
+          if (options?.gid && options.dir && options.out) reservedPaths.set(gid, options.dir.replace(/\\/g, "/").replace(/\/+$/, "") + "/" + options.out);
+          if (network.loseNextAria2AddReceipt) {
+            expect(options?.gid, "Only an explicitly reserved request can test a lost receipt").toBeTruthy();
+            expect(reservedPaths.has(gid)).toBe(true);
+            network.loseNextAria2AddReceipt = false;
+            network.aria2LostAddReceipts.push(gid);
+            return route.abort("connectionclosed");
+          }
+        }
         if (input.method === "aria2.pause") network.taskStates.set(String(params[0]), "paused");
         if (input.method === "aria2.unpause") network.taskStates.set(String(params[0]), "active");
         if (input.method === "aria2.forceRemove") network.taskStates.set(String(params[0]), "removed");
         if (input.method === "aria2.tellStatus") result = {
           gid: params[0], status: network.completeTransfers ? "complete" : network.taskStates.get(String(params[0])) ?? "active",
           totalLength: "1048576", completedLength: network.completeTransfers ? "1048576" : "262144",
-          downloadSpeed: network.completeTransfers ? "0" : "65536", files: [{ path: "D:\\ACGN-E2E\\Incoming\\Fixture-Anime.mkv" }],
+          downloadSpeed: network.completeTransfers ? "0" : "65536", files: [{ path: reservedPaths.get(String(params[0])) ?? "D:\\ACGN-E2E\\Incoming\\Fixture-Anime.mkv" }],
         };
         if (input.method === "aria2.tellStatus" && network.aria2Statuses.has(String(params[0]))) {
           result = { gid: params[0], ...network.aria2Statuses.get(String(params[0])) };
@@ -170,13 +189,21 @@ export const test = base.extend<{ mockNetwork: MockNetwork; browserErrors: strin
     await testInfo.attach("mock-network", { body: Buffer.from(JSON.stringify({ calls: network.calls, sourceCalls: network.sourceCalls, seasonCalls: network.seasonCalls, unexpected: network.unexpected }, null, 2)), contentType: "application/json" });
     expect(network.unexpected, "Every external request must have a fixed fixture; real sites and downloads are blocked").toEqual([]);
   }, { auto: true }],
-  browserErrors: [async ({ page }, use, testInfo) => {
+  browserErrors: [async ({ page, mockNetwork }, use, testInfo) => {
     const errors: string[] = [];
     const consoleMessages: Array<{ type: string; text: string }> = [];
+    let expectedDisconnects = 0;
     page.on("pageerror", (error) => errors.push("pageerror: " + error.message));
     page.on("console", (message) => {
       consoleMessages.push({ type: message.type(), text: message.text() });
-      if (message.type() === "error") errors.push("console: " + message.text());
+      if (message.type() !== "error") return;
+      if (expectedDisconnects < mockNetwork.aria2LostAddReceipts.length &&
+        message.location().url === "http://127.0.0.1:16800/jsonrpc" &&
+        message.text() === "Failed to load resource: net::ERR_CONNECTION_CLOSED") {
+        expectedDisconnects++;
+        return;
+      }
+      errors.push("console: " + message.text());
     });
     await use(errors);
     await testInfo.attach("browser-console", { body: Buffer.from(JSON.stringify({ errors, consoleMessages }, null, 2)), contentType: "application/json" });

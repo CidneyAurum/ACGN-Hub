@@ -210,6 +210,7 @@ fn validate_options(options: &Value, global: bool) -> Result<(), String> {
                 name.as_str(),
                 "dir"
                     | "out"
+                    | "gid"
                     | "check-certificate"
                     | "user-agent"
                     | "max-tries"
@@ -218,10 +219,13 @@ fn validate_options(options: &Value, global: bool) -> Result<(), String> {
                     | "connect-timeout"
                     | "max-connection-per-server"
                     | "split"
+                    | "min-split-size"
+                    | "async-dns"
                     | "continue"
                     | "auto-file-renaming"
                     | "allow-overwrite"
                     | "follow-torrent"
+                    | "follow-metalink"
                     | "seed-time"
                     | "bt-save-metadata"
                     | "bt-stop-timeout"
@@ -234,6 +238,9 @@ fn validate_options(options: &Value, global: bool) -> Result<(), String> {
             ));
         if !allowed || !value.is_string() {
             return Err(format!("不允许设置 aria2 选项：{name}"));
+        }
+        if name == "gid" && !valid_reserved_gid(value) {
+            return Err("aria2 预留任务编号须为非全零的 16 位十六进制字符串".into());
         }
         let value = value.as_str().unwrap();
         if name == "bt-tracker" && !bt_tracker_preflight::valid_tracker_options(value) {
@@ -249,10 +256,14 @@ fn validate_options(options: &Value, global: bool) -> Result<(), String> {
             return Err("不能开启下载文件自动改名或覆盖".to_string());
         }
         let expected = match name.as_str() {
+            "follow-torrent" if map.contains_key("gid") => Some("false"),
             "follow-torrent" => Some("mem"),
+            "follow-metalink" if map.contains_key("gid") => Some("false"),
+            "follow-metalink" => return Err("仅可为预留的单文件下载关闭 Metalink 跟随".into()),
             "seed-time" => Some("0"),
             "bt-save-metadata" => Some("false"),
             "continue" => Some("true"),
+            "async-dns" => Some("false"),
             _ => None,
         };
         if expected.is_some_and(|expected| value != expected) {
@@ -273,6 +284,7 @@ fn validate_options(options: &Value, global: bool) -> Result<(), String> {
             "max-tries" => Some((1, 20)),
             "retry-wait" => Some((0, 600)),
             "max-connection-per-server" | "split" => Some((1, 16)),
+            "min-split-size" => Some((1024 * 1024, 1024 * 1024 * 1024)),
             _ => None,
         };
         if let Some((minimum, maximum)) = range {
@@ -311,6 +323,10 @@ fn valid_gid(value: Option<&Value>) -> bool {
     value.and_then(Value::as_str).is_some_and(|value| {
         value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
     })
+}
+
+fn valid_reserved_gid(value: &Value) -> bool {
+    valid_gid(Some(value)) && value.as_str() != Some("0000000000000000")
 }
 
 fn validate_change_options(options: &Value) -> Result<(), String> {
@@ -425,6 +441,33 @@ fn validate_rpc(method: &str, params: &[Value]) -> Result<(), String> {
             }
         }
         let options = params.get(1).ok_or("下载选项缺失")?;
+        if options.get("gid").is_some() {
+            let file_url = urls
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|value| reqwest::Url::parse(value).ok());
+            if urls.len() != 1
+                || !file_url.is_some_and(|url| {
+                    let path = url.path().to_ascii_lowercase();
+                    url.scheme() == "https"
+                        && url.fragment().is_none()
+                        && ![".torrent", ".metalink", ".meta4"]
+                            .iter()
+                            .any(|&suffix| path.ends_with(suffix))
+                })
+                || options
+                    .get("out")
+                    .and_then(Value::as_str)
+                    .map_or(true, |name| name.trim().is_empty())
+                || options.get("check-certificate").and_then(Value::as_str) != Some("true")
+                || options.get("follow-torrent").and_then(Value::as_str) != Some("false")
+                || options.get("follow-metalink").and_then(Value::as_str) != Some("false")
+            {
+                return Err(
+                    "预留任务编号仅支持启用证书校验且使用固定文件名的 HTTPS 单文件下载".into(),
+                );
+            }
+        }
         if options.get("bt-tracker").is_some() || options.get("bt-exclude-tracker").is_some() {
             // Only the native preflight may derive tracker ordering from the
             // fetched original metainfo; JS cannot submit arbitrary trackers.
@@ -534,6 +577,7 @@ fn diagnostic_result(method: &str, mut result: Value) -> Value {
                         | "retry-wait"
                         | "max-connection-per-server"
                         | "split"
+                        | "min-split-size"
                         | "dir"
                         | "out"
                 )
@@ -545,6 +589,26 @@ fn diagnostic_result(method: &str, mut result: Value) -> Value {
 
 fn managed_recovery_allowed(endpoint: &str, managed: bool, secret: Option<&str>) -> bool {
     managed && endpoint == INTERNAL_ARIA2_ENDPOINT && secret.is_some_and(|value| !value.is_empty())
+}
+
+fn validate_rpc_for_connection(
+    endpoint: &str,
+    managed: bool,
+    secret: Option<&str>,
+    method: &str,
+    params: &[Value],
+) -> Result<(), String> {
+    if method == "aria2.addUri"
+        && params
+            .get(1)
+            .and_then(|options| options.get("gid"))
+            .is_some()
+        && (!managed_recovery_allowed(endpoint, managed, secret)
+            || secret.is_some_and(|value| value.trim().is_empty()))
+    {
+        return Err("只有使用凭据的内置 aria2 引擎可接受预留任务编号".into());
+    }
+    validate_rpc(method, params)
 }
 
 fn validate_rpc_secret(secret: Option<&str>) -> Result<(), String> {
@@ -585,7 +649,13 @@ pub async fn aria2_rpc(
     }
     local_endpoint(&endpoint, "/jsonrpc")?;
     validate_rpc_secret(secret.as_deref())?;
-    validate_rpc(&method, &params)?;
+    validate_rpc_for_connection(
+        &endpoint,
+        managed.unwrap_or(false),
+        secret.as_deref(),
+        &method,
+        &params,
+    )?;
     if method == "aria2.addUri"
         && managed_recovery_allowed(&endpoint, managed.unwrap_or(false), secret.as_deref())
         && bt_tracker_preflight::prioritize_mikan(&mut params).await
@@ -1018,7 +1088,8 @@ mod tests {
         let options = serde_json::json!({
             "dir": directory.to_string_lossy(), "out":"example.zip", "check-certificate":"true",
             "user-agent":"ACGN-Hub/0.2", "continue":"true", "auto-file-renaming":"false", "allow-overwrite":"false",
-            "max-tries":"5", "retry-wait":"3", "timeout":"60", "connect-timeout":"15", "max-download-limit":"1024"
+            "max-tries":"5", "retry-wait":"3", "timeout":"60", "connect-timeout":"15", "max-download-limit":"1024",
+            "split":"8", "max-connection-per-server":"8", "min-split-size":"8388608", "async-dns":"false"
         });
         assert!(validate_rpc(
             "aria2.addUri",
@@ -1032,6 +1103,101 @@ mod tests {
         assert!(
             validate_options(&serde_json::json!({"auto-file-renaming":"true"}), false).is_err()
         );
+        for value in ["0", "1048575", "1073741825", "8M", "8.5", "-1"] {
+            assert!(validate_options(&serde_json::json!({"min-split-size": value}), false).is_err(), "{value}");
+        }
+        for value in ["1048576", "8388608", "1073741824"] {
+            assert!(validate_options(&serde_json::json!({"min-split-size": value}), false).is_ok(), "{value}");
+        }
+        // Segment policy is applied to new jobs only, never hot-restarting an active transfer.
+        assert!(validate_change_options(&serde_json::json!({"min-split-size":"8388608"})).is_err());
+    }
+
+    #[test]
+    fn system_dns_is_a_fixed_initial_option_never_a_global_or_live_change() {
+        let option = serde_json::json!({"async-dns":"false"});
+        assert!(validate_options(&option, false).is_ok());
+        assert!(validate_options(&option, true).is_err());
+        assert!(validate_change_options(&option).is_err());
+        for value in [serde_json::json!("true"), serde_json::json!(false), serde_json::json!("false\n")] {
+            assert!(validate_options(&serde_json::json!({"async-dns":value}), false).is_err());
+        }
+        for option in [
+            serde_json::json!({"disable-ipv6":"true"}),
+            serde_json::json!({"async-dns-server":"8.8.8.8"}),
+        ] {
+            assert!(validate_options(&option, false).is_err());
+        }
+    }
+
+    #[test]
+    fn reserved_gid_is_only_accepted_for_a_managed_https_file() {
+        let options = serde_json::json!({
+            "dir": std::env::temp_dir().to_string_lossy(),
+            "out": "sample.epub",
+            "gid": "0123456789abcdef",
+            "check-certificate": "true",
+            "follow-torrent": "false",
+            "follow-metalink": "false"
+        });
+        let uris = serde_json::json!(["https://example.org/sample.epub?signature=fixture"]);
+        let valid = [uris.clone(), options.clone()];
+        let check = |params: &[Value]| {
+            validate_rpc_for_connection(
+                INTERNAL_ARIA2_ENDPOINT,
+                true,
+                Some("sample-secret"),
+                "aria2.addUri",
+                params,
+            )
+        };
+        assert!(check(&valid).is_ok());
+        for (endpoint, managed, secret) in [
+            ("http://127.0.0.1:6800/jsonrpc", true, Some("sample-secret")),
+            (INTERNAL_ARIA2_ENDPOINT, false, Some("sample-secret")),
+            (INTERNAL_ARIA2_ENDPOINT, true, None),
+            (INTERNAL_ARIA2_ENDPOINT, true, Some(" ")),
+        ] {
+            assert!(
+                validate_rpc_for_connection(endpoint, managed, secret, "aria2.addUri", &valid)
+                    .is_err()
+            );
+        }
+        for urls in [
+            serde_json::json!(["http://example.org/sample.epub"]),
+            serde_json::json!(["https://example.org/file.torrent"]),
+            serde_json::json!(["https://example.org/file.meta4"]),
+            serde_json::json!(["https://user@example.org/sample.epub"]),
+            serde_json::json!(["https://example.org/sample.epub#fragment"]),
+            serde_json::json!(["https://example.org/a.epub", "https://example.org/b.epub"]),
+        ] {
+            assert!(check(&[urls, options.clone()]).is_err());
+        }
+        for (key, value) in [
+            ("gid", serde_json::json!("0000000000000000")),
+            ("gid", serde_json::json!("0123456789abcdeg")),
+            ("gid", serde_json::json!("1234")),
+            ("gid", serde_json::json!(1234)),
+            ("out", serde_json::json!(" ")),
+            ("check-certificate", serde_json::json!("false")),
+            ("follow-torrent", serde_json::json!("mem")),
+            ("follow-metalink", serde_json::json!("true")),
+        ] {
+            let mut invalid = options.clone();
+            invalid[key] = value;
+            assert!(check(&[uris.clone(), invalid]).is_err(), "{key}");
+        }
+        let gid_option = serde_json::json!({"gid": "0123456789abcdef"});
+        assert!(validate_rpc(
+            "aria2.changeGlobalOption",
+            std::slice::from_ref(&gid_option)
+        )
+        .is_err());
+        assert!(validate_rpc(
+            "aria2.changeOption",
+            &[serde_json::json!("0123456789abcdef"), gid_option]
+        )
+        .is_err());
     }
 
     #[test]

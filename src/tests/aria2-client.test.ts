@@ -34,6 +34,129 @@ describe("Aria2Client", () => {
     expect(options["enable-dht"]).toBeUndefined();
   });
 
+  it("sets bounded per-file HTTP connections and smaller range granularity without changing BT jobs", async () => {
+    const transport = createTransport("0123456789abcdef");
+    const client = new Aria2Client(transport, "http://127.0.0.1:16800/jsonrpc");
+    for (const connections of [undefined, 1, 2, 4, 8]) {
+      await client.add({ protocol: "http", url: "https://example.com/large.zip" }, { directory: "D:\\Incoming", httpConnectionsPerServer: connections });
+      const options = vi.mocked(transport.request).mock.calls.at(-1)![0].params[1];
+      expect(options).toMatchObject({ split: String(connections ?? 8), "max-connection-per-server": String(connections ?? 8),
+        "min-split-size": "8388608", "allow-overwrite": "false", "check-certificate": "true" });
+    }
+    await client.add({ protocol: "magnet", url: "magnet:?xt=urn:btih:" + "a".repeat(40) }, { directory: "D:\\Incoming", httpConnectionsPerServer: 4 });
+    const options = vi.mocked(transport.request).mock.calls.at(-1)![0].params[1] as Record<string, string>;
+    expect(options.split).toBeUndefined(); expect(options["min-split-size"]).toBeUndefined();
+  });
+
+  it.each([0, 9, 1.5, Number.NaN, Infinity])("rejects an invalid HTTP connection count %s before submitting a task", async (connections) => {
+    const transport = createTransport("0123456789abcdef");
+    await expect(new Aria2Client(transport, "http://127.0.0.1:16800/jsonrpc").add({ protocol: "http", url: "https://example.com/game.zip" },
+      { directory: "D:\\Incoming", httpConnectionsPerServer: connections })).rejects.toThrow("连接数");
+    expect(transport.request).not.toHaveBeenCalled();
+  });
+
+  it("uses system DNS for new managed HTTP files without disabling IPv6 or changing external and BT jobs", async () => {
+    const transport = createTransport("0123456789abcdef");
+    for (const managed of [true, false]) {
+      const client = new Aria2Client(transport, "http://127.0.0.1:16800/jsonrpc", "secret", managed);
+      for (const target of [
+        { protocol: "http" as const, url: "https://example.com/archive.zip" },
+        { protocol: "torrent" as const, url: "https://example.com/archive.torrent" },
+        { protocol: "magnet" as const, url: "magnet:?xt=urn:btih:" + "a".repeat(40) },
+      ]) {
+        await client.add(target, { directory: "D:\\Incoming" });
+        const options = vi.mocked(transport.request).mock.calls.at(-1)![0].params[1] as Record<string, string>;
+        expect(options["async-dns"]).toBe(managed && target.protocol === "http" ? "false" : undefined);
+        expect(options["disable-ipv6"]).toBeUndefined();
+        expect(options["check-certificate"]).toBe("true");
+      }
+    }
+  });
+
+  it("reserves a cryptographic GID only for authenticated managed HTTPS file downloads", () => {
+    const target = { protocol: "http" as const, url: "https://cdn.example.test/file.epub?signature=fixture" };
+    const endpoint = "http://127.0.0.1:16800/jsonrpc";
+    const transport = createTransport("OK");
+    const client = new Aria2Client(transport, endpoint, "secret", true);
+    const random = vi.fn((bytes: Uint8Array) => {
+      expect(bytes.length).toBe(8);
+      bytes.set([0x00, 0xab, 0x34, 0x08, 0x09, 0x00, 0xfa, 0xbc]);
+      return bytes;
+    });
+    vi.stubGlobal("crypto", { getRandomValues: random });
+    for (const candidate of [
+      new Aria2Client(transport, endpoint, "secret"),
+      new Aria2Client(transport, endpoint, undefined, true),
+      new Aria2Client(transport, "http://localhost:16800/jsonrpc", "secret", true),
+    ]) expect(candidate.reserveTaskId(target)).toBeUndefined();
+    for (const url of ["http://cdn.example.test/file.epub", "https://user:pass@cdn.example.test/file.epub",
+      "https://cdn.example.test/a.epub#fragment", "https://cdn.example.test/a%2eToRrEnT", "https://cdn.example.test/a.meta4"]) {
+      expect(client.reserveTaskId({ protocol: "http", url })).toBeUndefined();
+    }
+    expect(client.reserveTaskId({ ...target, protocol: "torrent" })).toBeUndefined();
+    expect(client.reserveTaskId(target)).toBe("00ab34080900fabc");
+    expect(random).toHaveBeenCalledOnce();
+    random.mockImplementation((bytes) => bytes);
+    expect(client.reserveTaskId(target)).toBeUndefined();
+    vi.stubGlobal("crypto", undefined);
+    expect(client.reserveTaskId(target)).toBeUndefined();
+    expect(transport.request).not.toHaveBeenCalled();
+  });
+
+  it("submits the preselected GID and verifies the exact acknowledgement", async () => {
+    const gid = "0056c8dc83450fc7";
+    const transport = createTransport(gid);
+    const target = { protocol: "http" as const, url: "https://cdn.example.test/book.epub" };
+    const options = { directory: "D:\\Incoming", filename: "书名.epub", engineTaskId: gid };
+    const client = new Aria2Client(transport, "http://127.0.0.1:16800/jsonrpc", "secret", true);
+    await expect(client.add(target, options)).resolves.toBe(gid);
+    expect(transport.request).toHaveBeenCalledWith(expect.objectContaining({ method: "aria2.addUri", managed: true,
+      params: [[target.url], expect.objectContaining({ gid, out: "书名.epub", "check-certificate": "true",
+        "follow-torrent": "false", "follow-metalink": "false", "auto-file-renaming": "false", "allow-overwrite": "false" })] }));
+    vi.mocked(transport.request).mockResolvedValueOnce("0123456789abcdef");
+    await expect(client.add(target, options)).rejects.toThrow("预留编号不一致");
+
+    vi.mocked(transport.request).mockClear();
+    await expect(client.add(target, { ...options, filename: undefined })).rejects.toThrow("固定文件名");
+    await expect(client.add(target, { ...options, engineTaskId: "0000000000000000" })).rejects.toThrow("预留任务编号");
+    await expect(client.add({ protocol: "torrent", url: "https://example.com/file.torrent" }, options)).rejects.toThrow("预留任务编号");
+    await expect(new Aria2Client(transport, "http://127.0.0.1:6800/jsonrpc", "secret", true).add(target, options)).rejects.toThrow("内置 aria2");
+    expect(transport.request).not.toHaveBeenCalled();
+  });
+
+  it("reads a queued reserved HTTPS file directly and rejects another handle or a derived download", async () => {
+    const gid = "0056c8dc83450fc7";
+    const path = "D:/Incoming/book.epub";
+    const waiting = { gid, status: "waiting", files: [{ path, selected: "true" }] };
+    const transport = createTransport(waiting);
+    const client = new Aria2Client(transport, "http://127.0.0.1:16800/jsonrpc", "secret", true);
+    await expect(client.inspectReservedTask(gid)).resolves.toMatchObject({ engineTaskId: gid, state: "downloading", stage: "queued_engine", files: [path] });
+    expect(transport.request).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ method: "aria2.tellStatus",
+      params: [gid, expect.arrayContaining(["gid", "files", "followedBy", "following", "belongsTo", "bittorrent", "infoHash"])] }));
+
+    const unrelated = "0123456789abcdef";
+    const variants = [{ gid: unrelated }, { gid: undefined }, { followedBy: [unrelated] }, { following: unrelated }, { belongsTo: unrelated },
+      { bittorrent: { mode: "single" } }, { infoHash: "0".repeat(40) }, { files: [] }, { files: [{ path, selected: "false" }] }, { files: [{ path }, { path: "other" }] }];
+    for (const fields of variants) {
+      vi.mocked(transport.request).mockResolvedValueOnce({ ...waiting, ...fields });
+      await expect(client.inspectReservedTask(gid)).rejects.toThrow("身份不匹配");
+    }
+    expect(transport.request).toHaveBeenCalledTimes(1 + variants.length);
+  });
+
+  it("distinguishes only the exact reserved GID error from ambiguous or unauthorized responses", async () => {
+    const gid = "0056c8dc83450fc7";
+    const transport = createTransport("OK");
+    const client = new Aria2Client(transport, "http://127.0.0.1:16800/jsonrpc", "secret", true);
+    const missing = `GID ${gid} is not found`;
+    vi.mocked(transport.request).mockRejectedValueOnce(missing);
+    await expect(client.inspectReservedTask(gid)).resolves.toBeUndefined();
+    for (const message of ["Unauthorized", "GID 0123456789abcdef is not found", `${missing}.`, "No URI to download."]) {
+      vi.mocked(transport.request).mockRejectedValueOnce(new Error(message));
+      await expect(client.inspectReservedTask(gid)).rejects.toThrow(message);
+    }
+  });
+
   it("maps aria2 status values", async () => {
     const transport = createTransport({
       status: "active",
@@ -108,6 +231,21 @@ describe("Aria2Client", () => {
     });
     const client = new Aria2Client(transport, "http://127.0.0.1:16800/jsonrpc");
     await expect(client.status("gid-err")).resolves.toMatchObject({ state: "failed", error: "URI 不可用", errorCode: "1" });
+  });
+
+  it("keeps HTTP failure context while withholding credentials from download errors", async () => {
+    const signed = "https://name:password@cdn.example.test/file.zip?X-Amz-Signature=fixture&token=private";
+    const raw = "HTTP 403 for '" + signed + "' from https://cdn.example.test/help";
+    const error = "HTTP 403 for 'https://cdn.example.test/file.zip' from https://cdn.example.test/help";
+    const endpoint = "http://127.0.0.1:6800/jsonrpc";
+    const client = new Aria2Client(createTransport({ status: "error", errorCode: "22", errorMessage: raw }), endpoint);
+    await expect(client.status("0123456789abcdef")).resolves.toMatchObject({ state: "failed", errorCode: "22", error });
+
+    for (const cause of [new Error(raw), raw]) {
+      const transport: Aria2RpcTransport = { request: vi.fn().mockRejectedValue(cause) };
+      const rejected = new Aria2Client(transport, endpoint);
+      await expect(rejected.status("0123456789abcdef")).rejects.toThrow(error);
+    }
   });
 
   it("recognizes a missing GID inside an HTTP 400 JSON-RPC response", async () => {

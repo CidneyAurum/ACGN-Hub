@@ -1,4 +1,5 @@
 import type { SourceConfig } from "@/domain/source";
+import { AUTHOR_NOVEL_SOURCE_NAME, AUTHOR_NOVEL_SOURCE_URL } from "./author-novel-source-provider";
 
 export interface DefaultGithubSourcePreset {
   id: string;
@@ -25,6 +26,16 @@ export const DEFAULT_GITHUB_SOURCE_PRESETS: readonly DefaultGithubSourcePreset[]
 const DEFAULT_SOURCE_TIMESTAMP = "2026-08-17T00:00:00.000Z";
 
 export const DEFAULT_RESOURCE_SOURCE_CONFIGS: readonly SourceConfig[] = [
+  {
+    id: "builtin:author-novel", type: "author_novel", name: AUTHOR_NOVEL_SOURCE_NAME,
+    url: AUTHOR_NOVEL_SOURCE_URL, enabled: false,
+    createdAt: "2026-11-28T00:00:00.000Z", updatedAt: "2026-11-28T00:00:00.000Z",
+  },
+  {
+    id: "builtin:letmoe", type: "letmoe", name: "LetMoe · 一起萌",
+    url: "https://www.letmoe.com", enabled: false,
+    createdAt: "2026-11-26T00:00:00.000Z", updatedAt: "2026-11-26T00:00:00.000Z",
+  },
   {
     id: "builtin:itch-freeware", type: "itch_freeware", name: "itch.io · 官方免费精选",
     url: "https://itch.io", enabled: false,

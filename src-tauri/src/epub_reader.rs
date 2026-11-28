@@ -2,7 +2,7 @@
 //! leave this module. Book HTML, CSS, scripts and network URLs are never run.
 use crate::image_format::ImageFormat;
 use quick_xml::{events::Event, Reader};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
@@ -54,6 +54,13 @@ struct Entry {
     index: usize,
     size: u64,
 }
+
+struct NavigationLink {
+    fragment: Option<String>,
+    title: String,
+}
+
+type Navigation = HashMap<String, Vec<NavigationLink>>;
 
 #[derive(Default, Debug)]
 struct Element {
@@ -149,7 +156,8 @@ pub fn read_epub(file: &mut File) -> Result<EpubBook, String> {
     let manifest_node = package.child("manifest").ok_or("EPUB 缺少资源清单")?;
     let spine = package.child("spine").ok_or("EPUB 缺少阅读顺序")?;
     let mut manifest = HashMap::<String, (String, String)>::new();
-    let mut navigation = Vec::new();
+    let mut epub_nav = None;
+    let mut ncx = None;
     for node in &manifest_node.children {
         let Node::Element(element) = node else {
             continue;
@@ -175,20 +183,17 @@ pub fn read_epub(file: &mut File) -> Result<EpubBook, String> {
         {
             return Err("EPUB 资源身份重复，无法确定正文".into());
         }
-        if media_type == "application/x-dtbncx+xml"
-            || element
+        if matches!(media_type.as_str(), "application/xhtml+xml" | "text/html")
+            && element
                 .attribute("properties")
-                .unwrap_or("")
-                .split_whitespace()
-                .any(|property| property == "nav")
+                .is_some_and(|values| values.split_whitespace().any(|value| value == "nav"))
         {
-            navigation.push(path);
+            epub_nav.get_or_insert(path);
+        } else if media_type == "application/x-dtbncx+xml"
+            && spine.attribute("toc").is_none_or(|toc| toc == id)
+        {
+            ncx.get_or_insert(path);
         }
-    }
-    let mut labels = HashMap::new();
-    for navigation_path in navigation {
-        let document = read_xml(&mut archive, &entries, &navigation_path)?;
-        collect_navigation(&document, &navigation_path, &mut labels)?;
     }
     let mut ordered = Vec::new();
     let mut selected = HashSet::new();
@@ -217,6 +222,16 @@ pub fn read_epub(file: &mut File) -> Result<EpubBook, String> {
     if ordered.is_empty() {
         return Err("EPUB 没有可阅读的正文".into());
     }
+    let mut documents = HashMap::new();
+    let mut navigation = [Navigation::new(), Navigation::new()];
+    for (index, path) in [epub_nav, ncx].into_iter().enumerate() {
+        let Some(path) = path else { continue };
+        let document = read_xml(&mut archive, &entries, &path)?;
+        navigation[index] = collect_navigation(&document, &path, &selected, index == 1)?;
+        if selected.contains(&path) {
+            documents.insert(path, document);
+        }
+    }
     let mut book = EpubBook {
         blocks: Vec::new(),
         chapters: Vec::new(),
@@ -224,13 +239,26 @@ pub fn read_epub(file: &mut File) -> Result<EpubBook, String> {
     };
     let mut image_numbers = HashMap::new();
     let mut text_bytes = 0;
+    let mut resolved_navigation = [BTreeMap::new(), BTreeMap::new()];
+    let mut has_fragment = [false, false];
     for (position, path) in ordered.iter().enumerate() {
-        let document = read_xml(&mut archive, &entries, path)?;
+        let document = match documents.remove(path) {
+            Some(document) => document,
+            None => read_xml(&mut archive, &entries, path)?,
+        };
         if document.name != "html" {
             return Err("EPUB 正文不是有效 XHTML 页面".into());
         }
         let body = document.child("body").ok_or("EPUB 正文页面缺少内容区域")?;
-        let mut title = labels.get(path).cloned().unwrap_or_default();
+        let links = navigation
+            .each_ref()
+            .map(|map| map.get(path).map_or(&[][..], Vec::as_slice));
+        let mut title = links
+            .iter()
+            .flat_map(|links| links.iter())
+            .find(|link| link.fragment.is_none())
+            .map(|link| link.title.clone())
+            .unwrap_or_default();
         if title.is_empty() {
             title = first_heading(body).unwrap_or_default();
         }
@@ -271,9 +299,33 @@ pub fn read_epub(file: &mut File) -> Result<EpubBook, String> {
             pending: String::new(),
             skip_heading: Some(title),
             meaningful: false,
+            anchors: links
+                .iter()
+                .flat_map(|links| links.iter())
+                .filter_map(|link| link.fragment.as_deref().map(|id| (id, Anchor::Unseen)))
+                .collect(),
         };
+        renderer.record_anchors(body, block_index);
         renderer.children(body)?;
         renderer.flush(false)?;
+        let end = renderer.book.blocks.len();
+        for (index, links) in links.into_iter().enumerate() {
+            for link in links {
+                let target = match link.fragment.as_deref() {
+                    None => block_index,
+                    Some(fragment) => match renderer.anchors.get(fragment) {
+                        Some(Anchor::Found(block)) if *block < end => {
+                            has_fragment[index] = true;
+                            *block
+                        }
+                        _ => continue,
+                    },
+                };
+                resolved_navigation[index]
+                    .entry(target)
+                    .or_insert_with(|| link.title.clone());
+            }
+        }
     }
     if !book
         .blocks
@@ -281,6 +333,24 @@ pub fn read_epub(file: &mut File) -> Result<EpubBook, String> {
         .any(|block| !block.heading && (!block.text.is_empty() || block.image_index.is_some()))
     {
         return Err("EPUB 只有目录标题，没有可阅读的正文或插图".into());
+    }
+    if let Some(index) = resolved_navigation
+        .iter()
+        .position(|targets| !targets.is_empty())
+    {
+        if has_fragment[index] {
+            apply_navigation(
+                &mut book,
+                std::mem::take(&mut resolved_navigation[index]),
+                &mut text_bytes,
+            )?;
+        } else {
+            for chapter in &mut book.chapters {
+                if let Some(title) = resolved_navigation[index].get(&chapter.block_index) {
+                    chapter.title.clone_from(title);
+                }
+            }
+        }
     }
     Ok(book)
 }
@@ -505,24 +575,7 @@ fn resolve_reference(base: &str, reference: &str) -> Result<String, String> {
     if reference.is_empty() {
         return Err("EPUB 资源引用为空".into());
     }
-    let mut bytes = Vec::with_capacity(reference.len());
-    let input = reference.as_bytes();
-    let mut index = 0;
-    while index < input.len() {
-        if input[index] == b'%' {
-            let value = input
-                .get(index + 1..index + 3)
-                .and_then(|digits| std::str::from_utf8(digits).ok())
-                .and_then(|digits| u8::from_str_radix(digits, 16).ok())
-                .ok_or("EPUB 资源路径编码无效")?;
-            bytes.push(value);
-            index += 3;
-        } else {
-            bytes.push(input[index]);
-            index += 1;
-        }
-    }
-    let decoded = String::from_utf8(bytes).map_err(|_| "EPUB 资源路径编码无效")?;
+    let decoded = decode_reference_part(reference)?;
     if decoded.starts_with('/')
         || decoded.contains(['\\', ':', '?', '#'])
         || decoded.chars().any(char::is_control)
@@ -550,38 +603,167 @@ fn resolve_reference(base: &str, reference: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-fn collect_navigation(
-    element: &Element,
-    path: &str,
-    labels: &mut HashMap<String, String>,
-) -> Result<(), String> {
-    if element.name == "navpoint" {
-        if let (Some(label), Some(content)) = (element.child("navlabel"), element.child("content"))
-        {
-            if let Some(reference) = content.attribute("src") {
-                let destination = resolve_reference(path, reference)?;
-                let title = label.text();
-                if !title.is_empty() {
-                    labels.entry(destination).or_insert(title);
-                }
-            }
-        }
-    } else if element.name == "a" {
-        if let Some(reference) = element
-            .attribute("href")
-            .filter(|value| !value.starts_with('#'))
-        {
-            let destination = resolve_reference(path, reference)?;
-            let title = element.text();
-            if !title.is_empty() {
-                labels.entry(destination).or_insert(title);
-            }
+fn decode_reference_part(reference: &str) -> Result<String, String> {
+    let mut bytes = Vec::with_capacity(reference.len());
+    let input = reference.as_bytes();
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] == b'%' {
+            let value = input
+                .get(index + 1..index + 3)
+                .and_then(|digits| std::str::from_utf8(digits).ok())
+                .and_then(|digits| u8::from_str_radix(digits, 16).ok())
+                .ok_or("EPUB 资源路径编码无效")?;
+            bytes.push(value);
+            index += 3;
+        } else {
+            bytes.push(input[index]);
+            index += 1;
         }
     }
-    for child in &element.children {
-        if let Node::Element(child) = child {
-            collect_navigation(child, path, labels)?;
+    String::from_utf8(bytes).map_err(|_| "EPUB 资源路径编码无效".into())
+}
+
+fn collect_navigation(
+    document: &Element,
+    path: &str,
+    selected: &HashSet<String>,
+    ncx: bool,
+) -> Result<Navigation, String> {
+    let mut elements = Vec::new();
+    if ncx {
+        if let Some(nav_map) = document.child("navmap") {
+            nav_map.descendants("navpoint", &mut elements);
         }
+    } else {
+        let mut sections = Vec::new();
+        document.descendants("nav", &mut sections);
+        let toc = sections.iter().copied().find(|section| {
+            has_token(section, "epub:type", "toc") || has_token(section, "role", "doc-toc")
+        });
+        let untyped = sections.iter().copied().find(|section| {
+            section.attribute("epub:type").is_none() && section.attribute("role").is_none()
+        });
+        if let Some(toc) = toc
+            .or(untyped)
+            .or_else(|| sections.is_empty().then_some(document))
+        {
+            toc.descendants("a", &mut elements);
+        }
+    }
+    let mut navigation = Navigation::new();
+    let mut unique = HashSet::new();
+    for element in elements {
+        let link = if ncx {
+            element.child("navlabel").zip(
+                element
+                    .child("content")
+                    .and_then(|content| content.attribute("src")),
+            )
+        } else {
+            element.attribute("href").map(|href| (element, href))
+        };
+        let Some((label, href)) = link else { continue };
+        let Some((destination, fragment)) = navigation_target(path, href) else {
+            continue;
+        };
+        if !selected.contains(&destination) {
+            continue;
+        }
+        let title = bounded_chapter_title(&label.text());
+        if title.is_empty() || !unique.insert((destination.clone(), fragment.clone())) {
+            continue;
+        }
+        if unique.len() > MAX_CHAPTERS {
+            return Err("EPUB 目录超过 1000 项，已停止读取".into());
+        }
+        navigation
+            .entry(destination)
+            .or_default()
+            .push(NavigationLink { fragment, title });
+    }
+    Ok(navigation)
+}
+
+fn has_token(element: &Element, attribute: &str, token: &str) -> bool {
+    element
+        .attribute(attribute)
+        .is_some_and(|value| value.split_whitespace().any(|part| part == token))
+}
+
+fn navigation_target(path: &str, href: &str) -> Option<(String, Option<String>)> {
+    let (reference, fragment) = href
+        .trim()
+        .split_once('#')
+        .map_or((href.trim(), None), |(path, fragment)| {
+            (path, Some(fragment))
+        });
+    let destination = if reference.is_empty() && fragment.is_some() {
+        path.to_owned()
+    } else {
+        resolve_reference(path, reference).ok()?
+    };
+    let fragment = match fragment {
+        None | Some("") => None,
+        Some(raw) if raw.len() <= 4_096 && !raw.contains('#') => {
+            let decoded = decode_reference_part(raw).ok()?;
+            if decoded
+                .chars()
+                .any(|character| character.is_control() || character.is_whitespace())
+            {
+                return None;
+            }
+            Some(decoded)
+        }
+        _ => return None,
+    };
+    Some((destination, fragment))
+}
+
+fn apply_navigation(
+    book: &mut EpubBook,
+    targets: BTreeMap<usize, String>,
+    text_bytes: &mut usize,
+) -> Result<(), String> {
+    book.chapters.clear();
+    let extra = targets
+        .keys()
+        .filter(|index| !book.blocks[**index].heading)
+        .count();
+    if extra == 0 {
+        book.chapters = targets
+            .into_iter()
+            .map(|(block_index, title)| EpubChapter { title, block_index })
+            .collect();
+        return Ok(());
+    }
+    if book.blocks.len() + extra > MAX_BLOCKS {
+        return Err("EPUB 正文超过阅读上限（20 MB 或 40000 个段落）".into());
+    }
+    let mut navigation = targets.into_iter().peekable();
+    let blocks = std::mem::take(&mut book.blocks);
+    book.blocks.reserve(blocks.len() + extra);
+    for (index, block) in blocks.into_iter().enumerate() {
+        if navigation
+            .peek()
+            .is_some_and(|(target, _)| *target == index)
+        {
+            let (_, title) = navigation.next().unwrap();
+            let block_index = book.blocks.len();
+            if !block.heading {
+                push_block(
+                    book,
+                    EpubBlock {
+                        text: title.clone(),
+                        heading: true,
+                        image_index: None,
+                    },
+                    text_bytes,
+                )?;
+            }
+            book.chapters.push(EpubChapter { title, block_index });
+        }
+        book.blocks.push(block);
     }
     Ok(())
 }
@@ -643,6 +825,13 @@ fn push_block(book: &mut EpubBook, block: EpubBlock, text_bytes: &mut usize) -> 
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Anchor {
+    Unseen,
+    Found(usize),
+    Duplicate,
+}
+
 struct Renderer<'a, R: Read + Seek> {
     archive: &'a mut zip::ZipArchive<R>,
     entries: &'a HashMap<String, Entry>,
@@ -653,6 +842,7 @@ struct Renderer<'a, R: Read + Seek> {
     pending: String,
     skip_heading: Option<String>,
     meaningful: bool,
+    anchors: HashMap<&'a str, Anchor>,
 }
 
 impl<R: Read + Seek> Renderer<'_, R> {
@@ -668,6 +858,12 @@ impl<R: Read + Seek> Renderer<'_, R> {
             return Ok(());
         }
         if heading && !self.meaningful && self.skip_heading.as_deref() == Some(&text) {
+            let next_block = self.book.blocks.len();
+            for anchor in self.anchors.values_mut() {
+                if *anchor == Anchor::Found(next_block) {
+                    *anchor = Anchor::Found(next_block - 1);
+                }
+            }
             self.skip_heading = None;
             return Ok(());
         }
@@ -697,6 +893,29 @@ impl<R: Read + Seek> Renderer<'_, R> {
         Ok(())
     }
 
+    fn record_anchors(&mut self, element: &Element, position: usize) {
+        let ids = [
+            element.attribute("id"),
+            element.attribute("xml:id"),
+            (element.name == "a")
+                .then(|| element.attribute("name"))
+                .flatten(),
+        ];
+        for (index, id) in ids.iter().copied().enumerate() {
+            let Some(id) = id else { continue };
+            if ids[..index].contains(&Some(id)) {
+                continue;
+            }
+            if let Some(anchor) = self.anchors.get_mut(id) {
+                *anchor = if *anchor == Anchor::Unseen {
+                    Anchor::Found(position)
+                } else {
+                    Anchor::Duplicate
+                };
+            }
+        }
+    }
+
     fn element(&mut self, element: &Element) -> Result<(), String> {
         let name = element.name.as_str();
         if matches!(
@@ -717,8 +936,13 @@ impl<R: Read + Seek> Renderer<'_, R> {
         if name == "base" {
             return Err("EPUB 不支持改变资源根目录的 base 标签".into());
         }
-        if name == "img" || name == "image" {
+        let image = name == "img" || name == "image";
+        let boundary = is_boundary(name) || is_heading(name);
+        if boundary || image {
             self.flush(false)?;
+        }
+        self.record_anchors(element, self.book.blocks.len());
+        if image {
             let reference = element
                 .attribute(if name == "img" { "src" } else { "href" })
                 .ok_or("EPUB 插图缺少资源地址")?;
@@ -758,10 +982,6 @@ impl<R: Read + Seek> Renderer<'_, R> {
         if name == "br" {
             self.pending.push('\n');
             return Ok(());
-        }
-        let boundary = is_boundary(name) || is_heading(name);
-        if boundary {
-            self.flush(false)?;
         }
         self.children(element)?;
         if boundary {
@@ -1068,9 +1288,131 @@ mod tests {
             r#"<itemref idref="a"/><itemref idref="extra" linear="no"/>"#,
         );
         let book = fixture.book(&opf, &[("OEBPS/Text/a.xhtml", b"<html><body><p>Real text</p></body></html>"),
-            ("OEBPS/nav.xhtml", "<html><body><nav><a href=\"Text/a.xhtml#start\">原书任意章名</a></nav></body></html>".as_bytes())]).unwrap();
+            ("OEBPS/nav.xhtml", "<html><body><nav><a href=\"Text/a.xhtml\">原书任意章名</a></nav></body></html>".as_bytes())]).unwrap();
         assert_eq!(book.chapters[0].title, "原书任意章名");
         assert_eq!(book.chapters.len(), 1);
+    }
+
+    #[test]
+    fn maps_twenty_same_document_sections_without_adding_duplicate_heading_blocks() {
+        let fixture = Fixture::new();
+        let opf = package(
+            r#"<item id="nav" href="nav.xhtml" properties="nav" media-type="application/xhtml+xml"/>
+            <item id="contents" href="toc.xhtml" media-type="application/xhtml+xml"/>
+            <item id="a" href="Text/a.xhtml" media-type="application/xhtml+xml"/>"#,
+            r#"<itemref idref="nav"/><itemref idref="contents"/><itemref idref="a"/>"#,
+        );
+        let links: String = (1..=20)
+            .map(|index| {
+                format!("<li><a href=\"Text/a.xhtml#toc-{index}\">Chapter {index}</a></li>")
+            })
+            .collect();
+        let nav = format!(
+            "<html xmlns:epub='http://www.idpf.org/2007/ops'><body><nav epub:type='landmarks'><a href='toc.xhtml'>Landmark</a></nav><nav epub:type='toc'><ol>{links}</ol></nav></body></html>"
+        );
+        let sections: String = (1..=20).map(|index| {
+            format!("<span id=\"toc-{index}\"></span><h2>Chapter {index}</h2><p>Content {index}</p>")
+        }).collect();
+        let body =
+            format!("<html><body><h1>Book title</h1><p>Introduction</p>{sections}</body></html>");
+        let book = fixture
+            .book(
+                &opf,
+                &[
+                    ("OEBPS/nav.xhtml", nav.as_bytes()),
+                    (
+                        "OEBPS/toc.xhtml",
+                        b"<html><body><p>Print contents</p></body></html>",
+                    ),
+                    ("OEBPS/Text/a.xhtml", body.as_bytes()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(book.chapters.len(), 20);
+        for (index, chapter) in book.chapters.iter().enumerate() {
+            let number = index + 1;
+            assert_eq!(chapter.title, format!("Chapter {number}"));
+            let target = &book.blocks[chapter.block_index];
+            assert!(target.heading);
+            assert_eq!(target.text, chapter.title);
+            assert_eq!(
+                book.blocks[chapter.block_index + 1].text,
+                format!("Content {number}")
+            );
+            assert_eq!(
+                book.blocks
+                    .iter()
+                    .filter(|block| block.heading && block.text == chapter.title)
+                    .count(),
+                1
+            );
+        }
+        assert!(book
+            .chapters
+            .windows(2)
+            .all(|pair| pair[0].block_index < pair[1].block_index));
+    }
+
+    #[test]
+    fn maps_encoded_self_links_and_empty_anchors_without_accepting_unusable_targets() {
+        let fixture = Fixture::new();
+        let opf = package(
+            r#"<item id="a" href="Text/a.xhtml" properties="nav" media-type="application/xhtml+xml"/>"#,
+            r#"<itemref idref="a"/>"#,
+        );
+        let body = r##"<html><body><nav role="doc-toc">
+            <a href="#last">Last</a><a href="#%E5%BA%8F">Start from anchor</a><a href="#between">Read the paragraph</a>
+            <a href="#last">Duplicate link</a><a href="#missing">Missing</a><a href="#discarded">Hidden</a>
+            <a href="#twice">Ambiguous</a><a href="#unused">End only</a><a href="#bad%ZZ">Bad percent</a>
+            <a href="#bad%00">Control</a><a href="https://example.invalid/a.xhtml#last">Remote</a>
+            <a href="../../../Text/a.xhtml#last">Traversal</a><a href="..%2f..%2f..%2fa.xhtml#last">Encoded traversal</a>
+            <a href="a.xhtml?credential=abc#last">Query</a></nav>
+            <h1 id="序">Opening title</h1><p>Opening body.</p><script id="discarded">No script</script>
+            <a name="between"/><p>Precise paragraph.</p><span id="twice"/><span id="twice"/>
+            <h2 xml:id="last">Final title</h2><p>Closing body.</p><span id="unused"/></body></html>"##;
+        let book = fixture
+            .book(&opf, &[("OEBPS/Text/a.xhtml", body.as_bytes())])
+            .unwrap();
+        assert_eq!(
+            book.chapters
+                .iter()
+                .map(|chapter| chapter.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Start from anchor", "Read the paragraph", "Last"]
+        );
+        for (index, chapter) in book.chapters.iter().enumerate() {
+            assert!(book.blocks[chapter.block_index].heading);
+            assert_eq!(
+                book.blocks[chapter.block_index + 1].text,
+                ["Opening body.", "Precise paragraph.", "Closing body."][index]
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_spine_fallback_when_anchor_is_absent_and_prefers_ncx_when_epub_nav_has_no_match() {
+        let fixture = Fixture::new();
+        let body = b"<html><body><h1><span id='actual'>Fallback title</span></h1><p>Complete prose.</p></body></html>";
+        let nav =
+            b"<html><body><nav><a href='Text/a.xhtml#missing'>False title</a></nav></body></html>";
+        let publisher_nav = r#"<item id="a" href="Text/a.xhtml" media-type="application/xhtml+xml"/>
+            <item id="nav" href="nav.xhtml" properties="nav" media-type="application/xhtml+xml"/>"#;
+        let no_match = fixture
+            .book(
+                &package(publisher_nav, r#"<itemref idref="a"/>"#),
+                &[("OEBPS/Text/a.xhtml", body), ("OEBPS/nav.xhtml", nav)],
+            )
+            .unwrap();
+        assert_eq!(no_match.chapters[0].title, "Fallback title");
+        assert_eq!(no_match.chapters[0].block_index, 0);
+        let ncx = b"<ncx><navMap><navPoint><navLabel><text>NCX start</text></navLabel><content src='Text/a.xhtml#actual'/></navPoint></navMap></ncx>";
+        let with_ncx = fixture.book(&package(&format!(r#"{publisher_nav}<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>"#), r#"<itemref idref="a"/>"#), &[
+            ("OEBPS/Text/a.xhtml", body), ("OEBPS/nav.xhtml", nav), ("OEBPS/toc.ncx", ncx),
+        ]).unwrap();
+        assert_eq!(with_ncx.chapters.len(), 1);
+        assert_eq!(with_ncx.chapters[0].title, "NCX start");
+        assert_eq!(with_ncx.chapters[0].block_index, 0);
+        assert_eq!(with_ncx.blocks[1].text, "Complete prose.");
     }
 
     #[test]

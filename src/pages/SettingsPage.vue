@@ -55,6 +55,7 @@ function submit(): void {
       validateEndpoint(settings.value.qbittorrentEndpoint, "qBittorrent");
     }
     settings.value.maxConcurrentDownloads = clampNumber(settings.value.maxConcurrentDownloads, 1, android ? 3 : 20, 3);
+    settings.value.httpConnectionsPerServer = clampNumber(settings.value.httpConnectionsPerServer ?? 8, 1, 8, 8);
     speedLimitKib.value = clampNumber(speedLimitKib.value, 0, 1024 * 1024, 0);
     settings.value.speedLimitBytesPerSecond = speedLimitKib.value * 1024;
     settings.value.pollIntervalMs = clampNumber(settings.value.pollIntervalMs, 1000, 60000, 2500);
@@ -147,7 +148,8 @@ function restoreSaved(): void {
 
     <section class="card">
       <div class="card-heading"><div><h3>下载调度</h3><p class="muted">{{ android ? '最多同时下载 3 个直链文件，限速用于新建任务，0 为不限速。请保持应用在前台；系统结束应用后可重新打开并继续。' : '内置 aria2 的并发数量和单任务限速会在任务状态刷新时同步。每个任务各自限速，0 为不限速；qBittorrent 已有任务的限速请在其客户端调整。提高并发不会增加资源的在线节点。' }}</p></div></div>
-      <div class="scheduling-settings"><label>最大并发任务数<input v-model.number="settings.maxConcurrentDownloads" type="number" min="1" :max="android ? 3 : 20" required /></label><label>单任务限速（KiB/s，0 为不限速）<input v-model.number="speedLimitKib" type="number" min="0" max="1048576" required /></label><label>状态刷新间隔（毫秒）<input v-model.number="settings.pollIntervalMs" type="number" min="1000" max="60000" required /></label></div>
+      <div class="scheduling-settings" :class="{ 'desktop-http-settings': !android }"><label>最大并发任务数<input v-model.number="settings.maxConcurrentDownloads" type="number" min="1" :max="android ? 3 : 20" required /></label><label v-if="!android">每文件 HTTP 连接数<input v-model.number="settings.httpConnectionsPerServer" type="number" min="1" max="8" required /></label><label>单任务限速（KiB/s，0 为不限速）<input v-model.number="speedLimitKib" type="number" min="0" max="1048576" required /></label><label>状态刷新间隔（毫秒）<input v-model.number="settings.pollIntervalMs" type="number" min="1000" max="60000" required /></label></div>
+      <p v-if="!android" class="hint">HTTP 连接数用于之后开始或重新添加的直链任务；已有任务不会为此重新启动。实际连接数取决于文件大小和服务器的 Range 支持。连接限速可能受益于多连接，若出现限流或变慢，可降低此值。</p>
       <label v-if="!android" class="auto-rename-option"><input v-model="settings.autoRenameDownloads" type="checkbox" /><span>下载完成后自动命名</span></label>
       <p v-if="!android" class="hint">aria2 单文件完成后，按关联作品、可靠集数和原扩展名在当前目录改名；重名不覆盖。多文件请在下载中心逐项预览；qBittorrent 请在其客户端改名以保留做种。</p>
     </section>
@@ -160,4 +162,5 @@ function restoreSaved(): void {
 .legal-notices{min-width:0}.legal-notices summary{cursor:pointer;color:#846596;font-size:13px}.legal-notices pre{max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;font-size:11px;color:#867490;user-select:text}
 .portable-mode-note{border:1px solid #e8deee;background:#faf6fd;border-radius:10px;padding:14px 16px;margin-bottom:20px;color:#846596;font-size:12px;overflow-wrap:anywhere}.portable-mode-note p{margin:6px 0 0;line-height:1.8;color:#9882a6}
 .auto-rename-option{display:flex;align-items:center;gap:8px;margin-top:20px;font-size:12px}.auto-rename-option input{width:auto;accent-color:#a282bc}
+@media(min-width:1100px){.scheduling-settings.desktop-http-settings{grid-template-columns:repeat(4,minmax(0,1fr))}}
 </style>

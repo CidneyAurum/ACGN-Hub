@@ -445,7 +445,7 @@ function rebuildLocalRecords(): void {
       <button class="primary-button" :disabled="adding" type="submit">{{ adding ? "创建中…" : "开始下载" }}</button>
     </form>
     <p v-if="formError || store.error" class="error-message">{{ formError || store.error }}</p>
-    <p class="hint">{{ android ? '使用安卓原生 HTTP 下载，请保持应用在前台。关闭或系统结束应用后，重新打开可继续未完成任务；暂不支持磁力与种子。' : '默认使用内置 aria2；qBittorrent 可在设置中选用。更换目录不会移动已有任务文件。' }}</p>
+    <p class="hint">{{ android ? '请在前台下载 HTTP 文件。短暂断网时会尝试续传，关闭后可重新打开并继续未完成任务。磁力与种子需使用电脑版。' : '默认使用内置 aria2；qBittorrent 可在设置中选用。更换目录不会移动已有任务文件。' }}</p>
   </section>
 
   <section class="card">

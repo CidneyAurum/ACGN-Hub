@@ -27,6 +27,12 @@ export class MobileHttpClient implements DownloadEngine {
     if (status?.state === "completed") throw new Error("文件已完成下载，请刷新后查看成品");
   }
   async resume(taskId: string): Promise<void> { await invoke("mobile_http_resume", { taskId }); }
+  async resumeWithTarget(taskId: string, target: DownloadTarget): Promise<void> {
+    let url: URL;
+    try { url = new URL(target.url); } catch { throw new Error("来源没有返回有效的 HTTPS 文件链接"); }
+    if (target.protocol !== "http" || url.protocol !== "https:" || url.username || url.password || url.hash) throw new Error("来源没有返回有效的 HTTPS 文件链接");
+    await invoke("mobile_http_resume", { taskId, replacementUrl: url.toString() });
+  }
   async cancel(taskId: string): Promise<void> {
     const status = await invoke<NativeStatus>("mobile_http_cancel", { taskId });
     if (status?.state === "completed") throw new Error("文件已完成下载，请刷新后查看成品");

@@ -35,10 +35,23 @@ describe("Wenku8EpubSourceProvider", () => {
     const second = await provider.search({ ...authorQuery, page: 2 });
     expect(first).toHaveLength(40);
     expect(second).toHaveLength(3);
+    expect((await provider.searchPage(authorQuery)).hasMore).toBe(true);
+    expect((await provider.searchPage({ ...authorQuery, page: 2 })).hasMore).toBe(false);
     expect(new Set([...first, ...second].map((item) => item.sourceItemId)).size).toBe(43);
     expect(first.every((item) => (item.raw?.authors as string[]).includes("入间人间"))).toBe(true);
     // Short prefixes and a character merely contained in an author's name are not authorship.
     expect(await provider.search({ ...query, keyword: "入间" })).toEqual([]);
+  });
+
+  it("parses illustrated editions when legacy WebView has no Object.hasOwn", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(Object, "hasOwn")!;
+    Object.defineProperty(Object, "hasOwn", { configurable: true, value: undefined });
+    try {
+      const catalog = { "1": { ...book(1), variants: { orig: { repo: "mojimoon/wenku8-epub", tag: "book-1", volumes: [{ ...volume(), file: "orig-v01.epub" }] } } } };
+      const provider = new Wenku8EpubSourceProvider(undefined, { fetcher: async () => response(catalog) });
+      const resources = await provider.listResources("1");
+      expect(resources[0].metadata.imageQuality).toBe("orig");
+    } finally { Object.defineProperty(Object, "hasOwn", descriptor); }
   });
 
   it("does not turn a withdrawn original into a downloadable spin-off, even if obsolete volumes remain", async () => {

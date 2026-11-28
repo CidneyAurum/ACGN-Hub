@@ -1,13 +1,14 @@
-import { timeoutSignal } from "@/shared/abort-signals";
+import { disposeAbortSignal, throwIfAborted, timeoutSignal } from "@/shared/abort-signals";
 import { invoke } from "@tauri-apps/api/core";
 import { z } from "zod";
-import type { SourceHealth, SourceProvider, SourceSearchQuery, SourceSearchResult } from "@/application/source-ports";
+import type { SourceHealth, SourceProvider, SourceSearchPage, SourceSearchQuery, SourceSearchResult } from "@/application/source-ports";
 import type { DownloadTarget } from "@/domain/download";
 import type { NovelDownloadDescriptor, NovelDownloadInput, NovelDownloadResult } from "@/domain/novel";
 import type { MediaType } from "@/domain/media";
 import type { ResourceItem } from "@/domain/resource";
 import { matchAuthorName } from "@/domain/author";
 import { createJsonFetcher, type JsonFetcher } from "@/infrastructure/metadata/json-transport";
+import { abortableRequest } from "@/infrastructure/metadata/abortable-request";
 import { isTauriRuntime } from "@/shared/runtime";
 import { parseDownloadTarget } from "@/shared/validation";
 import { MemoryCache } from "@/infrastructure/metadata/memory-cache";
@@ -56,10 +57,8 @@ interface Volume {
   chapters: Array<{ nid: number; vid: number; cid: number; title: string }>;
 }
 interface Chapter {
-  cid: number;
   title: string;
-  content?: string;
-  images?: unknown[];
+  text: string;
 }
 
 interface LNovelSourceProviderOptions {
@@ -70,7 +69,25 @@ interface LNovelSourceProviderOptions {
 
 const CATALOG_TTL_MS = 30 * 60 * 1000;
 const SEARCH_PAGE_SIZE = 40;
+const CHAPTER_CONCURRENCY = 3;
 const sharedCaches = new WeakMap<JsonFetcher, MemoryCache>();
+const chapterSlots = new Map<string, { active: number; waiting: Array<() => void> }>();
+
+async function withChapterSlot<T>(origin: string, read: () => Promise<T>): Promise<T> {
+  let slots = chapterSlots.get(origin);
+  if (!slots) {
+    slots = { active: 0, waiting: [] };
+    chapterSlots.set(origin, slots);
+  }
+  if (slots.active < CHAPTER_CONCURRENCY) slots.active++;
+  else await new Promise<void>((ready) => slots.waiting.push(ready));
+  try { return await read(); }
+  finally {
+    const next = slots.waiting.shift();
+    if (next) next();
+    else if (--slots.active === 0) chapterSlots.delete(origin);
+  }
+}
 
 interface NovelResourceEntry {
   nid: number;
@@ -106,18 +123,22 @@ export class LNovelSourceProvider implements SourceProvider {
   }
 
   async search(query: SourceSearchQuery): Promise<SourceSearchResult[]> {
-    if (query.mediaType !== "novel") return [];
+    return (await this.searchPage(query)).items;
+  }
+
+  async searchPage(query: SourceSearchQuery): Promise<SourceSearchPage> {
+    if (query.mediaType !== "novel") return { items: [], hasMore: false };
     const page = query.page ?? 1;
     if (!Number.isSafeInteger(page) || page < 1) throw new Error("LNovel 搜索页码无效");
     const directId = novelIdFromQuery(query.keyword, this.baseUrl);
     if (directId !== undefined) {
-      if (page > 1) return [];
+      if (page > 1) return { items: [], hasMore: false };
       const novel = await this.loadNovel(directId);
-      return [{ sourceId: this.id, sourceItemId: String(directId), title: novel.name,
-        ...(novel.cover ? { coverUrl: novel.cover } : {}), raw: novelSearchMetadata(novel) }];
+      return { items: [{ sourceId: this.id, sourceItemId: String(directId), title: novel.name,
+        ...(novel.cover ? { coverUrl: novel.cover } : {}), raw: novelSearchMetadata(novel) }], hasMore: false };
     }
     const terms = sourceSearchTerms(query.keyword, query.aliases);
-    if (!terms.length) return [];
+    if (!terms.length) return { items: [], hasMore: false };
     let catalog: CatalogNovel[] = [];
     let catalogFailure: unknown;
     try { catalog = await this.loadCatalog(); } catch (cause) { catalogFailure = cause; }
@@ -139,9 +160,8 @@ export class LNovelSourceProvider implements SourceProvider {
       .filter((item) => item.isDeleted !== true)
       .map((item) => ({ item, score: Math.max(sourceTitleMatch(item.name, terms, [], { allowShortCjk: true }).score, authorMatch(item.authors, terms) ? 100 : 0) }))
       .filter(({ score }) => score > 0)
-      .sort((left, right) => right.score - left.score || left.item.nid - right.item.nid)
-      .slice((page - 1) * SEARCH_PAGE_SIZE, page * SEARCH_PAGE_SIZE);
-    return matched.map(({ item }) => {
+      .sort((left, right) => right.score - left.score || left.item.nid - right.item.nid);
+    const items = matched.slice((page - 1) * SEARCH_PAGE_SIZE, page * SEARCH_PAGE_SIZE).map(({ item }) => {
       return {
         sourceId: this.id,
         sourceItemId: String(item.nid),
@@ -150,6 +170,7 @@ export class LNovelSourceProvider implements SourceProvider {
         raw: novelSearchMetadata(item),
       };
     });
+    return { items, hasMore: matched.length > page * SEARCH_PAGE_SIZE };
   }
 
   async listResources(sourceItemId: string): Promise<ResourceItem[]> {
@@ -208,42 +229,63 @@ export class LNovelSourceProvider implements SourceProvider {
   }
 
   async downloadNovel(resourceId: string, input: NovelDownloadInput): Promise<NovelDownloadResult> {
-    if (!isTauriRuntime()) throw new Error("轻小说 TXT 下载只在桌面端可用");
+    if (!isTauriRuntime()) throw new Error("轻小说 TXT 下载需要使用客户端");
+    const checkCancelled = () => { if (input.isCancelled?.()) throw new Error("轻小说任务已取消"); };
+    checkCancelled();
     const entry = this.entryFor(resourceId);
     const novel = await this.loadNovel(entry.nid);
+    checkCancelled();
     const volume = await this.loadVolume(entry.nid, entry.volumeId);
-    if (!volume.chapters.length) throw new Error("该分卷没有可下载章节，未生成空 TXT");
-    const seriesTitle = entry.seriesTitle || novel.name;
-    const parts = [`${seriesTitle}\n${volume.name}\n`, "TXT 纯文本版本，不含原书插图。\n", "=".repeat(40), "\n\n"];
-    input.onProgress?.({ stage: "downloading", completed: 0, total: volume.chapters.length, detail: "正在读取章节" });
+    checkCancelled();
+    const total = volume.chapters.length;
+    if (!total) throw new Error("该分卷没有可下载章节，未生成空 TXT");
+    const chapters = new Array<string>(total);
+    input.onProgress?.({ stage: "downloading", completed: 0, total, detail: "正在读取章节" });
+    let cursor = 0;
+    let completed = 0;
     let textChapters = 0;
-    for (const [index, chapterRef] of volume.chapters.entries()) {
-      if (input.isCancelled?.()) throw new Error("轻小说任务已取消");
-      const chapter = await this.loadChapter(entry.nid, entry.volumeId, chapterRef.cid);
-      const plain = novelHtmlToText(chapter.content ?? "");
-      const hasImages = Boolean(chapter.images?.length) || /<img\b/i.test(chapter.content ?? "");
-      if (!plain && !hasImages) throw new Error(`章节「${chapter.title}」内容为空，已停止生成以避免缺章`);
-      const text = plain || "[本章为图片，TXT 版本不含插图]";
-      if (plain) textChapters += 1;
-      const block = `\n\n${chapter.title}\n${"-".repeat(24)}\n${text}\n`;
-      parts.push(block);
-      input.onProgress?.({
-        stage: "downloading",
-        completed: index + 1,
-        total: volume.chapters.length,
-        detail: `已读取第 ${index + 1}/${volume.chapters.length} 章`,
-      });
-    }
+    let failure: { cause: unknown } | undefined;
+    const worker = async () => {
+      while (!failure && cursor < total) {
+        try {
+          checkCancelled();
+          const index = cursor++;
+          const chapter = await withChapterSlot(this.baseUrl, async () => {
+            if (failure) return;
+            try {
+              checkCancelled();
+              return await this.loadChapter(entry.nid, entry.volumeId, volume.chapters[index].cid);
+            } catch (cause) {
+              failure ??= { cause };
+              return;
+            }
+          });
+          if (failure || !chapter) return;
+          checkCancelled();
+          if (chapter.text) textChapters++;
+          const text = chapter.text || "[本章为图片，TXT 版本不含插图]";
+          chapters[index] = `\n\n${chapter.title}\n${"-".repeat(24)}\n${text}\n`;
+          completed++;
+          input.onProgress?.({ stage: "downloading", completed, total, detail: `已读取 ${completed} / ${total} 章` });
+        } catch (cause) {
+          failure ??= { cause };
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(total, CHAPTER_CONCURRENCY) }, worker));
+    checkCancelled();
+    if (failure) throw failure.cause;
     if (!textChapters) throw new Error("本卷仅含图片，没有可生成 TXT 的正文");
-    const content = parts.join("").trim() + "\n";
-    if (input.isCancelled?.()) throw new Error("轻小说任务已取消");
-    input.onProgress?.({ stage: "packaging", completed: volume.chapters.length, total: volume.chapters.length, detail: "正在写入 TXT" });
+    const header = `${entry.seriesTitle || novel.name}\n${volume.name}\nTXT 纯文本版本，不含原书插图。\n${"=".repeat(40)}\n\n`;
+    const content = (header + chapters.join("")).trim() + "\n";
+    input.onProgress?.({ stage: "packaging", completed: total, total, detail: "正在写入 TXT" });
+    checkCancelled();
     await invoke("write_text_file", {
       content,
       outputRoot: input.outputRoot,
       outputPath: input.outputPath,
     });
-    return { outputPath: input.outputPath, chapterCount: volume.chapters.length, characterCount: content.length };
+    return { outputPath: input.outputPath, chapterCount: total, characterCount: content.length };
   }
 
   async healthCheck(): Promise<SourceHealth> {
@@ -304,7 +346,10 @@ export class LNovelSourceProvider implements SourceProvider {
       if (chapter.cid !== cid || chapter.nid !== undefined && chapter.nid !== nid || chapter.vid !== undefined && chapter.vid !== vid) {
         throw new Error("LNovel 返回了其它作品或卷的章节，已停止下载");
       }
-      return chapter as unknown as Chapter;
+      const text = novelHtmlToText(chapter.content);
+      const hasImages = chapter.images.length > 0 || /<img\b/i.test(chapter.content);
+      if (!text && !hasImages) throw new Error(`章节「${chapter.title}」内容为空，已停止生成以避免缺章`);
+      return { title: chapter.title, text };
     });
   }
 
@@ -335,21 +380,24 @@ export class LNovelSourceProvider implements SourceProvider {
   }
 
   private async fetchJson(url: string, timeoutMs = this.timeoutMs): Promise<unknown> {
-    const response = await this.fetcher(url, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      signal: timeoutSignal(timeoutMs),
-      timeoutMs,
-    });
-    let body: unknown;
-    try { body = await response.json(); }
-    catch {
-      if (response.status >= 200 && response.status < 300) throw new Error("LNovel API 未返回有效 JSON，未把网页或错误页当作小说正文");
+    const signal = timeoutSignal(timeoutMs);
+    try {
+      const response = await abortableRequest(() => this.fetcher(url, {
+        method: "GET", headers: { Accept: "application/json" }, signal, timeoutMs,
+      }), signal);
+      let body: unknown;
+      try { body = await abortableRequest(() => response.json(), signal); }
+      catch {
+        throwIfAborted(signal);
+        if (response.status >= 200 && response.status < 300) throw new Error("LNovel API 未返回有效 JSON，未把网页或错误页当作小说正文");
+      }
+      if (response.status < 200 || response.status >= 300 || body && typeof body === "object" && "ok" in body && body.ok === false) {
+        throw new Error(lnovelErrorMessage(response.status, body));
+      }
+      return body;
+    } finally {
+      disposeAbortSignal(signal);
     }
-    if (response.status < 200 || response.status >= 300 || body && typeof body === "object" && "ok" in body && body.ok === false) {
-      throw new Error(lnovelErrorMessage(response.status, body));
-    }
-    return body;
   }
 }
 

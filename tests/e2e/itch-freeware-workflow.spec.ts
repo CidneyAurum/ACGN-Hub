@@ -142,15 +142,65 @@ test("official freeware separates platforms and queues fresh file signatures whi
   expect(network.signed).toHaveLength(2);
   expect(network.signed[0]).not.toBe(network.signed[1]);
   const retried = mockNetwork.calls.filter((call) => call.method === "aria2.addUri")[1];
-  expect(retried.params).toEqual(expect.arrayContaining([[network.signed[1]], expect.objectContaining({ out: filename })]));
-  await expect(taskRow.locator('[data-state="downloading"]')).toBeVisible();
+  const retriedFilename = (retried.params.at(-1) as { out: string }).out;
+  expect(retried.params).toEqual(expect.arrayContaining([[network.signed[1]]]));
+  expect(retriedFilename.startsWith(filename.replace(/\.zip$/i, "") + " - 重试 ")).toBe(true);
+  expect(retriedFilename).toMatch(/\.zip$/i);
+  await expect(page.locator("article.task-row").filter({ hasText: retriedFilename }).locator('[data-state="downloading"]')).toBeVisible();
   const tasks = await page.evaluate(() => JSON.parse(localStorage.getItem("acgn-hub.download-tasks.v1") ?? "[]"));
   expect(tasks).toHaveLength(1);
-  expect(tasks[0]).toMatchObject({ id: persisted.task.id, resourceId, sourceUrl: stableUrl, filename, state: "downloading" });
+  expect(tasks[0]).toMatchObject({ id: persisted.task.id, resourceId, sourceUrl: stableUrl, filename: retriedFilename, state: "downloading" });
   expect(JSON.stringify(tasks)).not.toContain("X-Amz-Signature");
   await page.goto(workUrl);
   await expect(rows).toHaveCount(3);
   expect(mockNetwork.calls.filter((call) => call.method === "aria2.addUri")).toHaveLength(2);
+});
+
+test("Cyber Obsession lists the author's three releases and queues the Windows package", async ({ page, mockNetwork }) => {
+  const author = "https://izumi-games.itch.io";
+  const slug = "/cyber-obsession";
+  const sourcePage = author + slug;
+  const signedUrl = "https://itchio-mirror.fixed123.r2.cloudflarestorage.com/release.zip?X-Amz-Signature=fixed";
+  const requests: string[] = [];
+  await page.route(`${author}/**`, async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    requests.push(path);
+    const text = (body: string) => route.fulfill({ contentType: "text/html", body });
+    const json = (body: unknown) => route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
+    if (path === slug) return text(`<html><body><script>init_ViewGame('#game', ${JSON.stringify({ generate_download_url: sourcePage + "/download_url",
+      game: { id: 4014918, slug: "cyber-obsession", min_price: 0, actual_price: 0 } })});</script></body></html>`);
+    const csrfMeta = `<meta name="csrf_token" value="${csrf}">`;
+    if (path === slug + "/purchase") return text(`<html><head>${csrfMeta}</head><body><a class="direct_download_btn">Free downloads</a></body></html>`);
+    if (path === slug + "/download_url") return json({ url: sourcePage + "/download/fixture" });
+    if (path === slug + "/download/fixture") return text(`<html><head>${csrfMeta}</head><body>${[
+      upload("20779958", "CyberObsession-2.3.0-pc.zip", ["windows8", "tux"]),
+      upload("20779959", "CyberObsession-2.3.0-mac.zip", ["apple"]),
+      upload("20779960", "CyberObsession-2.3.0-release.apk", ["android"]),
+    ].join("").replaceAll("Version 1.55", "")}</body></html>`);
+    if (path === slug + "/file/20779958") return json({ url: signedUrl });
+    throw new Error("Unexpected author request: " + path);
+  });
+  await page.addInitScript(() => localStorage.setItem("acgn-hub.settings.v1", JSON.stringify({ incomingDirectory: "D:\\ACGN-E2E\\Incoming" })));
+  await page.goto("/#/resources?type=visual_novel&provider=itch_freeware&q=Cyber%20Obsession");
+  await page.getByRole("button", { name: "启用此来源并搜索", exact: true }).click();
+  const choice = page.locator(".resource-work-card").filter({ hasText: "Cyber Obsession" });
+  await expect(choice).toContainText("Izumi Games");
+  await choice.getByRole("button", { name: "选择作品并查看资源", exact: true }).click();
+  const panel = page.getByRole("region", { name: "作品资源", exact: true });
+  const rows = panel.locator(".subject-resource-item");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.filter({ hasText: "Android" })).toContainText("APK");
+  await expect(rows.filter({ hasText: "macOS" })).toContainText("ZIP");
+  const windows = rows.filter({ hasText: "Windows / Linux" });
+  await expect(windows).toContainText(/简体中文.*繁体中文/);
+  expect(requests.filter((path) => path.includes("/file/"))).toEqual([]);
+  await windows.getByRole("button").click();
+  await expect.poll(() => mockNetwork.calls.filter((call) => call.method === "aria2.addUri")).toHaveLength(1);
+  const add = mockNetwork.calls.find((call) => call.method === "aria2.addUri")!;
+  expect(add.params.slice(-2)).toEqual([[signedUrl], expect.objectContaining({ out: "Cyber Obsession - 简繁中文 - Windows-Linux - v2.3.0.zip" })]);
+  const tasks = await page.evaluate(() => localStorage.getItem("acgn-hub.download-tasks.v1") ?? "[]");
+  expect(JSON.parse(tasks)).toMatchObject([{ sourceUrl: `${sourcePage}?acgn_upload=20779958`, resourceId: "itch_freeware:izumi-games/cyber-obsession:20779958" }]);
+  expect(tasks).not.toContain("X-Amz-Signature");
 });
 
 test("a duplicate official file cannot replace the previous work's saved resource association", async ({ page, mockNetwork }) => {

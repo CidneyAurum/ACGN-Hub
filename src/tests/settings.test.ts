@@ -25,12 +25,36 @@ describe("settings", () => {
     vi.stubGlobal("localStorage", storage);
     const settings = loadSettings();
     settings.maxConcurrentDownloads = 5;
+    settings.httpConnectionsPerServer = 3;
     settings.speedLimitBytesPerSecond = 1024;
     settings.pollIntervalMs = 5000;
     settings.autoRenameDownloads = false;
     saveSettings(settings);
 
-    expect(loadSettings()).toMatchObject({ maxConcurrentDownloads: 5, speedLimitBytesPerSecond: 1024, pollIntervalMs: 5000, autoRenameDownloads: false });
+    expect(loadSettings()).toMatchObject({ maxConcurrentDownloads: 5, httpConnectionsPerServer: 3, speedLimitBytesPerSecond: 1024, pollIntervalMs: 5000, autoRenameDownloads: false });
+  });
+
+  it("defaults HTTP connections for existing profiles and bounds malformed preferences", () => {
+    const storage = new MemoryStorage();
+    vi.stubGlobal("localStorage", storage);
+    expect(loadSettings().httpConnectionsPerServer).toBe(8);
+    for (const [saved, expected] of [[99, 8], [0, 1], [4.4, 4], ["bad", 8], [null, 8]] as const) {
+      storage.setItem("acgn-hub.settings.v1", JSON.stringify({ httpConnectionsPerServer: saved }));
+      expect(loadSettings().httpConnectionsPerServer).toBe(expected);
+    }
+  });
+
+  it("preserves a valid desktop HTTP preference while using Android's native engine", () => {
+    const storage = new MemoryStorage();
+    storage.setItem("acgn-hub.settings.v1", JSON.stringify({ httpConnectionsPerServer: 4 }));
+    vi.stubGlobal("localStorage", storage);
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: {}, dispatchEvent: vi.fn() });
+    vi.stubGlobal("navigator", { userAgent: "Android" });
+    const settings = loadSettings();
+    expect(settings.httpDownloadEngine).toBe("mobile_http");
+    expect(settings.httpConnectionsPerServer).toBe(4);
+    saveSettings(settings);
+    expect(loadSettings().httpConnectionsPerServer).toBe(4);
   });
 
   it("preserves a deliberately configured external aria2 port", () => {

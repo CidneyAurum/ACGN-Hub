@@ -32,4 +32,21 @@ describe("source-owned expiring downloads", () => {
     expect(resolve).not.toHaveBeenCalled();
     await expect(resolveSourceDownloadTarget(task, { findResource: async () => resource, resolve })).rejects.toThrow("HTTPS");
   });
+
+  it("resolves LetMoe's stable mirror identity only after a matching direct-file association exists", async () => {
+    const stable = "https://www.letmoe.com/resource/16273?acgn_file=40091";
+    const id = "letmoe:https://www.letmoe.com:572:16273:40091";
+    const selected = { ...resource, id, sourceId: "letmoe:https://www.letmoe.com", sourceItemId: "572", targetUrl: stable,
+      metadata: { needsFreshDownloadTarget: true, downloadMode: "direct_file" } };
+    const download = { ...task, resourceId: id, sourceUrl: stable };
+    const resolve = vi.fn(async () => ({ protocol: "http" as const, url: "https://dl.imoe.uk/letmoe/0d2b07a8-a1a6-4c5b-a388-cc9c5e4b5e04.zip" }));
+    expect(requiresFreshSourceTarget(download)).toBe(true);
+    await expect(resolveSourceDownloadTarget(download, { findResource: async () => selected, resolve })).resolves.toMatchObject({ url: expect.stringContaining("dl.imoe.uk") });
+    expect(resolve).toHaveBeenCalledWith(id);
+    for (const change of [{ ...selected, sourceId: resource.sourceId }, { ...selected, id: "other" }, { ...selected, metadata: { needsFreshDownloadTarget: true, downloadMode: "external_link" } }]) {
+      resolve.mockClear();
+      await expect(resolveSourceDownloadTarget(download, { findResource: async () => change, resolve })).rejects.toThrow("来源记录不可用");
+      expect(resolve).not.toHaveBeenCalled();
+    }
+  });
 });

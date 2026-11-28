@@ -86,9 +86,11 @@ Galgame 扩展真红小站原文合集文件目录，保留中文 Windows 版本
 | 漫画补充 | MangaDex | 多语言章节原图；是否有中文取决于所选章节 |
 | 日轻中文 EPUB | Wenku8 社区归档 | 预生成分卷 EPUB，优先较高质量插图版本；需访问 GitHub，已下架作品不提供附件 |
 | 日轻中文文本 | LNovel | 来源可公开读取的分卷生成 TXT；不含插图 |
+| 作者授权小说（本地新增） | 作者发布精选 | 《空間魔導書與少年魔法師》全书 283 章，繁体 TXT，无插图，CC BY 4.0；默认关闭 |
 | Galgame 文件 | 真红小站 | 中文目录及原文合集中的文件直链，保留版本和分卷信息 |
-| 作者官方免费游戏 | itch.io 精选 | 三部经核查的免费完整视觉小说；按平台列文件，下载时刷新官网链接，涵盖中文及英文作品 |
+| 作者官方免费游戏 | itch.io 精选 | 六部经核查的免费完整视觉小说，新增简体中文《The Ice Cream Culprit》；含《Cyber Obsession》和《Mistbound》，按平台列文件，下载时刷新官网链接 |
 | Galgame 多版本目录 | ShionLib | 版本、平台、文件与哈希信息；获取实际链接可能需要原站验证 |
+| Galgame 版本补充（本地新增） | LetMoe · 一起萌 | 公开托管 ZIP 与网盘入口分开显示；点击下载时才解析文件链接，支持查看包内目录；默认关闭 |
 | Galgame 补充 | KUN、VNDB 官方发行 | 社区分享入口、官方商店、试玩及免费发行参考；网页入口由浏览器打开 |
 | 其它可选来源 | Internet Archive、公开投稿等 | 按各自内容和访问条件使用；不保证覆盖特定作品 |
 
@@ -153,6 +155,7 @@ powershell -NoProfile -File .\src-tauri\scripts\build-android.ps1 -Action build
 
 | 文档 | 内容 |
 | --- | --- |
+| [11-26 来源筛选与本地接入](docs/research/source-audit-2026-11-26.md) | LetMoe 文件来源、现有真红复核，以及轻小说候选质量与访问边界 |
 | [0.5.3 使用指南](docs/releases/v0.5.3-usage.md) | 插图 EPUB、分卷内读、官方免费游戏与双端验收范围 |
 | [0.5.3 轻小说来源](docs/research/novel-sources-v053.md) | 实际目录、分卷质量、作者检索与下架边界 |
 | [0.5.3 官方免费 Galgame](docs/research/galgame-sources-v053.md) | 三部作者官方作品、完整文件与时效链接处理 |

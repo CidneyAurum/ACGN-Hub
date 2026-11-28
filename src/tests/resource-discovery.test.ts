@@ -25,6 +25,35 @@ function providerFixture() {
   return provider;
 }
 
+it("keeps an explicit source page intact instead of hiding results after twelve candidates", async () => {
+  const provider = providerFixture();
+  const items = Array.from({ length: 24 }, (_, index) => ({ sourceId: "letmoe", sourceItemId: String(index + 1), title: `固定作品 ${index + 1}` }));
+  provider.searchPage = vi.fn(async () => ({ items, hasMore: true }));
+  const progress = vi.fn();
+  const result = await searchSourceCandidates({ keyword: "固定作品", mediaType: "visual_novel", sources: [{ ...source, type: "letmoe" }], page: 2, onSourceResult: progress }, () => provider);
+  expect(result.candidates).toHaveLength(24);
+  expect(provider.searchPage).toHaveBeenCalledWith(expect.objectContaining({ page: 2 }));
+  expect(provider.search).not.toHaveBeenCalled();
+  expect(progress).toHaveBeenCalledWith(expect.objectContaining({ page: 2, hasMore: true }));
+});
+
+it("does not repeat legacy sources on later pages and reports that no next page is available", async () => {
+  const provider = providerFixture();
+  const progress = vi.fn();
+  const result = await searchSourceCandidates({ keyword: "葬送的芙莉莲", mediaType: "manga", sources: [source], page: 2, onSourceResult: progress }, () => provider);
+  expect(provider.search).not.toHaveBeenCalled();
+  expect(result.candidates).toEqual([]);
+  expect(progress).toHaveBeenCalledWith(expect.objectContaining({ page: 2, hasMore: false }));
+});
+
+it("rejects overlong pages rather than silently dropping their trailing works", async () => {
+  const provider = providerFixture();
+  provider.searchPage = vi.fn(async () => ({ items: Array.from({ length: 101 }, (_, index) => ({ sourceId: "s", sourceItemId: String(index), title: "固定作品" })), hasMore: false }));
+  const result = await searchSourceCandidates({ keyword: "固定作品", mediaType: "visual_novel", sources: [{ ...source, type: "letmoe" }] }, () => provider);
+  expect(result.candidates).toEqual([]);
+  expect(result.failures[0].message).toContain("单页超过 100");
+});
+
 it("retains a source-confirmed novel author's works without treating description mentions as authors", async () => {
   const provider = providerFixture();
   provider.supportedTypes.splice(0, 1, "novel");

@@ -62,6 +62,8 @@ export class FetchAria2Transport implements Aria2RpcTransport {
 }
 
 const numericString = z.string().regex(/^\d+$/).refine((value) => Number.isSafeInteger(Number(value)), "下载计数超出安全范围");
+const MANAGED_ENDPOINT = "http://127.0.0.1:16800/jsonrpc";
+const ARIA2_GID = /^[a-f0-9]{16}$/i;
 const statusSchema = z.object({
   gid: z.string().optional(), status: z.enum(["active", "waiting", "paused", "complete", "error", "removed"]),
   totalLength: numericString.optional(), completedLength: numericString.optional(),
@@ -76,6 +78,8 @@ const statusSchema = z.object({
   }).passthrough().optional(),
   files: z.array(z.object({ path: z.string().optional(), selected: z.union([z.string(), z.boolean()]).optional() }).passthrough()).optional(),
   followedBy: z.array(z.string().regex(/^[a-f0-9]{16}$/i)).optional(),
+  following: z.string().regex(ARIA2_GID).optional(),
+  belongsTo: z.string().regex(ARIA2_GID).optional(),
   errorMessage: z.string().optional(),
 }).passthrough();
 type Aria2StatusResponse = z.infer<typeof statusSchema>;
@@ -108,9 +112,45 @@ export class Aria2Client implements DownloadEngine {
     return parsed.data.version;
   }
 
+  reserveTaskId(target: DownloadTarget): string | undefined {
+    if (!this.canReserveTaskId() || !isSingleHttpsFile(target) || !globalThis.crypto?.getRandomValues) return undefined;
+    const bytes = globalThis.crypto.getRandomValues(new Uint8Array(8));
+    if (!bytes.some((byte) => byte !== 0)) return undefined;
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  async inspectReservedTask(engineTaskId: string): Promise<DownloadStatus | undefined> {
+    if (!this.canReserveTaskId() || !validReservedGid(engineTaskId)) throw new Error("无法在此引擎核对预留任务编号。");
+    const gid = engineTaskId.toLowerCase();
+    let status: Aria2StatusResponse;
+    try { status = await this.tellStatus(gid, ["following", "belongsTo"]); }
+    catch (cause) {
+      const message = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : undefined;
+      if (message === `GID ${gid} is not found`) return undefined;
+      throw cause;
+    }
+    if (status.gid?.toLowerCase() !== gid || status.followedBy?.length || status.following || status.belongsTo || status.bittorrent || status.infoHash ||
+      status.files?.length !== 1 || status.files[0].selected === "false" || status.files[0].selected === false) {
+      throw new Error("aria2 返回的预留任务编号或单文件身份不匹配。");
+    }
+    return { ...this.toDownloadStatus(status, "http"), engineTaskId: gid };
+  }
+
+  private canReserveTaskId(): boolean {
+    return this.managed && this.endpoint === MANAGED_ENDPOINT && Boolean(this.secret?.trim());
+  }
+
   async add(target: DownloadTarget, options: DownloadOptions): Promise<string> {
+    const connections = options.httpConnectionsPerServer ?? 8;
+    if (target.protocol === "http" && (!Number.isSafeInteger(connections) || connections < 1 || connections > 8)) {
+      throw new Error("HTTP 每文件连接数必须是 1 到 8 的整数");
+    }
     if (target.protocol === "magnet" && !new URL(target.url).searchParams.getAll("xt").some((value) => /^urn:btih:/i.test(value))) {
       throw new Error("此磁力只有 BitTorrent v2 哈希，内置引擎暂不支持。请在设置中选择支持 v2 的 qBittorrent。");
+    }
+    const reservedGid = options.engineTaskId?.toLowerCase();
+    if (reservedGid !== undefined && (!this.canReserveTaskId() || !validReservedGid(reservedGid) || !isSingleHttpsFile(target) || !options.filename?.trim())) {
+      throw new Error("预留任务编号仅支持使用固定文件名的内置 aria2 HTTPS 单文件下载。");
     }
     const addOptions: Record<string, string> = {
       dir: options.directory,
@@ -123,13 +163,24 @@ export class Aria2Client implements DownloadEngine {
       "retry-wait": "3",
       timeout: "60",
       "connect-timeout": "15",
+      ...(target.protocol === "http" ? { split: String(connections), "max-connection-per-server": String(connections), "min-split-size": "8388608" } : {}),
+      // Follow the OS resolver used by metadata requests and local network
+      // routing. c-ares can otherwise select a different, unreachable route.
+      ...(this.managed && target.protocol === "http" ? { "async-dns": "false" } : {}),
       ...(target.protocol !== "http" ? { "follow-torrent": "mem", "seed-time": "0", "bt-save-metadata": "false", "bt-stop-timeout": "0" } : {}),
       "max-download-limit": String(options.speedLimitBytesPerSecond ?? 0),
     };
     if (options.filename && target.protocol === "http") addOptions.out = options.filename;
+    if (reservedGid) {
+      addOptions.gid = reservedGid;
+      // A single reserved handle must never turn into a metadata parent.
+      addOptions["follow-torrent"] = "false";
+      addOptions["follow-metalink"] = "false";
+    }
     const result = await this.call("aria2.addUri", [[target.url], addOptions]);
-    if (typeof result !== "string" || !/^[a-f0-9]{16}$/i.test(result)) throw new Error("aria2 没有返回有效的任务编号，请测试引擎连接。");
-    return result;
+    if (typeof result !== "string" || !ARIA2_GID.test(result)) throw new Error("aria2 没有返回有效的任务编号，请测试引擎连接。");
+    if (reservedGid && result.toLowerCase() !== reservedGid) throw new Error("aria2 返回的任务编号与预留编号不一致。");
+    return reservedGid ?? result;
   }
 
   async pause(engineTaskId: string): Promise<void> {
@@ -254,7 +305,7 @@ export class Aria2Client implements DownloadEngine {
     return targets;
   }
 
-  private async tellStatus(engineTaskId: string): Promise<Aria2StatusResponse> {
+  private async tellStatus(engineTaskId: string, additionalKeys: string[] = []): Promise<Aria2StatusResponse> {
     const result = await this.call("aria2.tellStatus", [
       engineTaskId,
       [
@@ -273,6 +324,7 @@ export class Aria2Client implements DownloadEngine {
         "infoHash",
         "verifiedLength",
         "verifyIntegrityPending",
+        ...additionalKeys,
       ],
     ]);
     const parsed = statusSchema.safeParse(result);
@@ -293,7 +345,7 @@ export class Aria2Client implements DownloadEngine {
     const verifyIntegrityPending = result.verifyIntegrityPending === undefined ? undefined : result.verifyIntegrityPending === true || result.verifyIntegrityPending === "true";
     const verifiedBytes = result.verifiedLength === undefined ? undefined : Number(result.verifiedLength);
     const errorCode = result.errorCode && result.errorCode !== "0" ? result.errorCode : undefined;
-    const error = result.errorMessage?.trim() || (errorCode === "7"
+    const error = redactHttpCredentials(result.errorMessage?.trim() ?? "") || (errorCode === "7"
       ? "下载未完成（aria2 错误码 7）；请检查节点、连接与引擎状态后重试。"
       : errorCode ? `aria2 下载失败（错误码 ${errorCode}），请检查来源链接与引擎状态。` : undefined);
     let state = statusMap[result.status];
@@ -327,14 +379,48 @@ export class Aria2Client implements DownloadEngine {
   }
 
   private async call<T>(method: string, params: unknown[]): Promise<T> {
-    return (await this.transport.request({
-      endpoint: this.endpoint,
-      secret: this.secret,
-      method,
-      params,
-      ...(this.managed ? { managed: true } : {}),
-    })) as T;
+    try {
+      return (await this.transport.request({
+        endpoint: this.endpoint,
+        secret: this.secret,
+        method,
+        params,
+        ...(this.managed ? { managed: true } : {}),
+      })) as T;
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : undefined;
+      if (message !== undefined) {
+        const redacted = redactHttpCredentials(message);
+        if (redacted !== message) throw new Error(redacted);
+      }
+      throw cause;
+    }
   }
+}
+
+function validReservedGid(gid: string): boolean {
+  return ARIA2_GID.test(gid) && gid !== "0000000000000000";
+}
+
+function isSingleHttpsFile(target: DownloadTarget): boolean {
+  if (target.protocol !== "http") return false;
+  try {
+    const url = new URL(target.url);
+    return url.protocol === "https:" && !url.username && !url.password && !url.hash &&
+      !/\.(?:torrent|metalink|meta4)$/i.test(decodeURIComponent(url.pathname));
+  } catch { return false; }
+}
+
+// aria2 can echo a signed source URI in both task status and RPC errors.
+function redactHttpCredentials(message: string): string {
+  return message.replace(/(https?:\/\/)([^\s<>"'，。；！？、）]+)/gi, (_match, scheme: string, rest: string) => {
+    const query = rest.indexOf("?");
+    const relative = query < 0 ? rest : rest.slice(0, query);
+    const endOfAuthority = relative.search(/[\/#]/);
+    const authority = endOfAuthority < 0 ? relative : relative.slice(0, endOfAuthority);
+    const credentialsEnd = authority.lastIndexOf("@");
+    return scheme + relative.slice(credentialsEnd + 1);
+  });
 }
 
 function isTaskNotFoundError(cause: unknown): boolean {
@@ -350,6 +436,6 @@ function cannotChangeOptionsFor(cause: unknown, gid: string): boolean {
 
 export function createAria2Client(endpoint: string, secret?: string): Aria2Client {
   const transport = isTauriRuntime() ? new TauriAria2Transport() : new FetchAria2Transport();
-  const managed = endpoint === "http://127.0.0.1:16800/jsonrpc" && Boolean(secret?.trim());
+  const managed = endpoint === MANAGED_ENDPOINT && Boolean(secret?.trim());
   return new Aria2Client(transport, endpoint, secret, managed);
 }

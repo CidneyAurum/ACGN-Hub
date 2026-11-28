@@ -4,6 +4,7 @@ import { isAndroidRuntime } from "@/shared/runtime";
 /** Describes adapter capabilities; this is deliberately not a health result. */
 export function sourceDescription(config: SourceConfig): string {
   switch (config.type as string) {
+    case "letmoe": return "一起萌公开游戏目录，按作品查看语言和版本；托管文件在点击下载时获取真实地址，网盘版本前往原站，机翻与人工翻译分别注明。";
     case "shinnku": return "原站游戏档案目录，支持匿名检索和内置 HTTP 文件下载；保留完整压缩包名与分卷，解压后再添加本地游戏。";
     case "itch_freeware": return "精选作者官网发布的免费完整游戏；搜索精选清单，按平台列出真实文件，开始下载或失败重试时自动刷新官网时效链接。";
     case "shionlib": return "公开的多版本游戏资源库，显示容量、汉化组与原站文件哈希；链接需要在原站完成验证后获取。";
@@ -19,6 +20,7 @@ export function sourceDescription(config: SourceConfig): string {
       : "支持公开检索；部分章节需要账号登录或 Token。桌面端生成 CBZ。";
     case "lnovel": return "中文轻小说目录、分卷与 TXT。首次加载目录最多等候 35 秒，之后复用缓存；也可用站点作品 ID / 链接直接检索。";
     case "wenku8_epub": return "中文轻小说分卷 EPUB，保留正文和插图；书名、作者或文库 ID 均可检索。公开目录会更新，下载需能访问 GitHub；已下架作品不生成下载链接。";
+    case "author_novel": return "当前收录《空間魔導書與少年魔法師》一部，作者睡半夜怎麼三更，CC BY 4.0。提供固定版本的繁体中文全书 TXT，无插图。";
     case "archive": return "Internet Archive 公开条目；附件格式及可访问性取决于原始发布者。";
     case "kungal": return "Galgame 资源索引；站外资源可能需要单独访问，网页链接不等同于文件直链。";
     case "vndb_release": return "VNDB 官方发行记录，中文优先；区分试玩、完整版和补丁，打开对应官网或商店获取游戏。";

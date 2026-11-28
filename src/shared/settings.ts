@@ -16,6 +16,8 @@ export interface AppSettings {
   obsidianEbookDirectory: string;
   backupDirectory: string;
   maxConcurrentDownloads: number;
+  /** Desktop HTTP tasks only; kept on Android so a profile preference is not lost. */
+  httpConnectionsPerServer?: number;
   speedLimitBytesPerSecond: number;
   pollIntervalMs: number;
   autoRenameDownloads: boolean;
@@ -38,6 +40,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   obsidianEbookDirectory: "",
   backupDirectory: "",
   maxConcurrentDownloads: 3,
+  httpConnectionsPerServer: 8,
   speedLimitBytesPerSecond: 0,
   pollIntervalMs: 2500,
   autoRenameDownloads: true,
@@ -64,6 +67,7 @@ export function loadSettings(): AppSettings {
   settings.downloadEngine = saved.downloadEngine === "qbittorrent" ? "qbittorrent" : "aria2";
   settings.btDownloadEngine = saved.btDownloadEngine === "qbittorrent" ? "qbittorrent" : "aria2";
   settings.maxConcurrentDownloads = boundedNumber(saved.maxConcurrentDownloads, 1, isAndroidRuntime() ? 3 : 20, 3);
+  settings.httpConnectionsPerServer = boundedNumber(saved.httpConnectionsPerServer, 1, 8, 8);
   settings.speedLimitBytesPerSecond = boundedNumber(saved.speedLimitBytesPerSecond, 0, 1024 ** 3, 0);
   settings.pollIntervalMs = boundedNumber(saved.pollIntervalMs, 1000, 60000, 2500);
   settings.autoRenameDownloads = typeof saved.autoRenameDownloads === "boolean" ? saved.autoRenameDownloads : true;

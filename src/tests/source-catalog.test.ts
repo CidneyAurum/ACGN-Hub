@@ -47,8 +47,18 @@ describe("source catalog", () => {
     const forType = (type: "anime" | "manga" | "novel" | "visual_novel") => filterSourcesByType(list, type).sort((left, right) => getSourcePriority(left, type) - getSourcePriority(right, type));
     expect(forType("anime").slice(0, 2).map((item) => item.id)).toEqual(["builtin:mikan", "builtin:acgnx"]);
     expect(forType("manga").map((item) => item.type)).toEqual(["mangabz", "copymanga", "mangadex", "jmcomic"]);
-    expect(forType("novel").map((item) => item.type)).toEqual(["wenku8_epub", "lnovel", "archive"]);
-    expect(forType("visual_novel").map((item) => item.type)).toEqual(["shinnku", "shionlib", "itch_freeware", "kungal", "vndb_release"]);
+    expect(forType("novel").map((item) => item.type)).toEqual(["wenku8_epub", "lnovel", "author_novel", "archive"]);
+    expect(forType("visual_novel").map((item) => item.type)).toEqual(["shinnku", "letmoe", "shionlib", "itch_freeware", "kungal", "vndb_release"]);
+  });
+
+  it("offers the author release as a disabled, text-only novel source on both platforms", () => {
+    const config = DEFAULT_RESOURCE_SOURCE_CONFIGS.find((item) => item.id === "builtin:author-novel")!;
+    expect(config).toMatchObject({ type: "author_novel", enabled: false });
+    expect(sourceSupportsType(config, "novel")).toBe(true);
+    expect(sourceSupportsType(config, "manga")).toBe(false);
+    expect(sourcePlatformUnavailableReason(config, true)).toBeUndefined();
+    expect(getSourceUsage(config)).toMatchObject({ tier: "optional", label: "作者授权", format: "全书 TXT · 无插图", language: "繁体中文" });
+    expect(getSourceUsage(config).description).toContain("CC BY 4.0");
   });
 
   it("preserves custom addresses, credentials and enablement while filtering the displayed list", () => {

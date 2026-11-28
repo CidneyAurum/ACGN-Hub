@@ -70,7 +70,7 @@ export const useDownloadStore = defineStore("downloads", () => {
   }
   const add = (url: string, directory: string, association: { mediaId?: string; resourceId?: string; sourceName?: string; filename?: string } = {}, beforeCreate?: () => Promise<void>) =>
     useManager((value) => value.add(url, directory, association, beforeCreate));
-  const refreshAll = () => useManager((value) => value.refreshAll());
+  const refreshAll = (options?: { background?: boolean }) => useManager((value) => value.refreshAll(options));
   const pause = (task: DownloadTask) => useManager((value) => value.pause(task.id));
   const resume = (task: DownloadTask) => useManager((value) => value.resume(task.id));
   const cancel = (task: DownloadTask) => useManager((value) => value.cancel(task.id));

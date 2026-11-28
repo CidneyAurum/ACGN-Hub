@@ -8,7 +8,7 @@ import { newId, nowIso } from "@/shared/runtime";
 export interface DownloadManagerDependencies {
   repository: TaskRepository;
   engine(id: string, endpoint?: string): DownloadEngine;
-  settings(): { maxConcurrentDownloads: number; speedLimitBytesPerSecond: number; aria2Endpoint?: string; qbittorrentEndpoint?: string; btDownloadEngine?: "aria2" | "qbittorrent"; httpDownloadEngine?: "aria2" | "mobile_http" };
+  settings(): { maxConcurrentDownloads: number; speedLimitBytesPerSecond: number; aria2Endpoint?: string; qbittorrentEndpoint?: string; btDownloadEngine?: "aria2" | "qbittorrent"; httpDownloadEngine?: "aria2" | "mobile_http"; httpConnectionsPerServer?: number };
   onChange(tasks: DownloadTask[]): void;
   onComplete?(task: DownloadTask): void;
   /** Resolve a source-owned file just before starting it; keep stable sourceUrl in storage. */
@@ -24,8 +24,17 @@ export class DownloadManager {
   private locks = new Map<string, Promise<unknown>>();
   private additions: Promise<unknown> = Promise.resolve();
   private scheduling?: Promise<void>;
-  private refreshing?: Promise<void>;
+  private readonly starting = new Map<string, Promise<void>>();
+  private startupFailure?: { cause: unknown };
+  private readonly backgroundStarts = new WeakSet<Promise<void>>();
+  private readonly backgroundStartupFailures = new Map<Promise<void>, unknown>();
+  private readonly consumedStartupFailures = new WeakSet<Promise<void>>();
+  private backgroundRefreshing?: Promise<void>;
+  private manualRefreshing?: Promise<void>;
+  private pollingCount = 0;
+  private readonly pollingWaiters: Array<() => void> = [];
   private readonly appliedSettings = new Map<string, { signature: string; handles: Set<string> }>();
+  private readonly reservationPolls = new Map<string, { delay: number; due: number }>();
   constructor(private readonly deps: DownloadManagerDependencies) {}
 
   initialize(): Promise<void> {
@@ -39,15 +48,16 @@ export class DownloadManager {
           this.clearCancelledRecovery(task.id);
           continue;
         }
-        if (task.engineId === "aria2" && task.state === "failed" && task.errorCode === "ENGINE_TASK_NOT_FOUND") {
+        if (task.engineId === "aria2" && task.state === "failed" && !task.pendingAria2 && task.errorCode === "ENGINE_TASK_NOT_FOUND") {
           await this.save({ ...task, state: "queued", engineTaskId: undefined,
+            ...(this.isFreshAria2File(task) ? { freshOutputRequired: true } : {}),
             engineEndpoint: task.engineEndpoint ?? this.endpointFor("aria2"), stage: undefined,
             errorCode: undefined, error: "引擎会话已更新，正在恢复原始链接。", speedBytesPerSecond: 0, updatedAt: nowIso() });
           continue;
         }
         const expected = task.protocol === "http" ? this.deps.settings().httpDownloadEngine ?? "aria2" : ["aria2", "qbittorrent"].includes(task.engineId) ? task.engineId : this.deps.settings().btDownloadEngine ?? "aria2";
         if (task.engineId !== expected && ["http", "magnet", "torrent"].includes(task.protocol)) {
-          await this.save({ ...task, engineId: expected, engineEndpoint: this.endpointFor(expected), engineTaskId: undefined, state: ["completed", "cancelled"].includes(task.state) ? task.state : "paused", error: "下载引擎已更新，点击继续恢复任务。", updatedAt: nowIso() });
+          await this.save({ ...task, engineId: expected, engineEndpoint: this.endpointFor(expected), engineTaskId: undefined, pendingAria2: undefined, state: ["completed", "cancelled"].includes(task.state) ? task.state : "paused", error: "下载引擎已更新，点击继续恢复任务。", updatedAt: nowIso() });
         } else if (!task.engineEndpoint && this.endpointFor(task.engineId)) {
           await this.save({ ...task, engineEndpoint: this.endpointFor(task.engineId) });
         }
@@ -88,36 +98,145 @@ export class DownloadManager {
     });
     this.additions = operation;
     await operation;
-    await this.schedule();
+    await this.startIfReady(createdId);
     const created = this.current(createdId);
     if (created.state === "failed") throw new Error(created.error ?? "任务启动失败，请检查引擎连接。");
   }
 
-  refreshAll(): Promise<void> {
-    this.refreshing ??= this.refresh().finally(() => { this.refreshing = undefined; });
-    return this.refreshing;
-  }
-  private async refresh(): Promise<void> {
-    await this.initialize();
-    await this.schedule();
-    // Reapply changed limits (including zero) to jobs already owned by the
-    // engine. A settings fault must not stop ordinary progress polling.
-    let settingsFailure: unknown;
-    try { await this.syncEngineSettings(); } catch (cause) { settingsFailure = cause; }
-    const active = this.tasks.filter((task) => task.engineTaskId && ["downloading", "paused", "queued"].includes(task.state));
-    for (let offset = 0; offset < active.length; offset += 6) {
-      await Promise.all(active.slice(offset, offset + 6).map((task) => this.lock(task.id, () => this.refreshTask(task.id))));
+  refreshAll(options: { background?: boolean } = {}): Promise<void> {
+    if (options.background === true) {
+      if (this.backgroundRefreshing) return this.backgroundRefreshing;
+      const refresh = this.refresh(true).finally(() => { this.backgroundRefreshing = undefined; });
+      this.backgroundRefreshing = refresh;
+      return refresh;
     }
-    await this.schedule();
-    if (settingsFailure) throw settingsFailure;
+    if (this.manualRefreshing) return this.manualRefreshing;
+    // A manual request needs its own pass if the active background pass was
+    // allowed to skip unanswered reservations. Background polling continues
+    // independently while the manual pass waits for source startups.
+    const refresh = (this.backgroundRefreshing?.catch(() => undefined) ?? Promise.resolve())
+      .then(() => this.refresh(false)).finally(() => { this.manualRefreshing = undefined; });
+    this.manualRefreshing = refresh;
+    return refresh;
+  }
+  private async refresh(background: boolean): Promise<void> {
+    await this.initialize();
+    const failures: unknown[] = [...this.backgroundStartupFailures.values()];
+    this.backgroundStartupFailures.clear();
+    const observed = new Set<string>();
+    const starts = new Map<Promise<void>, Promise<void>>();
+    let startupFailed = false;
+    const schedule = () => {
+      if (startupFailed) return Promise.resolve();
+      const start = this.schedule();
+      if (background) {
+        // The global timer awaits this refresh before scheduling its next
+        // pass. Keep source resolution independent so existing jobs continue
+        // reporting progress and releasing slots during a slow startup.
+        if (!this.backgroundStarts.has(start)) {
+          this.backgroundStarts.add(start);
+          void start.catch((cause) => {
+            if (!this.consumedStartupFailures.has(start)) this.backgroundStartupFailures.set(start, cause);
+          });
+        }
+        return Promise.resolve();
+      }
+      let tracked = starts.get(start);
+      if (!tracked) {
+        tracked = start.catch((cause) => {
+          this.consumedStartupFailures.add(start);
+          this.backgroundStartupFailures.delete(start);
+          startupFailed = true; failures.push(cause);
+        });
+        starts.set(start, tracked);
+      }
+      return tracked;
+    };
+    const poll = async () => {
+      const now = performance.now();
+      const active = this.tasks.filter((task) => !observed.has(task.id) && !this.starting.has(task.id)
+        && (task.pendingAria2
+          ? !background || (this.reservationPolls.get(task.id)?.due ?? 0) <= now
+          : task.engineTaskId && ["downloading", "paused", "queued"].includes(task.state)));
+      let index = 0;
+      const worker = async () => {
+        while (index < active.length) {
+          const id = active[index++].id;
+          // A preceding completion can start this queued handle after the
+          // snapshot was taken. Do not queue a poll behind source resolution.
+          if (this.starting.has(id)) continue;
+          observed.add(id);
+          try {
+            const freedSlot = await this.lock(id, async () => {
+              const before = this.tasks.find((task) => task.id === id);
+              if (!before) return false;
+              await this.withPollingSlot(() => this.refreshTask(id));
+              const after = this.current(id);
+              if (background && before.pendingAria2 && after.pendingAria2?.id === before.pendingAria2.id) {
+                const previous = this.reservationPolls.get(id);
+                const delay = previous ? Math.min(30_000, previous.delay * 2) : 2_000;
+                this.reservationPolls.set(id, { delay, due: performance.now() + delay });
+              }
+              return before.state === "downloading" && after.state !== "downloading";
+            });
+            if (freedSlot && this.tasks.some((task) => task.state === "queued")) void schedule();
+          } catch (cause) { failures.push(cause); }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(6, active.length) }, worker));
+    };
+    // A slow source startup or settings sync must not freeze existing jobs.
+    const started = schedule();
+    const synchronized = background ? Promise.resolve()
+      : started.then(() => this.syncEngineSettings()).catch((cause) => { failures.push(cause); });
+    await Promise.all([started, poll()]);
+    await poll(); // Include tasks started during the first pass.
+    await schedule();
+    await synchronized;
+    if (background) {
+      try { await this.syncEngineSettings(); } catch (cause) { failures.push(cause); }
+      // Startup faults observed after this pass returns are surfaced by the
+      // next refresh; faults that already arrived remain visible immediately.
+      failures.push(...this.backgroundStartupFailures.values());
+      this.backgroundStartupFailures.clear();
+    }
+    if (failures.length) throw failures[0];
+  }
+  private async withPollingSlot(action: () => Promise<void>): Promise<void> {
+    if (this.pollingCount < 6) this.pollingCount++;
+    else await new Promise<void>((resolve) => { this.pollingWaiters.push(resolve); });
+    try { await action(); }
+    finally {
+      const next = this.pollingWaiters.shift();
+      if (next) next();
+      else this.pollingCount--;
+    }
   }
   private async refreshTask(id: string): Promise<void> {
     const task = this.current(id);
+    if (task.pendingAria2) {
+      try {
+        const engine = this.engine(task);
+        const status = await this.inspectReservation(task, engine);
+        if (!status) return;
+        if (task.state === "queued" && status.state === "paused") return;
+        if (task.state === "cancelled" && status.state !== "completed") {
+          await this.stopCancelledReservation(task, engine, status);
+        } else if (task.state === "paused" && status.state === "downloading") {
+          await engine.pause(task.pendingAria2.id);
+          await this.acceptReservation(task, { ...status, state: "paused", stage: undefined, speedBytesPerSecond: 0 });
+        } else await this.acceptReservation(task, status);
+      } catch (cause) {
+        const current = this.current(id);
+        if (current.pendingAria2) await this.savePolled(current, { ...current, errorCode: statusFailureCode(cause), error: errorMessage(cause) });
+      }
+      return;
+    }
     if (!task.engineTaskId || !["downloading", "paused", "queued"].includes(task.state)) return;
     let status: DownloadStatus;
     try { status = await this.engine(task).status(task.engineTaskId, { protocol: task.protocol }); }
     catch (cause) {
-      await this.save({ ...task, speedBytesPerSecond: 0, errorCode: statusFailureCode(cause), error: errorMessage(cause), updatedAt: nowIso() });
+      await this.savePolled(task, { ...task, speedBytesPerSecond: 0, errorCode: statusFailureCode(cause), error: errorMessage(cause) });
       return;
     }
     if (status.errorCode === "ENGINE_TASK_NOT_FOUND") {
@@ -125,12 +244,16 @@ export class DownloadManager {
       // Missing qBittorrent tasks may have been deliberately removed outside this app.
       const recover = task.engineId === "aria2" || task.engineId === "mobile_http";
       await this.save({ ...task, engineTaskId: undefined, state: paused ? "paused" : recover ? "queued" : "failed", speedBytesPerSecond: 0,
+        ...(this.isFreshAria2File(task) ? { freshOutputRequired: true } : {}),
         stage: undefined, peers: undefined, connections: undefined, seeders: undefined,
         errorCode: recover ? undefined : status.errorCode,
         error: paused ? "引擎会话已更新，点击继续恢复下载。" : recover ? "引擎会话已更新，正在恢复下载。" : status.error,
         updatedAt: nowIso() });
       return;
     }
+    // An explicit continue or retry keeps the old handle while waiting for a
+    // slot. Its previous engine state cannot supersede that queued action.
+    if (task.state === "queued" && ["failed", "cancelled", "paused"].includes(status.state)) return;
     if (!canTransition(task.state, status.state)) return;
     const metadataStage = status.stage === "fetching_torrent" || status.stage === "fetching_metadata";
     const knownPayload = task.protocol !== "http" && task.totalBytes > 0 && task.files.some((path) => {
@@ -152,22 +275,23 @@ export class DownloadManager {
       try { await this.engine(task).pause(handle); }
       catch (cause) {
         if (isMissingRemoteTask(cause, task.engineId)) {
-          await this.save({ ...task, engineTaskId: undefined, stage: undefined, speedBytesPerSecond: 0, updatedAt: nowIso() });
+          await this.save({ ...task, engineTaskId: undefined, stage: undefined, speedBytesPerSecond: 0, updatedAt: nowIso(),
+            ...(this.isFreshAria2File(task) ? { freshOutputRequired: true } : {}) });
           return;
         }
-        await this.save({ ...task, engineTaskId: handle, speedBytesPerSecond: 0, errorCode: statusFailureCode(cause), error: errorMessage(cause), updatedAt: nowIso() });
+        await this.savePolled(task, { ...task, engineTaskId: handle, speedBytesPerSecond: 0, errorCode: statusFailureCode(cause), error: errorMessage(cause) });
         return;
       }
       status = { ...status, engineTaskId: handle, state: "paused", stage: undefined, speedBytesPerSecond: 0 };
     }
     const next: DownloadTask = {
-      ...task, ...status, error: status.error, errorCode: status.errorCode, updatedAt: nowIso(),
+      ...task, ...status, error: status.error, errorCode: status.errorCode,
       stage: status.stage, peers: status.peers, connections: status.connections, seeders: status.seeders,
       infoHash: status.infoHash, verifiedBytes: status.verifiedBytes, verifyIntegrityPending: status.verifyIntegrityPending,
       ...(status.state === "completed" && status.files.length === 1 ? { tempPath: status.files[0] } : {}),
     };
-    await this.save(next);
-    if (task.state !== "completed" && next.state === "completed") this.deps.onComplete?.(next);
+    const saved = await this.savePolled(task, next);
+    if (saved?.state === "completed") this.deps.onComplete?.(saved);
   }
 
   async pause(id: string): Promise<void> {
@@ -175,14 +299,30 @@ export class DownloadManager {
     await this.lock(id, async () => {
       const task = this.current(id);
       this.requireState(task, ["queued", "downloading"], "暂停");
+      if (task.pendingAria2) {
+        const engine = this.engine(task);
+        const status = await this.inspectReservation(task, engine);
+        if (status?.state === "completed") {
+          await this.acceptReservation(task, status);
+          throw new Error("文件已完成下载，请查看成品");
+        }
+        if (status?.state === "downloading") await engine.pause(task.pendingAria2.id);
+        if (status && ["paused", "downloading"].includes(status.state)) {
+          await this.acceptReservation(task, { ...status, state: "paused", stage: undefined, speedBytesPerSecond: 0 });
+        } else {
+          await this.save({ ...task, state: "paused", stage: undefined, speedBytesPerSecond: 0, error: undefined, errorCode: undefined, updatedAt: nowIso() });
+        }
+        return;
+      }
       let engineTaskId = task.engineTaskId;
       if (engineTaskId) {
         try { await this.engine(task).pause(engineTaskId); }
         catch (cause) { if (!isMissingRemoteTask(cause, task.engineId)) throw cause; engineTaskId = undefined; }
       }
-      await this.save({ ...task, engineTaskId, state: "paused", stage: undefined, speedBytesPerSecond: 0, error: undefined, errorCode: undefined, updatedAt: nowIso() });
+      await this.save({ ...task, engineTaskId, state: "paused", stage: undefined, speedBytesPerSecond: 0, error: undefined, errorCode: undefined, updatedAt: nowIso(),
+        ...(task.engineTaskId && !engineTaskId && this.isFreshAria2File(task) ? { freshOutputRequired: true } : {}) });
     });
-    await this.schedule();
+    await Promise.all(this.fillStartupSlots());
   }
   async resume(id: string): Promise<void> {
     await this.initialize();
@@ -191,18 +331,29 @@ export class DownloadManager {
       this.requireState(task, ["paused"], "继续");
       await this.save({ ...task, state: "queued", stage: undefined, error: undefined, errorCode: undefined, updatedAt: nowIso() });
     });
-    await this.schedule();
+    await this.startIfReady(id);
   }
   async cancel(id: string): Promise<void> {
     await this.initialize();
     await this.lock(id, async () => {
       const task = this.current(id);
       this.requireState(task, ["queued", "downloading", "paused", "failed"], "取消");
-      if (task.engineTaskId) {
+      let awaitingSubmission = false;
+      if (task.pendingAria2) {
+        const engine = this.engine(task);
+        const status = await this.inspectReservation(task, engine);
+        if (status?.state === "completed") {
+          await this.acceptReservation(task, status);
+          throw new Error("文件已完成下载，请查看成品");
+        }
+        if (status && ["downloading", "paused", "queued"].includes(status.state)) await engine.cancel(task.pendingAria2.id);
+        awaitingSubmission = !status;
+      } else if (task.engineTaskId) {
         try { await this.engine(task).cancel(task.engineTaskId); }
         catch (cause) { if (!isMissingRemoteTask(cause, task.engineId)) throw cause; }
       }
-      const cancelled: DownloadTask = { ...task, state: "cancelled", stage: undefined, engineTaskId: undefined, speedBytesPerSecond: 0, error: undefined, errorCode: "USER_CANCELLED", updatedAt: nowIso() };
+      const cancelled: DownloadTask = { ...task, state: "cancelled", stage: undefined, engineTaskId: undefined,
+        pendingAria2: awaitingSubmission ? task.pendingAria2 : undefined, speedBytesPerSecond: 0, error: undefined, errorCode: "USER_CANCELLED", updatedAt: nowIso() };
       try { await this.save(cancelled); }
       catch (cause) {
         // Keep the user's cancellation authoritative even if disk storage fails.
@@ -213,7 +364,7 @@ export class DownloadManager {
         throw cause;
       }
     });
-    await this.schedule();
+    await Promise.all(this.fillStartupSlots());
   }
   async retry(id: string): Promise<void> {
     await this.initialize();
@@ -221,15 +372,13 @@ export class DownloadManager {
       const task = this.current(id);
       this.requireState(task, ["failed", "cancelled"], "重试");
       const freshTarget = this.deps.requiresFreshTarget?.(task) === true;
-      if (freshTarget && task.engineTaskId) {
-        try { await this.engine(task).cancel(task.engineTaskId); }
-        catch (cause) { if (!isMissingRemoteTask(cause, task.engineId)) throw cause; }
-      }
-      const keepRemote = !freshTarget && ["qbittorrent", "mobile_http"].includes(task.engineId) && task.state === "failed" && task.errorCode !== "ENGINE_TASK_NOT_FOUND";
-      await this.save({ ...task, engineTaskId: keepRemote ? task.engineTaskId : undefined, state: "queued", stage: undefined, error: undefined, errorCode: undefined, speedBytesPerSecond: 0, updatedAt: nowIso() });
+      const keepRemote = (freshTarget || ["qbittorrent", "mobile_http"].includes(task.engineId))
+        && task.state === "failed" && task.errorCode !== "ENGINE_TASK_NOT_FOUND";
+      await this.save({ ...task, engineTaskId: keepRemote ? task.engineTaskId : undefined, state: "queued", stage: undefined, error: undefined, errorCode: undefined, speedBytesPerSecond: 0, updatedAt: nowIso(),
+        ...(!keepRemote && this.isFreshAria2File(task) ? { freshOutputRequired: true } : {}) });
       this.clearCancelledRecovery(id);
     });
-    await this.schedule();
+    await this.startIfReady(id);
     if (this.current(id).state === "failed") throw new Error(this.current(id).error ?? "重试失败");
   }
   async markOrganized(id: string, finalPath: string): Promise<void> {
@@ -265,65 +414,262 @@ export class DownloadManager {
   async remove(id: string, beforeRemove?: (task: DownloadTask) => Promise<void>): Promise<void> {
     await this.initialize();
     await this.lock(id, async () => {
-      const task = this.current(id);
+      let task = this.current(id);
       this.requireState(task, ["completed", "failed", "cancelled"], "删除记录");
+      if (task.pendingAria2) {
+        const engine = this.engine(task);
+        const status = await this.inspectReservation(task, engine);
+        if (status && task.state === "cancelled" && status.state !== "completed") {
+          await this.stopCancelledReservation(task, engine, status);
+          task = this.current(id);
+        } else if (status) {
+          await this.acceptReservation(task, status);
+          throw new Error("已核对引擎中的原任务，请按最新状态处理");
+        }
+      }
       await beforeRemove?.(task);
       await this.deps.repository.remove(id);
+      this.reservationPolls.delete(id);
       this.tasks = this.tasks.filter((entry) => entry.id !== id);
       this.emit();
     });
   }
 
   private schedule(): Promise<void> {
-    this.scheduling ??= this.startQueued().finally(() => { this.scheduling = undefined; });
-    return this.scheduling;
+    this.fillStartupSlots();
+    if (!this.starting.size) return Promise.resolve();
+    return this.scheduling ??= this.waitForStarts();
   }
-  private async startQueued(): Promise<void> {
-    const max = this.deps.settings().maxConcurrentDownloads;
-    while (this.tasks.filter((task) => task.state === "downloading").length < max) {
-      const queued = this.tasks.find((task) => task.state === "queued");
-      if (!queued) return;
-      await this.lock(queued.id, async () => {
-        const task = this.current(queued.id);
-        if (task.state !== "queued") return;
-        let engine: DownloadEngine;
-        let remoteId: string;
-        try {
-          engine = this.engine(task);
-          const options: DownloadOptions = { directory: task.directory, filename: task.filename, clientTag: "acgn-" + task.id, speedLimitBytesPerSecond: this.deps.settings().speedLimitBytesPerSecond };
-          const target = () => this.deps.resolveTarget ? this.deps.resolveTarget(task) : Promise.resolve(parseDownloadTarget(task.sourceUrl));
-          remoteId = task.engineTaskId ?? await engine.add(await target(), options);
+
+  private startIfReady(id: string): Promise<void> {
+    this.fillStartupSlots();
+    return this.starting.get(id) ?? Promise.resolve();
+  }
+
+  private fillStartupSlots(): Promise<void>[] {
+    if (this.startupFailure) return [];
+    const occupied = this.tasks.filter((task) => this.starting.has(task.id) || task.state === "downloading").length;
+    const free = this.deps.settings().maxConcurrentDownloads - occupied;
+    if (free <= 0) return [];
+    const queued = this.tasks.filter((task) => task.state === "queued" && !this.starting.has(task.id));
+    return queued.slice(0, free).map(({ id }) => {
+      const started = this.startQueuedTask(id);
+      this.starting.set(id, started);
+      void started.then(() => this.finishStart(id), (cause) => this.finishStart(id, { cause }));
+      return started;
+    });
+  }
+
+  private finishStart(id: string, failure?: { cause: unknown }): void {
+    this.starting.delete(id);
+    this.startupFailure ??= failure;
+    // A new request can join after a refresh has started waiting. Each
+    // completion releases its own slot even if the earlier request is slow.
+    try { this.fillStartupSlots(); }
+    catch (cause) { this.startupFailure ??= { cause }; }
+    if (!this.starting.size && !this.scheduling) this.startupFailure = undefined;
+  }
+
+  private async waitForStarts(): Promise<void> {
+    try {
+      while (this.starting.size) await Promise.allSettled(this.starting.values());
+      if (this.startupFailure) throw this.startupFailure.cause;
+    } finally {
+      this.startupFailure = undefined;
+      this.scheduling = undefined;
+    }
+  }
+
+  private startQueuedTask(id: string): Promise<void> {
+    return this.lock(id, async () => {
+      const task = this.current(id);
+      if (task.state !== "queued") return;
+      let engine: DownloadEngine;
+      let remoteId = "";
+      let completedStatus: DownloadStatus | undefined;
+      let adoptedStatus: DownloadStatus | undefined;
+      let createdRemote = false;
+      let restartedSource = false;
+      const freshAria2File = this.isFreshAria2File(task);
+      let isolatedFilename: string | undefined;
+      let submittingFreshOutput = false;
+      let recoveredSubmission: DownloadStatus | undefined;
+      try {
+        engine = this.engine(task);
+        const options: DownloadOptions = { directory: task.directory, filename: task.filename, clientTag: "acgn-" + task.id, speedLimitBytesPerSecond: this.deps.settings().speedLimitBytesPerSecond };
+        if (task.protocol === "http" && task.engineId === "aria2") options.httpConnectionsPerServer = this.deps.settings().httpConnectionsPerServer ?? 8;
+        const target = () => this.deps.resolveTarget ? this.deps.resolveTarget(task) : Promise.resolve(parseDownloadTarget(task.sourceUrl));
+        const add = async (resolved: DownloadTarget) => {
+          if (freshAria2File) {
+            if (task.engineTaskId || task.pendingAria2 || task.freshOutputRequired || task.totalBytes || task.completedBytes || task.files.length) {
+              isolatedFilename = freshOutputFilename(task.filename ?? resolved.filename);
+              options.filename = isolatedFilename;
+              restartedSource = true;
+            }
+            const filename = options.filename ?? (resolved.filename ? sanitizeFileName(resolved.filename) : undefined);
+            const reservationId = engine.inspectReservedTask && filename
+              ? task.pendingAria2?.id ?? engine.reserveTaskId?.(resolved)
+              : undefined;
+            if (reservationId && filename) {
+              const filenames = [...(task.pendingAria2?.filenames ?? []), filename];
+              if (filenames.length > 8) throw new Error("引擎多次未确认任务，请先刷新状态或取消任务");
+              // Keep the same GID if a previous response was lost. An old
+              // request still in flight cannot create a second GID.
+              const reservation: DownloadTask = { ...task, engineTaskId: undefined, filename,
+                pendingAria2: { id: reservationId, filenames }, freshOutputRequired: true };
+              await this.save(reservation);
+              try {
+                const handle = await engine.add(resolved, { ...options, filename, engineTaskId: reservationId });
+                if (handle.toLowerCase() !== reservationId.toLowerCase()) throw new Error("aria2 回执任务编号与提交记录不符");
+                return reservationId;
+              } catch (cause) {
+                recoveredSubmission = await this.inspectReservation(reservation, engine);
+                if (!recoveredSubmission) throw cause;
+                return reservationId;
+              }
+            }
+            if (!task.engineTaskId && !task.freshOutputRequired) {
+              // The engine might start before the app's next save. Journal
+              // the attempt so a restart can't reuse an unknown partial.
+              await this.save({ ...task, freshOutputRequired: true });
+              submittingFreshOutput = true;
+            }
+          }
+          const handle = await engine.add(resolved, options);
+          createdRemote = true;
+          return handle;
+        };
+        if (task.pendingAria2) {
+          const status = await this.inspectReservation(task, engine);
+          if (status?.state === "paused") {
+            await engine.resume(task.pendingAria2.id);
+            recoveredSubmission = { ...status, state: "downloading", stage: "connecting" };
+          } else if (status) recoveredSubmission = status;
+          else remoteId = await add(await target());
+        } else if (task.engineTaskId && this.deps.requiresFreshTarget?.(task)) {
+          const status = await engine.status(task.engineTaskId, { protocol: task.protocol });
+          if (status.state === "completed") completedStatus = status;
+          else if (status.state === "downloading") {
+            // The native worker may still be active after a local record
+            // failure. Adopt it without issuing a second launch request.
+            remoteId = task.engineTaskId;
+            adoptedStatus = status;
+          }
+          else if (engine.resumeWithTarget && ["paused", "failed", "queued"].includes(status.state)
+            && status.errorCode !== "ENGINE_TASK_NOT_FOUND") {
+            const resolved = await target();
+            try { await engine.resumeWithTarget(task.engineTaskId, resolved); remoteId = task.engineTaskId; }
+            catch (cause) {
+              if (!isMissingRemoteTask(cause, task.engineId)) throw cause;
+              remoteId = await add(resolved); restartedSource = true;
+            }
+          }
+          else if (["failed", "cancelled"].includes(status.state)) {
+            // Resolve only when a queue slot is available, before cancel can
+            // remove a native partial file. Do not persist the resolved URL.
+            const resolved = await target();
+            if (!freshAria2File && status.errorCode !== "ENGINE_TASK_NOT_FOUND") {
+              try { await engine.cancel(task.engineTaskId); }
+              catch (cause) { if (!isMissingRemoteTask(cause, task.engineId)) throw cause; }
+            }
+            remoteId = await add(resolved);
+            restartedSource = true;
+          } else {
+            remoteId = task.engineTaskId;
+            try { await engine.resume(remoteId); }
+            catch (cause) {
+              if (!isMissingRemoteTask(cause, task.engineId)) throw cause;
+              remoteId = await add(await target()); restartedSource = true;
+            }
+          }
+        } else {
+          remoteId = task.engineTaskId ?? await add(await target());
           if (task.engineTaskId) {
             try { await engine.resume(remoteId); }
             catch (cause) {
               if (!isMissingRemoteTask(cause, task.engineId)) throw cause;
-              remoteId = await engine.add(await target(), options);
+              remoteId = await add(await target());
             }
           }
-        } catch (cause) {
-          await this.save({ ...task, state: "failed", stage: undefined, speedBytesPerSecond: 0, error: errorMessage(cause), updatedAt: nowIso() });
-          return;
         }
-        const started: DownloadTask = { ...task, engineTaskId: remoteId, state: "downloading",
-          stage: task.protocol === "torrent" ? "fetching_torrent" : task.protocol === "magnet" ? "fetching_metadata" : "connecting",
-          error: undefined, errorCode: undefined, updatedAt: nowIso() };
-        try { await this.save(started); }
-        catch (cause) {
-          let stopped = false;
-          try {
-            if (task.engineTaskId) await engine.pause(remoteId);
-            else await engine.cancel(remoteId);
-            stopped = true;
-          } catch { /* Keep the remote handle visible so the user can stop it. */ }
-          const recovered: DownloadTask = { ...started, state: stopped ? task.engineTaskId ? "paused" : "failed" : "downloading", engineTaskId: stopped && !task.engineTaskId ? undefined : remoteId,
-            error: stopped ? "本地记录保存失败，已停止远端任务。请检查磁盘后重试。" : "引擎已启动但记录保存失败，请在下载引擎中检查并停止任务。" };
-          this.tasks = this.tasks.map((entry) => entry.id === task.id ? recovered : entry);
-          this.emit();
-          try { await this.deps.repository.update(recovered); } catch { /* Preserve in-memory recovery and surface the storage fault. */ }
-          throw new Error(recovered.error, { cause });
-        }
-      });
+      } catch (cause) {
+        const current = this.current(task.id);
+        await this.save({ ...current, state: "failed", stage: undefined, speedBytesPerSecond: 0, error: errorMessage(cause), updatedAt: nowIso(),
+          ...(current.pendingAria2 ? { errorCode: statusFailureCode(cause) } : {}),
+          ...(submittingFreshOutput ? { freshOutputRequired: true } : {}) });
+        return;
+      }
+      if (recoveredSubmission) {
+        await this.acceptReservation(this.current(task.id), recoveredSubmission);
+        return;
+      }
+      if (completedStatus) {
+        const next: DownloadTask = { ...task, ...completedStatus, state: "completed", stage: "completed",
+          error: undefined, errorCode: undefined, speedBytesPerSecond: 0, updatedAt: nowIso(),
+          tempPath: completedStatus.files.length === 1 ? completedStatus.files[0] : undefined };
+        await this.save(next);
+        this.deps.onComplete?.(next);
+        return;
+      }
+      const current = this.current(task.id);
+      const started: DownloadTask = { ...current, ...(adoptedStatus ? {
+          totalBytes: adoptedStatus.totalBytes, completedBytes: adoptedStatus.completedBytes,
+          speedBytesPerSecond: adoptedStatus.speedBytesPerSecond, files: adoptedStatus.files,
+          ...(adoptedStatus.stage ? { stage: adoptedStatus.stage } : {}),
+          ...(adoptedStatus.filename ? { filename: adoptedStatus.filename } : {}),
+        } : {}), engineTaskId: remoteId, state: "downloading",
+        ...(current.pendingAria2 ? { pendingAria2: undefined } : {}),
+        ...(freshAria2File ? { freshOutputRequired: undefined } : {}),
+        ...(isolatedFilename ? { filename: isolatedFilename } : {}),
+        ...(restartedSource ? { totalBytes: 0, completedBytes: 0, files: [], tempPath: undefined } : {}),
+        ...(!adoptedStatus?.stage ? { stage: task.protocol === "torrent" ? "fetching_torrent" : task.protocol === "magnet" ? "fetching_metadata" : "connecting" } : {}),
+        error: undefined, errorCode: undefined, updatedAt: nowIso() };
+      try { await this.save(started); }
+      catch (cause) {
+        if (current.pendingAria2) throw new Error("本地记录保存失败，已保留任务编号，可刷新状态找回原任务。", { cause });
+        let stopped = false;
+        try {
+          if (createdRemote) await engine.cancel(remoteId);
+          else await engine.pause(remoteId);
+          stopped = true;
+        } catch { /* Keep the remote handle visible so the user can stop it. */ }
+        const recovered: DownloadTask = { ...started, state: stopped ? createdRemote ? "failed" : "paused" : "downloading", engineTaskId: stopped && createdRemote ? undefined : remoteId,
+          ...(freshAria2File && createdRemote && stopped ? { freshOutputRequired: true } : {}),
+          error: stopped ? "本地记录保存失败，已停止远端任务。请检查磁盘后重试。" : "引擎已启动但记录保存失败，请在下载引擎中检查并停止任务。" };
+        this.tasks = this.tasks.map((entry) => entry.id === task.id ? recovered : entry);
+        this.emit();
+        try { await this.deps.repository.update(recovered); } catch { /* Preserve in-memory recovery and surface the storage fault. */ }
+        throw new Error(recovered.error, { cause });
+      }
+    });
+  }
+
+  private async inspectReservation(task: DownloadTask, engine: DownloadEngine): Promise<DownloadStatus | undefined> {
+    const reservation = task.pendingAria2;
+    if (!reservation || !engine.inspectReservedTask) throw new Error("当前无法核对待确认的内置 aria2 任务");
+    const status = await engine.inspectReservedTask(reservation.id);
+    if (!status) return;
+    const path = status.files[0];
+    const name = status.files.length === 1 && reservation.filenames.find((filename) => matchesAria2Output(task.directory, filename, path));
+    if (status.engineTaskId?.toLowerCase() !== reservation.id.toLowerCase() || !name) {
+      throw new Error("aria2 任务编号或输出文件与提交记录不一致，已保留待确认记录");
     }
+    return { ...status, filename: name };
+  }
+
+  private async acceptReservation(task: DownloadTask, status: DownloadStatus): Promise<void> {
+    const completed = status.state === "completed";
+    const confirmed: DownloadTask = { ...task, ...status,
+      filename: status.filename ?? task.filename, directory: task.directory, pendingAria2: undefined, freshOutputRequired: undefined,
+      error: status.error, errorCode: status.errorCode, updatedAt: nowIso(),
+      tempPath: completed ? status.files[0] : undefined };
+    await this.save(confirmed);
+    if (completed) this.deps.onComplete?.(confirmed);
+  }
+
+  private async stopCancelledReservation(task: DownloadTask, engine: DownloadEngine, status: DownloadStatus): Promise<void> {
+    if (["downloading", "paused", "queued"].includes(status.state)) await engine.cancel(task.pendingAria2!.id);
+    await this.save({ ...task, pendingAria2: undefined, error: undefined, errorCode: "USER_CANCELLED", updatedAt: nowIso() });
   }
 
   private async syncEngineSettings(): Promise<void> {
@@ -357,6 +703,9 @@ export class DownloadManager {
   }
   private endpointFor(id: string): string | undefined { const settings = this.deps.settings(); return id === "aria2" ? settings.aria2Endpoint : id === "qbittorrent" ? settings.qbittorrentEndpoint : undefined; }
   private engine(task: DownloadTask): DownloadEngine { return this.deps.engine(task.engineId, task.engineEndpoint); }
+  private isFreshAria2File(task: DownloadTask): boolean {
+    return task.engineId === "aria2" && task.protocol === "http" && this.deps.requiresFreshTarget?.(task) === true;
+  }
   private rememberCancelled(id: string): void {
     try {
       if (typeof localStorage !== "undefined") {
@@ -384,8 +733,21 @@ export class DownloadManager {
   }
   private async save(task: DownloadTask): Promise<void> {
     await this.deps.repository.update(task);
+    const previous = this.tasks.find((entry) => entry.id === task.id);
+    if (!task.pendingAria2 || previous?.pendingAria2?.id !== task.pendingAria2.id || previous.state !== task.state) {
+      this.reservationPolls.delete(task.id);
+    }
     this.tasks = this.tasks.map((entry) => entry.id === task.id ? task : entry);
     this.emit();
+  }
+  private async savePolled(previous: DownloadTask, next: DownloadTask): Promise<DownloadTask | undefined> {
+    const changed = (Object.keys(next) as Array<keyof DownloadTask>).some((key) => key === "files"
+      ? previous.files.length !== next.files.length || next.files.some((path, index) => path !== previous.files[index])
+      : next[key] !== previous[key]);
+    if (!changed) return;
+    const saved = { ...next, updatedAt: nowIso() };
+    await this.save(saved);
+    return saved;
   }
   private emit(): void { this.deps.onChange([...this.tasks]); }
   private lock<T>(id: string, action: () => Promise<T>): Promise<T> {
@@ -394,6 +756,18 @@ export class DownloadManager {
     void pending.finally(() => { if (this.locks.get(id) === pending) this.locks.delete(id); }).catch(() => undefined);
     return pending;
   }
+}
+
+function freshOutputFilename(previous?: string): string {
+  const name = sanitizeFileName(previous ?? "下载文件");
+  const extension = /\.[a-z\d]{1,12}$/i.exec(name)?.[0] ?? "";
+  const stem = (extension ? name.slice(0, -extension.length) : name).replace(/ - 重试 [a-z\d-]+$/i, "");
+  return `${stem.slice(0, 116)} - 重试 ${newId()}${extension}`;
+}
+
+function matchesAria2Output(directory: string, filename: string, reportedPath: string): boolean {
+  const normalize = (path: string) => path.replace(/\\/g, "/").replace(/^[a-z]:/i, (drive) => drive.toUpperCase());
+  return normalize(reportedPath) === `${normalize(directory).replace(/\/+$/, "")}/${filename}`;
 }
 
 export function errorMessage(cause: unknown): string {

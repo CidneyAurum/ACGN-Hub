@@ -31,6 +31,12 @@ describe("plain text novel structure", () => {
     expect(parsed.blocks.map((block) => block.text).join("\n\n")).toBe(text);
   });
 
+  it("recognizes Traditional Chinese chapter and interlude titles without turning prose into headings", () => {
+    const parsed = parseNovelText("第兩節：起點\n第一段。\n\n間章之一 來信\n第二段。\n\n間章的意義另見正文。\n\n间章·正文中提到的样式。\n\n间章：远方\n第三段。");
+    expect(parsed.chapters.map((chapter) => chapter.title)).toEqual(["第兩節：起點", "間章之一 來信", "间章：远方"]);
+    expect(parsed.blocks.some((block) => !block.heading && block.text.includes("間章的意義"))).toBe(true);
+  });
+
   it("bounds the number of rendered blocks and never discards the remaining text", () => {
     const text = Array.from({ length: 15_000 }, (_, index) => `段落${index}`).join("\n\n");
     const parsed = parseNovelText(text);

@@ -28,12 +28,19 @@ export interface SourceHealth {
   message?: string;
 }
 
+export interface SourceSearchPage {
+  items: SourceSearchResult[];
+  hasMore: boolean;
+}
+
 export interface SourceProvider {
   readonly id: string;
   readonly name: string;
   readonly supportedTypes: MediaType[];
 
   search(query: SourceSearchQuery): Promise<SourceSearchResult[]>;
+  /** Optional explicit page contract. Legacy sources retain their bounded search result. */
+  searchPage?(query: SourceSearchQuery): Promise<SourceSearchPage>;
   listResources(sourceItemId: string): Promise<ResourceItem[]>;
   resolve(resourceId: string): Promise<DownloadTarget>;
   /** Optional native chapter download used by sources that return protected page images. */

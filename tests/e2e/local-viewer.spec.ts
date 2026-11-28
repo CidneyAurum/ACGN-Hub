@@ -122,6 +122,45 @@ function localRow(page: Page, title: string) {
   return page.locator("article.task-row").filter({ has: page.locator(".task-title-line strong", { hasText: title }) });
 }
 
+test("an author-authorized TXT queues in the books directory and opens in the reader", async ({ page, mockNetwork }) => {
+  test.skip(process.env.E2E_PREVIEW === "1", "The native viewer boundary uses development modules.");
+  const title = "空間魔導書與少年魔法師";
+  const author = "睡半夜怎麼三更";
+  const books = "D:\\ACGN-E2E\\Books";
+  const direct = "https://huggingface.co/datasets/asd567557275/chinese_novel/resolve/be27e745bf43ba34e18bd1f6fff1b42feaee1c40/%E5%85%A8%E6%9B%B8.txt";
+  const viewer = await simulateViewer(page);
+  viewer.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title, sizeBytes: 128, modifiedAt,
+    text: "序章 測試標題\n測試正文。\n\n間章之一 測試導覽\n測試間章正文。" });
+  await page.addInitScript(({ books, directory }) => localStorage.setItem("acgn-hub.settings.v1", JSON.stringify({
+    obsidianEbookDirectory: books, incomingDirectory: directory, autoRenameDownloads: false,
+  })), { books, directory });
+  await page.goto("/#/resources?type=novel&provider=author_novel");
+  await expect(page.locator(".resource-source select")).toHaveValue("builtin:author-novel");
+  await page.getByRole("searchbox").fill("睡半夜怎么三更");
+  await page.getByRole("button", { name: "启用此来源并搜索", exact: true }).click();
+  const candidate = page.locator(".resource-work-card").filter({ hasText: title });
+  await expect(candidate).toContainText(author);
+  await candidate.getByRole("button", { name: "选择作品并查看资源", exact: true }).click();
+  const panel = page.getByRole("region", { name: "作品资源", exact: true });
+  await expect(panel).toContainText("CC BY 4.0");
+  await expect(panel).toContainText("283 章正文");
+  await panel.getByRole("button", { name: /下载 TXT/ }).click();
+  const submissions = () => mockNetwork.calls.filter((call) => call.method === "aria2.addUri");
+  await expect.poll(() => submissions().length).toBe(1);
+  const submit = submissions()[0];
+  expect(submit.params.slice(-2)).toEqual([[direct], expect.objectContaining({ dir: books, out: expect.stringMatching(/\.txt$/) })]);
+  const options = submit.params[submit.params.length - 1] as { out: string };
+  const gid = [...mockNetwork.taskStates.keys()][0];
+  const path = books + "\\" + options.out;
+  mockNetwork.taskStates.delete(gid);
+  mockNetwork.aria2Statuses.set(gid, { status: "complete", files: [{ path }], totalLength: "5253226", completedLength: "5253226", downloadSpeed: "0" });
+  await page.goto("/#/downloads");
+  await localRow(page, title).getByRole("button", { name: "阅读小说", exact: true }).click();
+  await expect(page).toHaveURL(/#\/viewer\/engine\//);
+  await expect(page.getByRole("combobox", { name: "小说章节目录", exact: true }).locator("option")).toHaveText(["序章 測試標題", "間章之一 測試導覽"]);
+  expect(viewer.prepared).toEqual([{ path, allowedRoot: books }]);
+});
+
 test("downloaded EPUB uses its own chapter directory, renders illustrations and continues the saved work's next volume", async ({ page }) => {
   const firstPath = directory + "\\第一本改名了.epub";
   const secondPath = directory + "\\第二本改名了.epub";
@@ -284,7 +323,12 @@ test("multi-file engine viewing requires a registered safe file and offers syste
   const files = [directory + "\\Batch\\EP01.mkv", directory + "\\Batch\\EP02.mp4", directory + "\\Batch\\install.bat"];
   const saved = engineTask("engine-batch", files);
   const simulation = await simulateViewer(page);
-  simulation.prepare = async () => ({ sessionId: videoSessionId, kind: "video", title: "EP02.mp4", sizeBytes: 16044, modifiedAt });
+  const retrySessionId = "56789abcdef0123456789abcdef01234";
+  simulation.prepare = async () => ({ sessionId: simulation.prepared.length === 1 ? videoSessionId : retrySessionId,
+    kind: "video", title: "EP02.mp4", sizeBytes: 16044, modifiedAt });
+  await page.route(`**/__e2e-local-viewer/${videoSessionId}/video`, (route) => route.fulfill({
+    status: 200, contentType: "video/mp4", body: Buffer.from("invalid MP4"), headers: { "Cache-Control": "no-store" },
+  }));
   await seedTasks(page, [], [saved]);
   await page.goto("/#/downloads");
   const row = localRow(page, saved.filename!);
@@ -297,20 +341,27 @@ test("multi-file engine viewing requires a registered safe file and offers syste
   await expect(page).toHaveURL(/#\/viewer\/engine\/engine-batch\?file=/);
   await expect(page.locator('[aria-label="本地视频区域"] video')).toHaveAttribute("controls", "");
   await expect(page.locator("video")).toHaveAttribute("src", `http://127.0.0.1:1420/__e2e-local-viewer/${videoSessionId}/video`);
-  await page.locator("video").evaluate((element) => element.dispatchEvent(new Event("error")));
-  await expect(page.getByRole("alert")).toContainText("无法读取或解码此文件");
+  const alert = page.getByRole("alert");
+  await expect(alert).toContainText("无法读取或解码此文件");
+  expect(await page.locator("video").evaluate((element: HTMLVideoElement) => element.error?.code)).toBeTruthy();
+  await page.locator("video").dispatchEvent("loadedmetadata");
+  await expect(alert).toContainText("无法读取或解码此文件");
   await page.getByRole("button", { name: "使用系统播放器", exact: true }).click();
   expect(simulation.opened).toEqual([{ path: files[1], allowedRoot: directory, preferSystem: true }]);
+  await page.getByRole("button", { name: "重新读取", exact: true }).click();
+  await expect(page.locator("video")).toHaveAttribute("data-viewer-session", retrySessionId);
+  await expect.poll(() => page.locator("video").evaluate((element: HTMLVideoElement) => element.readyState)).toBeGreaterThanOrEqual(1);
+  await expect(alert).toHaveCount(0);
   await page.getByRole("link", { name: "← 返回下载", exact: true }).click();
   await waitDownloadReady(page);
-  await expect.poll(() => simulation.closed).toEqual([videoSessionId]);
+  await expect.poll(() => simulation.closed).toEqual([videoSessionId, retrySessionId]);
   for (const invalid of ["D:\\Secrets\\private.mp4", files[2], directory + "\\Batch\\not-registered.mp4"]) {
     await page.evaluate((file) => { location.hash = "/viewer/engine/engine-batch?file=" + encodeURIComponent(file); }, invalid);
     await expect(page.getByRole("heading", { name: "暂时无法打开", exact: true })).toBeVisible();
     await expect(page.getByRole("alert")).toContainText("选择一个已完成的文件");
     await expect(page.locator("video")).toHaveCount(0);
   }
-  expect(simulation.prepared).toEqual([{ path: files[1], allowedRoot: directory }]);
+  expect(simulation.prepared).toEqual(Array(2).fill({ path: files[1], allowedRoot: directory }));
 });
 
 test("old same-path completed history cannot enter the reader or prepare a native session", async ({ page }) => {

@@ -47,7 +47,7 @@ let stopped = false;
 let pollGeneration = 0;
 async function poll(generation: number): Promise<void> {
   if (stopped || generation !== pollGeneration || runtime.phase !== "ready") return;
-  try { if (downloads.tasks.some(needsBackgroundDownloadRefresh)) await downloads.refreshAll(); }
+  try { if (downloads.tasks.some(needsBackgroundDownloadRefresh)) await downloads.refreshAll({ background: true }); }
   catch { /* The download page exposes the operation's error. */ }
   finally { if (!stopped && generation === pollGeneration && runtime.phase === "ready") timer = setTimeout(() => { void poll(generation); }, runtime.settings?.pollIntervalMs ?? 2500); }
 }

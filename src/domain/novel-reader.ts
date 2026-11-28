@@ -19,7 +19,7 @@ export function parseEpubDocument(document: EpubDocument): ParsedNovel {
   return { blocks, chapters, structured: chapters.length > 0 };
 }
 
-const HEADING = /^(?:(?:第[零〇一二三四五六七八九十百千万两\d]+[章节卷回幕部篇话](?:[\s　:：、.．-].{0,70})?)|(?:序章|序言|前言|楔子|引子|终章|終章|尾声|尾聲|后记|後記|结语|結語|番外|附录|附錄)(?:[\s　:：、.．-].{0,70})?|(?:prologue|epilogue|chapter\s+\d+(?:[\s:.-].{0,70})?))$/i;
+const HEADING = /^(?:(?:第[零〇一二三四五六七八九十百千万萬两兩\d]+[章节節卷回幕部篇话話]|序章|序言|前言|楔子|引子|终章|終章|尾声|尾聲|后记|後記|结语|結語|番外|附录|附錄|[间間]章(?:之[一二三四五六七八九十\d]+)?)(?:[\s　:：、.．-].{0,70})?|(?:prologue|epilogue|chapter\s+\d+(?:[\s:.-].{0,70})?))$/i;
 
 /** Split plain UTF-8 text only. A bounded block list keeps long books usable. */
 export function parseNovelText(text: string): ParsedNovel {

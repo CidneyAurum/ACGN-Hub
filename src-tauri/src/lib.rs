@@ -14,6 +14,7 @@ mod image_format;
 mod local_viewer;
 mod epub_reader;
 mod itch_freeware;
+mod letmoe;
 mod manga_downloads;
 mod media_images;
 mod mobile_http;
@@ -107,6 +108,7 @@ async fn metadata_json_request(
             | Some("raw.githubusercontent.com")
             | Some("www.kungal.com")
             | Some("shionlib.com")
+            | Some("www.letmoe.com")
             | Some("api.mangacopy.com")
             | Some("mapi.hotmangasg.com")
             | Some("mapi.hotmangasd.com")
@@ -127,6 +129,12 @@ async fn metadata_json_request(
     }
     let request_method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| "元数据请求方法无效".to_string())?;
+    if parsed.host_str() == Some("www.letmoe.com")
+        && (!letmoe::allowed_request(&parsed, request_method.as_str()) || body.is_some()
+            || headers.as_ref().is_some_and(|values| values.keys().any(|name| !name.eq_ignore_ascii_case("accept"))))
+    {
+        return Err("一起萌仅支持公开目录与所选文件的 GET 接口，不接受账户或写入请求".to_string());
+    }
     if request_method != reqwest::Method::GET && request_method != reqwest::Method::POST {
         return Err("元数据请求只允许 GET 或 POST".to_string());
     }

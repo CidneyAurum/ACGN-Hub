@@ -14,6 +14,7 @@ export interface ResourceDiscoveryInput {
   aliases?: string[];
   mediaType: MediaType;
   sources: SourceConfig[];
+  page?: number;
   onSourceResult?: (result: SourceSearchProgress) => void;
 }
 
@@ -39,6 +40,8 @@ export interface SourceSearchProgress {
   config: SourceConfig;
   candidates: SourceCandidate[];
   failure?: SourceFailure;
+  page: number;
+  hasMore: boolean;
   completed: number;
   total: number;
 }
@@ -49,6 +52,8 @@ export async function searchSourceCandidates(input: ResourceDiscoveryInput, fact
   candidates: SourceCandidate[]; failures: SourceFailure[]; searchedSources: number;
 }> {
   if (!input.keyword.trim()) throw new Error("请输入作品名、来源作品 ID 或链接");
+  const page = input.page ?? 1;
+  if (!Number.isSafeInteger(page) || page < 1) throw new Error("来源搜索页码无效");
   const sources = input.sources.filter((config) => config.enabled && sourceSupportsType(config, input.mediaType) && !sourcePlatformUnavailableReason(config));
   const aliases = [...new Set([...(input.aliases ?? []), input.media?.title, input.media?.originalTitle, ...(input.media?.aliases ?? [])].filter((value): value is string => Boolean(value)))];
   const terms = sourceSearchTerms(input.keyword, aliases);
@@ -57,11 +62,15 @@ export async function searchSourceCandidates(input: ResourceDiscoveryInput, fact
     try {
       const provider = factory(config);
       const query = { keyword: terms[0], aliases: terms.slice(1), mediaType: input.mediaType,
+        ...(input.page === undefined ? {} : { page }),
         subjectId: input.media?.externalIds.find((id) => id.provider === "bangumi")?.value,
         episodeCount: expectedEpisodeCount(input.media) };
-      const candidates = await provider.search(query);
-      const candidateLimit = input.mediaType === "novel" ? 40 : 12;
-      const ranked = rankSourceCandidates(candidates, input.keyword, aliases, config.type === "rss" ? 80 : candidateLimit, {
+      const pageResult = provider.searchPage ? await provider.searchPage(query)
+        : { items: page === 1 ? await provider.search(query) : [], hasMore: false };
+      if (provider.searchPage && pageResult.items.length > 100) throw new Error("来源单页超过 100 个作品，请缩小检索词");
+      const candidates = pageResult.items;
+      const candidateLimit = provider.searchPage ? 100 : input.mediaType === "novel" ? 40 : 12;
+      const ranked = rankSourceCandidates(candidates, input.keyword, aliases, !provider.searchPage && config.type === "rss" ? 80 : candidateLimit, {
         allowShortCjk: input.mediaType === "novel" || input.mediaType === "visual_novel",
         matchAuthors: input.mediaType === "novel",
       });
@@ -93,14 +102,15 @@ export async function searchSourceCandidates(input: ResourceDiscoveryInput, fact
         const sourceWarnings = item.candidate.raw?.warnings;
         item.warnings = mergeWarnings(item.warnings, sourceWarnings);
       }
-      return { config, provider, candidates: selected.slice(0, config.type === "rss" ? 40 : candidateLimit).map((item) => ({ ...item, config, provider })) };
-    } catch (cause) { return { config, message: errorText(cause) }; }
+      return { config, provider, hasMore: pageResult.hasMore && !explicitIdentity.length,
+        candidates: selected.slice(0, !provider.searchPage && config.type === "rss" ? 40 : candidateLimit).map((item) => ({ ...item, config, provider })) };
+    } catch (cause) { return { config, hasMore: false, message: errorText(cause) }; }
   });
   const results = await Promise.all(pending.map(async (pendingResult) => {
     const result = await pendingResult;
     input.onSourceResult?.({ config: result.config, candidates: result.candidates ?? [],
       ...(typeof result.message === "string" ? { failure: { config: result.config, message: result.message } } : {}),
-      completed: ++completed, total: sources.length });
+      page, hasMore: result.hasMore, completed: ++completed, total: sources.length });
     return result;
   }));
   return {

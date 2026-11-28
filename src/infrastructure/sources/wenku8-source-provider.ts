@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { SourceHealth, SourceProvider, SourceSearchQuery, SourceSearchResult } from "@/application/source-ports";
+import type { SourceHealth, SourceProvider, SourceSearchPage, SourceSearchQuery, SourceSearchResult } from "@/application/source-ports";
 import type { DownloadTarget } from "@/domain/download";
 import type { MediaType } from "@/domain/media";
 import type { ResourceItem } from "@/domain/resource";
@@ -78,9 +78,13 @@ export class Wenku8EpubSourceProvider implements SourceProvider {
   }
 
   async search(query: SourceSearchQuery): Promise<SourceSearchResult[]> {
-    if (query.mediaType !== "novel") return [];
+    return (await this.searchPage(query)).items;
+  }
+
+  async searchPage(query: SourceSearchQuery): Promise<SourceSearchPage> {
+    if (query.mediaType !== "novel") return { items: [], hasMore: false };
     const terms = sourceSearchTerms(query.keyword, query.aliases);
-    if (!terms.length) return [];
+    if (!terms.length) return { items: [], hasMore: false };
     const directId = /^\d+$/.test(query.keyword.trim()) ? query.keyword.trim() : undefined;
     const books = await this.loadCatalog();
     const matched = books.map((book) => ({ book, score: directId === book.aid ? 110
@@ -89,7 +93,7 @@ export class Wenku8EpubSourceProvider implements SourceProvider {
       .filter(({ score }) => score > 0)
       .sort((a, b) => b.score - a.score || Number(a.book.aid) - Number(b.book.aid));
     const page = Number.isSafeInteger(query.page) && query.page! > 0 ? query.page! : 1;
-    return matched.slice((page - 1) * this.pageSize, page * this.pageSize).map(({ book }) => {
+    const items = matched.slice((page - 1) * this.pageSize, page * this.pageSize).map(({ book }) => {
       const selected = bestVolumes(book);
       const total = Math.max(book.total ?? 0, ...Object.values(book.variants).map((edition) => edition.total ?? 0));
       return {
@@ -105,6 +109,7 @@ export class Wenku8EpubSourceProvider implements SourceProvider {
         description: "公开预生成 EPUB 目录，保留分卷和插图文件；收录与清晰度取决于上游，附件可用性在下载时核实。",
       },
     }; });
+    return { items, hasMore: !directId && matched.length > page * this.pageSize };
   }
 
   async listResources(sourceItemId: string): Promise<ResourceItem[]> {
@@ -186,7 +191,7 @@ export class Wenku8EpubSourceProvider implements SourceProvider {
         const book = { ...parsed.data, aid };
         if (!blocked(book) && book.volumes.length && !validEdition(book, aid, "default")) continue;
         book.variants = Object.fromEntries(Object.entries(book.variants).filter(([quality, edition]) =>
-          quality !== "default" && Object.hasOwn(qualityRanks, quality) && validEdition(edition, aid, quality)));
+          quality !== "default" && Object.prototype.hasOwnProperty.call(qualityRanks, quality) && validEdition(edition, aid, quality)));
         // A withdrawn record may still contain obsolete file metadata. Never expose it.
         if (blocked(book)) { book.volumes = []; book.variants = {}; }
         books.push(book);

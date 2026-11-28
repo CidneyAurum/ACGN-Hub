@@ -398,7 +398,9 @@ async function addResource(resource: ResourceItem): Promise<boolean> {
     if (!resourceRepository) await initializeResourceRepository();
     if (!resourceRepository) throw new Error("资源记录存储尚未就绪");
     // A rejected duplicate must not replace the original work's association.
-    const deferFileAssociation = targetMedia.type === "visual_novel" || resource.format?.toLowerCase() === "epub";
+    const format = resource.format?.toLowerCase();
+    const isNovelFile = targetMedia.type === "novel" && (format === "epub" || format === "txt" && resource.metadata.downloadMode === "direct_file");
+    const deferFileAssociation = targetMedia.type === "visual_novel" || format === "epub" || isNovelFile;
     if (!deferFileAssociation) await resourceRepository.upsert(associatedResource);
     const settings = loadSettings();
     if (resource.metadata.downloadMode === "public_video") {
@@ -520,14 +522,13 @@ async function addResource(resource: ResourceItem): Promise<boolean> {
     }
     const target = resource.metadata.needsFreshDownloadTarget === true ? parseDownloadTarget(resource.targetUrl)
       : provider ? await provider.resolve(resource.id) : parseDownloadTarget(resource.targetUrl);
-    const isEpub = targetMedia.type === "novel" && resource.format?.toLowerCase() === "epub";
-    const configuredDirectory = isEpub ? settings.obsidianEbookDirectory : settings.downloadDirectory || settings.incomingDirectory;
+    const configuredDirectory = isNovelFile ? settings.obsidianEbookDirectory : settings.downloadDirectory || settings.incomingDirectory;
     const friendlyName = sanitizeFileName(resource.title, "未命名资源");
     const directory = targetMedia.type === "visual_novel" ? await galgameDownloadDirectory(configuredDirectory, resource, targetMedia.title) : configuredDirectory;
     const extension = target.filename?.match(/\.[a-z0-9]{2,8}$/i)?.[0] ?? "";
-    const epubName = metadataString(resource, "downloadFileName") || target.filename || `${friendlyName}.epub`;
+    const bookName = metadataString(resource, "downloadFileName") || target.filename || `${friendlyName}.${format}`;
     const filename = targetMedia.type === "visual_novel" && target.protocol === "http"
-      ? galgameDownloadFileName(resource, target.filename) : isEpub ? isAndroidRuntime() ? sanitizeMobileFileName(epubName) : sanitizeFileName(epubName)
+      ? galgameDownloadFileName(resource, target.filename) : isNovelFile ? isAndroidRuntime() ? sanitizeMobileFileName(bookName) : sanitizeFileName(bookName)
         : isAndroidRuntime() ? sanitizeMobileFileName(resource.title + extension, "未命名资源") : `${friendlyName}${extension}`;
     const persistBeforeStart = resource.metadata.needsFreshDownloadTarget === true;
     await downloadStore.add(target.url, directory, { mediaId: targetMedia.id, resourceId: resource.id, sourceName: sourceConfig?.name, filename },

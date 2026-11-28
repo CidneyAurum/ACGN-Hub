@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ResourceItem } from "@/domain/resource";
-import { compareGalgameResources, emptyGalgameResourceFilters, galgameDownloadDirectory, galgameDownloadFileName, galgameResourceFacets, matchesGalgameResource, resourceMatchesKeywords } from "@/domain/galgame-resource";
+import { compareGalgameResources, emptyGalgameResourceFilters, galgameDownloadDirectory, galgameDownloadFileName, galgameResourceFacets, isMachineTranslatedResource, matchesGalgameResource, resourceMatchesKeywords } from "@/domain/galgame-resource";
 
 function resource(id: string, metadata: Record<string, unknown> = {}, extra: Partial<ResourceItem> = {}): ResourceItem {
   return { id, sourceId: "fixture", sourceItemId: "work", title: id, protocol: "http", targetUrl: `https://files.example/${id}.7z`, createdAt: "2026-10-31", metadata, ...extra };
@@ -46,6 +46,32 @@ describe("Galgame resource conditions", () => {
     expect(options.filter((item) => matchesGalgameResource(item, { ...emptyGalgameResourceFilters(), acquisition: "external" })).map((item) => item.id)).toEqual(["external"]);
   });
 
+  it("excludes only explicitly declared machine translations and stays compatible with old filters", () => {
+    const machine = resource("structured", { ...declaredGame, translationType: "machine" });
+    const labelled = resource("labelled", { ...declaredGame, translationLabel: "机器翻译（来源说明）" });
+    const unknown = resource("未知翻译", { ...declaredGame, translationType: "unknown", translationLabel: "翻译方式见来源说明" });
+    const human = resource("人工版", { ...declaredGame, translationLabel: "非机翻，人工汉化" });
+    const titleOnly = resource("AI 机翻题材的作品名", declaredGame);
+    const options = [machine, labelled, unknown, human, titleOnly];
+    const legacy = { chinese: true, windows: true, game: true, acquisition: "direct" as const };
+    expect(options.filter((item) => matchesGalgameResource(item, legacy))).toEqual(options);
+    expect(emptyGalgameResourceFilters().excludeMachine).toBe(false);
+    expect(options.filter((item) => matchesGalgameResource(item, { ...legacy, excludeMachine: true })).map((item) => item.id)).toEqual([unknown.id, human.id, titleOnly.id]);
+    expect(isMachineTranslatedResource(unknown)).toBe(false);
+    expect(isMachineTranslatedResource(titleOnly)).toBe(false);
+  });
+
+  it.each([
+    { translation: "machine" }, { translation_type: "machine-translated" },
+    { translationLabel: "AI 翻译 / 人工校对" }, { translationLabel: "machine translation" },
+  ])("recognizes explicit source translation markers %j", (metadata) => {
+    expect(isMachineTranslatedResource(resource("variant", metadata))).toBe(true);
+  });
+
+  it.each(["非机器翻译", "非AI翻译", "not machine translated", "no machine translation", "翻译方式未注明"])('preserves non-machine or unknown declarations "%s"', (translationLabel) => {
+    expect(isMachineTranslatedResource(resource("variant", { translationLabel }))).toBe(false);
+  });
+
   it("does not classify BT links as HTTP file downloads even with a stale direct-file marker", () => {
     expect(galgameResourceFacets(resource("bt", declaredGame, { protocol: "magnet" })).acquisition).toBe("other");
   });
@@ -56,6 +82,12 @@ describe("Galgame resource conditions", () => {
     expect(resourceMatchesKeywords(value, "中文 Android")).toBe(false);
     expect(resourceMatchesKeywords(value, "文件直链")).toBe(true);
     expect(resourceMatchesKeywords(value, "")).toBe(true);
+  });
+
+  it("searches array source terms and separate edition and translation labels", () => {
+    const value = resource("归档", { searchTerms: ["吉里吉里", "KR重制", null, 12], translationLabel: "人工汉化", editionLabel: "最终整合", version: "v2.6" });
+    expect(resourceMatchesKeywords(value, "吉里吉里 KR重制 最终整合 人工汉化 v2.6")).toBe(true);
+    expect(resourceMatchesKeywords(value, "未知版本")).toBe(false);
   });
 
   it("ignores malformed optional metadata", () => {

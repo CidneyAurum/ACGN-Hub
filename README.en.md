@@ -67,8 +67,10 @@ Android downloads require the application to remain running. Native HTTP tasks s
 | MangaBZ / CopyManga / MangaDex | Accessible chapter images packaged as CBZ; languages depend on the source and chapter |
 | Wenku8 EPUB archive | Public per-volume EPUB files with illustrations; higher-quality available variants are preferred, withdrawn books cannot be downloaded |
 | LNovel | Publicly readable Chinese light-novel text, exported as TXT without illustrations |
-| itch.io official freeware selection | Three audited, author-published complete games; platform-specific files and fresh download links, including Chinese and English releases |
+| Author-licensed novel (local addition) | The complete 283-chapter Traditional Chinese TXT edition of The Space Grimoire and the Young Mage, CC BY 4.0, with no illustrations. Disabled by default. |
+| itch.io official freeware selection | Six audited complete games released by their creators, adding the Simplified Chinese The Ice Cream Culprit. Files are listed by platform, with links resolved on download. |
 | Shinnku | Direct archive files from translated and original-language catalogs; editions and split archives remain distinct |
+| LetMoe (local addition) | Publicly hosted ZIP files and external mirrors are labelled separately; file links are resolved only on download, with archive contents available for review; disabled by default |
 | ShionLib | Edition, platform, file and hash listings; obtaining actual links may require source-site verification |
 | KUN / VNDB release entries | Community pages, official stores, trials and freeware references; web pages open in a browser |
 

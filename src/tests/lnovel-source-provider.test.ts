@@ -12,6 +12,42 @@ function response(body: unknown): { status: number; json: () => Promise<unknown>
   return { status: 200, json: async () => body };
 }
 
+function volumeDownloadFixture(host: string, count: number) {
+  const starts: number[] = [];
+  const finish = new Map<number, (value: { status: number; json: () => Promise<unknown> }) => void>();
+  let peak = 0;
+  const baseUrl = `https://${host}.example`;
+  const fetcher: JsonFetcher = async (url) => {
+    const cid = Number(url.match(/\/chapter\/(\d+)$/)?.[1]);
+    if (cid) {
+      starts.push(cid);
+      const value = await new Promise<ReturnType<typeof response>>((resolve) => {
+        finish.set(cid, resolve);
+        peak = Math.max(peak, finish.size);
+      });
+      finish.delete(cid);
+      return value;
+    }
+    const vid = Number(url.match(/\/vol\/(\d+)$/)?.[1]);
+    if (vid) return response({ ok: true, data: { nid: 7, vid, name: `第 ${vid} 卷`, chapters: Array.from({ length: count }, (_, index) => ({
+      nid: 7, vid, cid: vid * 10 + index, title: `章节 ${vid * 10 + index}`,
+    })) } });
+    return response({ ok: true, data: { nid: 7, name: "测试轻小说", volumes: [] } });
+  };
+  return {
+    provider: new LNovelSourceProvider(baseUrl, { fetcher }),
+    another: () => new LNovelSourceProvider(baseUrl, { fetcher }),
+    id: (vid: number) => `lnovel:${baseUrl}:7:${vid}`,
+    starts,
+    peak: () => peak,
+    release(cid: number, content = `<p>固定正文 ${cid}</p>`) {
+      finish.get(cid)!(response({ ok: true, data: { nid: 7, vid: Math.floor(cid / 10), cid, title: `章节 ${cid}`, content } }));
+    },
+  };
+}
+
+const output = { incomingRoot: "D:\\Incoming", outputRoot: "D:\\Library", outputPath: "D:\\Library\\第一卷.txt" };
+
 describe("LNovelSourceProvider", () => {
   it("exposes more than twelve matching works and pages the cached catalogue without duplicates", async () => {
     const fetcher = vi.fn<JsonFetcher>().mockResolvedValue(response({ ok: true, data: Array.from({ length: 47 }, (_, index) => ({
@@ -22,6 +58,8 @@ describe("LNovelSourceProvider", () => {
     const first = await provider.search(query);
     const second = await provider.search({ ...query, page: 2 });
     expect(first).toHaveLength(40);
+    expect((await provider.searchPage(query)).hasMore).toBe(true);
+    expect((await provider.searchPage({ ...query, page: 2 })).hasMore).toBe(false);
     expect(second.map((item) => item.sourceItemId)).toEqual(["41", "42", "43", "44", "45", "46", "47"]);
     expect(new Set([...first, ...second].map((item) => item.sourceItemId)).size).toBe(47);
     await expect(provider.search({ ...query, page: 3 })).resolves.toEqual([]);
@@ -133,6 +171,68 @@ describe("LNovelSourceProvider", () => {
     const content = invoke.mock.calls[0][1].content;
     expect(content).toContain("[本章为图片，TXT 版本不含插图]");
     expect(content).toContain("正文 <请保留> 中文");
+  });
+
+  it("reads up to three chapters concurrently and writes them once in volume order", async () => {
+    const fixture = volumeDownloadFixture("ordered", 5);
+    const progress: number[] = [];
+    const download = fixture.provider.downloadNovel(fixture.id(70), {
+      ...output, onProgress: ({ stage, completed }) => { if (stage === "downloading") progress.push(completed); },
+    });
+    await vi.waitFor(() => expect(fixture.starts).toEqual([700, 701, 702]));
+    fixture.release(702);
+    await vi.waitFor(() => expect(fixture.starts).toContain(703));
+    fixture.release(703);
+    await vi.waitFor(() => expect(fixture.starts).toContain(704));
+    fixture.release(704);
+    fixture.release(701);
+    expect(invoke).not.toHaveBeenCalled();
+    fixture.release(700);
+    await expect(download).resolves.toMatchObject({ outputPath: output.outputPath, chapterCount: 5 });
+    expect(progress).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(fixture.peak()).toBe(3);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const content = String(invoke.mock.calls[0][1].content);
+    expect([...content.matchAll(/固定正文 (\d+)/g)].map((match) => match[1])).toEqual(["700", "701", "702", "703", "704"]);
+  });
+
+  it("shares the same chapter limit across volumes and drops cancelled queued work", async () => {
+    const fixture = volumeDownloadFixture("shared-chapters", 3);
+    const first = fixture.provider.downloadNovel(fixture.id(70), output);
+    await vi.waitFor(() => expect(fixture.starts).toEqual([700, 701, 702]));
+    let cancelled = false;
+    const started = vi.fn();
+    const second = fixture.another().downloadNovel(fixture.id(71), { ...output, isCancelled: () => cancelled, onProgress: started });
+    const outcome = expect(second).rejects.toThrow("任务已取消");
+    await vi.waitFor(() => expect(started).toHaveBeenCalled());
+    expect(fixture.starts).toEqual([700, 701, 702]);
+    cancelled = true;
+    for (const cid of fixture.starts) fixture.release(cid);
+    await Promise.all([first, outcome]);
+    expect(fixture.starts).toEqual([700, 701, 702]);
+    expect(fixture.peak()).toBe(3);
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops scheduling after an empty chapter and reads it again on retry", async () => {
+    const fixture = volumeDownloadFixture("incomplete-chapter", 5);
+    const first = fixture.provider.downloadNovel(fixture.id(70), output);
+    const rejected = expect(first).rejects.toThrow("内容为空");
+    await vi.waitFor(() => expect(fixture.starts).toEqual([700, 701, 702]));
+    fixture.release(701, "<p></p>");
+    // Let the failing request update the worker state while the others are still in flight.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    fixture.release(700);
+    fixture.release(702);
+    await rejected;
+    expect(fixture.starts).toEqual([700, 701, 702]);
+    expect(invoke).not.toHaveBeenCalled();
+
+    const retry = fixture.provider.downloadNovel(fixture.id(70), output);
+    await vi.waitFor(() => expect(fixture.starts).toEqual([700, 701, 702, 701, 703, 704]));
+    for (const cid of [701, 703, 704]) fixture.release(cid);
+    await expect(retry).resolves.toMatchObject({ chapterCount: 5 });
+    expect(invoke).toHaveBeenCalledTimes(1);
   });
 
   it("refuses a wrong chapter identity and leaves no apparently completed text file", async () => {

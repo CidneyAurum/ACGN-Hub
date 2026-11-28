@@ -107,6 +107,18 @@ it("retries a failed native transfer with its existing partial-file handle", asy
   expect(invoke).toHaveBeenCalledExactlyOnceWith("mobile_http_resume", { taskId: "partial" });
 });
 
+it("updates a source URL through the same native handle and never sends a filename or account headers", async () => {
+  const engine = new MobileHttpClient();
+  invoke.mockResolvedValue({ state: "downloading" });
+  await engine.resumeWithTarget("existing", { protocol: "http", url: "https://dl.example.test/object.zip?signature=new" });
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("mobile_http_resume", { taskId: "existing", replacementUrl: "https://dl.example.test/object.zip?signature=new" });
+  invoke.mockClear();
+  for (const url of ["http://dl.example.test/object.zip", "https://user:pass@dl.example.test/object.zip", "https://dl.example.test/object.zip#fragment"]) {
+    await expect(engine.resumeWithTarget("existing", { protocol: "http", url })).rejects.toThrow("HTTPS");
+  }
+  expect(invoke).not.toHaveBeenCalled();
+});
+
 it.each(["pause", "cancel"] as const)("preserves completion when native %s races with the final write", async (action) => {
   const f = fixture();
   invoke.mockResolvedValueOnce({ engineTaskId: "finished", state: "downloading" });

@@ -6,10 +6,12 @@ export interface GalgameResourceFilters {
   chinese: boolean;
   windows: boolean;
   game: boolean;
+  /** Hide only explicitly declared machine translations; missing metadata remains visible. */
+  excludeMachine?: boolean;
   acquisition: "all" | "direct" | "external";
 }
 
-export const emptyGalgameResourceFilters = (): GalgameResourceFilters => ({ chinese: false, windows: false, game: false, acquisition: "all" });
+export const emptyGalgameResourceFilters = (): GalgameResourceFilters => ({ chinese: false, windows: false, game: false, excludeMachine: false, acquisition: "all" });
 
 export interface GalgameResourceFacets {
   chinese: boolean;
@@ -48,7 +50,18 @@ export function matchesGalgameResource(resource: ResourceItem, filters: GalgameR
   const facets = galgameResourceFacets(resource);
   return (!filters.chinese || facets.chinese) && (!filters.windows || facets.windows)
     && (!filters.game || facets.content === "game")
+    && (!filters.excludeMachine || !isMachineTranslatedResource(resource))
     && (filters.acquisition === "all" || facets.acquisition === filters.acquisition);
+}
+
+/** Only source translation declarations count, never a game's title or description. */
+export function isMachineTranslatedResource(resource: ResourceItem): boolean {
+  const data = resource.metadata;
+  if (strings(data.translationType, data.translation_type, data.translation)
+    .some((value) => /^(?:machine|machine[-_ ]translated|machine[-_ ]translation|mt)$/i.test(value.trim()))) return true;
+  const label = normalized(strings(data.translationLabel, data.translation_label).join(" "))
+    .replace(/非(?:机器翻译|機器翻譯|机翻|機翻|ai\s*翻[译譯])|(?:not|no)\s+(?:machine\s+translation|machine[- ]translated|ai\s+translation)/gi, "");
+  return /机器翻译|機器翻譯|机翻|機翻|\bmachine\s+translation\b|\bmachine[- ]translated\b|\bai\s*(?:翻译|翻譯|translation)/i.test(label);
 }
 
 /** Space-separated words can match different declared fields. */
@@ -58,6 +71,7 @@ export function resourceMatchesKeywords(resource: ResourceItem, keyword: string)
   const data = resource.metadata;
   const searchable = normalized(strings(resource.title, resource.format, resource.language, resource.resolution, resource.protocol,
     data.resourceTypeLabel, data.resourceType, data.resourceLabel, data.searchTerms, data.text,
+    data.translationLabel, data.translationType, data.editionLabel, data.version,
     data.languages, data.languageLabels, data.language, data.resource_languages,
     data.platforms, data.platformLabels, data.platform, data.resource_platforms,
     data.providerNames, data.runtimeLabels, data.runtimes, data.resource_runtimes).join(" "));

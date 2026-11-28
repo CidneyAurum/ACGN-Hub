@@ -32,7 +32,13 @@ describe("download background refresh", () => {
     expect(needsBackgroundDownloadRefresh(task({ errorCode: "ENGINE_TASK_NOT_FOUND" }))).toBe(true);
   });
 
-  it("does not wake an ordinary terminal failure forever", () => {
-    expect(needsBackgroundDownloadRefresh(task({ errorCode: "3" }))).toBe(false);
+  it.each(["failed", "cancelled"] as const)("keeps a %s task eligible while an aria2 submission is unconfirmed", (state) => {
+    expect(needsBackgroundDownloadRefresh(task({ state, pendingAria2: { id: "1234567890abcdef", filenames: ["file.zip"] } }))).toBe(true);
+  });
+
+  it("does not wake ordinary terminal tasks without pending submissions", () => {
+    expect(needsBackgroundDownloadRefresh(task({ state: "failed", errorCode: "3" }))).toBe(false);
+    expect(needsBackgroundDownloadRefresh(task({ state: "cancelled" }))).toBe(false);
+    expect(needsBackgroundDownloadRefresh(task({ state: "completed" }))).toBe(false);
   });
 });

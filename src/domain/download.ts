@@ -46,6 +46,10 @@ export interface DownloadTarget {
 
 export interface DownloadTask extends DownloadDiagnostics {
   naming?: DownloadNaming;
+  /** Stored before the RPC call so an interrupted submission is recoverable. */
+  pendingAria2?: { id: string; filenames: string[] };
+  /** A Windows source job may have left an unverified aria2 control file. */
+  freshOutputRequired?: boolean;
   id: string;
   engineId: string;
   engineEndpoint?: string;
@@ -93,6 +97,10 @@ export interface DownloadStatus extends DownloadDiagnostics {
 export interface DownloadOptions {
   directory: string;
   filename?: string;
+  /** Optional GID reserved by the managed engine before the caller submits. */
+  engineTaskId?: string;
   speedLimitBytesPerSecond?: number;
+  /** New aria2 HTTP jobs only; native Android and BT transfers retain their own policy. */
+  httpConnectionsPerServer?: number;
   clientTag?: string;
 }
