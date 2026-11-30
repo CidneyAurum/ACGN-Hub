@@ -44,4 +44,31 @@ describe("LocalStorageTaskRepository", () => {
     await repository.remove(task.id);
     await expect(repository.list()).resolves.toEqual([]);
   });
+
+  it("reopens automatic retry waits without treating the task as corrupt", async () => {
+    vi.stubGlobal("localStorage", new MemoryStorage());
+    const waiting: DownloadTask = { ...task, engineId: "mobile_http", state: "downloading", stage: "retry_wait",
+      completedBytes: 5, files: [], error: "下载来源返回 HTTP 503 Service Unavailable；等待 3 秒后自动重试（1/2）" };
+    const repository = new LocalStorageTaskRepository();
+    await repository.initialize();
+    await repository.insert(waiting);
+    const reopened = new LocalStorageTaskRepository();
+    await reopened.initialize();
+    await expect(reopened.list()).resolves.toEqual([waiting]);
+    await expect(reopened.update({ ...waiting, stage: "retry_forever" as DownloadTask["stage"] })).rejects.toThrow("记录无效");
+    await expect(reopened.list()).resolves.toEqual([waiting]);
+  });
+
+  it("keeps old HTTP failures with absent or connecting stages and no error code", async () => {
+    const storage = new MemoryStorage();
+    const oldTasks: DownloadTask[] = [
+      { ...task, engineId: "mobile_http", state: "failed", files: [], error: "下载来源返回 HTTP 503 Service Unavailable" },
+      { ...task, id: "legacy-429", dedupeKey: "legacy-429", engineId: "mobile_http", state: "failed", stage: "connecting", files: [], error: "下载来源返回 HTTP 429 Too Many Requests" },
+    ];
+    storage.setItem("acgn-hub.download-tasks.v1", JSON.stringify(oldTasks));
+    vi.stubGlobal("localStorage", storage);
+    const repository = new LocalStorageTaskRepository();
+    await repository.initialize();
+    await expect(repository.list()).resolves.toEqual(oldTasks);
+  });
 });

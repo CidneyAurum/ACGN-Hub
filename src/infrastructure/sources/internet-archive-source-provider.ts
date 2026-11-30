@@ -1,4 +1,5 @@
-import { timeoutSignal } from "@/shared/abort-signals";
+import { throwIfAborted } from "@/shared/abort-signals";
+import { withRequestTimeout } from "@/infrastructure/metadata/abortable-request";
 import { z } from "zod";
 import type { SourceHealth, SourceProvider, SourceSearchQuery, SourceSearchResult } from "@/application/source-ports";
 import type { DownloadTarget } from "@/domain/download";
@@ -73,7 +74,8 @@ export class InternetArchiveSourceProvider implements SourceProvider {
     const queries = sourceSearchTerms(query.keyword, query.aliases, 4);
     if (!queries.length) return [];
     const mediaType = query.mediaType === "anime" ? "movies" : "texts";
-    const responses = await Promise.allSettled(queries.map((value) => this.searchArchive(value, mediaType)));
+    const responses = await Promise.allSettled(queries.map((value) => this.searchArchive(value, mediaType, query.signal)));
+    throwIfAborted(query.signal);
     const successful = responses.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
     if (!successful.length) {
       const failure = responses.find((result): result is PromiseRejectedResult => result.status === "rejected")?.reason;
@@ -159,22 +161,24 @@ export class InternetArchiveSourceProvider implements SourceProvider {
     }
   }
 
-  private async searchArchive(keyword: string, mediaType: "movies" | "texts"): Promise<SearchDoc[]> {
+  private async searchArchive(keyword: string, mediaType: "movies" | "texts", signal?: AbortSignal): Promise<SearchDoc[]> {
     const query = "title:(" + keyword.replace(/[()]/g, " ") + ") AND mediatype:" + mediaType;
     const url = this.baseUrl + "/advancedsearch.php?q=" + encodeURIComponent(query) + "&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=description&fl%5B%5D=year&rows=24&page=1&output=json";
-    const parsed = searchResponseSchema.safeParse(await this.fetchJson(url));
+    const parsed = searchResponseSchema.safeParse(await this.fetchJson(url, signal));
     if (!parsed.success) throw new Error("Internet Archive 搜索响应无效");
     return parsed.data.response.docs;
   }
 
-  private async fetchJson(url: string): Promise<unknown> {
-    const response = await this.fetcher(url, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      signal: timeoutSignal(this.timeoutMs),
+  private async fetchJson(url: string, caller?: AbortSignal): Promise<unknown> {
+    return withRequestTimeout(this.timeoutMs, caller, async (signal) => {
+      const response = await this.fetcher(url, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal,
+      });
+      if (response.status < 200 || response.status >= 300) throw new Error("Internet Archive API HTTP " + response.status);
+      return response.json();
     });
-    if (response.status < 200 || response.status >= 300) throw new Error("Internet Archive API HTTP " + response.status);
-    return response.json();
   }
 }
 

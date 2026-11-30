@@ -11,6 +11,7 @@ import { LocalMediaIndex, rankMedia } from "@/infrastructure/metadata/search-mat
 import { useMediaLibraryStore } from "@/stores/media-library";
 import { useSearchSessionStore } from "@/stores/search-session";
 import MediaCard from "@/components/MediaCard.vue";
+import { useMediaTitlesStore } from "@/stores/media-titles";
 
 const bangumi = new BangumiProvider();
 const bangumiAuthors = new BangumiAuthorProvider();
@@ -29,6 +30,7 @@ const requestId = ref(0);
 const library = useMediaLibraryStore();
 const searchSession = useSearchSessionStore();
 const localIndex = new LocalMediaIndex();
+const mediaTitles = useMediaTitlesStore();
 const saveError = ref("");
 const authors = ref<Author[]>([]);
 const selectedAuthor = ref<Author>();
@@ -131,14 +133,16 @@ async function runSearch(value: string, selectedType: MediaType, person = "", re
   const signal = searchAbort.signal;
   searched.value = true; error.value = ""; notice.value = "";
   authors.value = []; selectedAuthor.value = undefined; authorPage.value = 0; authorHasMore.value = false;
-  const localCandidates = rankMedia(value, [...library.items.filter((item) => item.type === selectedType), ...localIndex.search(value, selectedType).map((item) => item.media)]);
+  const indexed = localIndex.search(value, selectedType, mediaTitles.apply).map((item) => item.media);
+  const local = new Map([...indexed, ...library.items.filter((item) => item.type === selectedType)].map((item) => [item.id, item]));
+  const localCandidates = rankMedia(value, [...local.values()], mediaTitles.apply);
   results.value = restored.length ? restored : localCandidates;
   localReady.value = true; loading.value = true; authorLoading.value = selectedType !== "visual_novel";
   const titleTask = (async () => {
     const remote = await Promise.allSettled(providers[selectedType].map((provider) => provider.search({ keyword: value, type: selectedType, pageSize: 30 })));
     if (request !== requestId.value || signal.aborted) return;
     const media = remote.flatMap((result) => result.status === "fulfilled" ? result.value : []);
-    const titles = rankMedia(value, [...localCandidates.map((item) => item.media), ...media]);
+    const titles = rankMedia(value, [...localCandidates.map((item) => item.media), ...media], mediaTitles.apply);
     results.value = mergeResults(titles, results.value.filter((candidate) => typeof candidate.media.metadata.authorId === "string").map((candidate) => candidate.media));
     localIndex.remember(media);
     const failures = remote.filter((result): result is PromiseRejectedResult => result.status === "rejected");

@@ -2,9 +2,13 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 import type { Media, MediaDetails } from "@/domain/media";
+import { applyReviewedMediaTitle, mediaTitleVariants } from "@/domain/media-titles";
+import { inferSourceDisplayTitle, sourceDisplayTitleOptions } from "@/domain/source-title-evidence";
+import { LocalMediaIndex } from "@/infrastructure/metadata/search-matcher";
 import { BangumiProvider } from "@/infrastructure/metadata/bangumi-provider";
 import { VndbProvider } from "@/infrastructure/metadata/vndb-provider";
 import { useMediaLibraryStore } from "@/stores/media-library";
+import { useMediaTitlesStore } from "@/stores/media-titles";
 import { useSourceConfigStore } from "@/stores/source-config";
 import { useDownloadStore } from "@/stores/download";
 import type { SourceProvider } from "@/application/source-ports";
@@ -37,6 +41,7 @@ import { compareGalgameResources, emptyGalgameResourceFilters, galgameDownloadDi
 
 const route = useRoute();
 const library = useMediaLibraryStore();
+const mediaTitles = useMediaTitlesStore();
 const sourceStore = useSourceConfigStore();
 const downloadStore = useDownloadStore();
 const localDownloadStore = useLocalDownloadStore();
@@ -52,6 +57,38 @@ const providers = {
   vndb: new VndbProvider(),
 } as const;
 const media = ref<Media>();
+const displayMedia = computed(() => media.value ? mediaTitles.apply(media.value) : undefined);
+const titleOptions = computed(() => displayMedia.value ? mediaTitleVariants(displayMedia.value) : []);
+const editingTitle = ref(false);
+const preferredTitle = ref("");
+const titleError = ref("");
+
+function editTitle(): void {
+  preferredTitle.value = displayMedia.value?.title ?? "";
+  titleError.value = "";
+  editingTitle.value = true;
+}
+
+function saveTitle(): void {
+  if (!media.value) return;
+  try {
+    mediaTitles.setPreferred(media.value.id, preferredTitle.value);
+    new LocalMediaIndex().remember([media.value]);
+    editingTitle.value = false;
+  } catch (cause) {
+    titleError.value = cause instanceof Error ? cause.message : "无法保存显示名称";
+  }
+}
+
+function resetTitle(): void {
+  if (!media.value) return;
+  try {
+    mediaTitles.resetPreferred(media.value.id);
+    editingTitle.value = false;
+  } catch (cause) {
+    titleError.value = cause instanceof Error ? cause.message : "无法恢复默认名称";
+  }
+}
 const details = ref<MediaDetails>();
 const detailsError = ref("");
 const loading = ref(false);
@@ -68,6 +105,9 @@ const addingResourceId = ref("");
 const resourceQuery = ref("");
 const galgameFilters = ref(emptyGalgameResourceFilters());
 const sourceSearchKeyword = ref("");
+watch(() => displayMedia.value?.title, (title, previous) => {
+  if (title && sourceSearchKeyword.value === previous) sourceSearchKeyword.value = title;
+});
 const resourceProtocol = ref<"all" | ResourceItem["protocol"]>("all");
 const resourceSourceFilter = ref("");
 const resourceWorkFilter = ref("all");
@@ -79,10 +119,68 @@ const manualAdding = ref(false);
 const resourceSourceNames = new Map<string, string>();
 const resourceSourceConfigs = new Map<string, SourceConfig>();
 const resourceProviders = new Map<string, SourceProvider>();
+const resourceSourceVersions = new Map<string, number>();
+// Operational changes invalidate old adapters even after an off/on cycle.
+// Names and health observations do not change a source's request identity.
+const sourceVersions = new Map<string, number>();
+const sourceIdentities = new Map<string, string>();
+const pendingResourceSources = new Map<string, number>();
+const exactSourceInvalidated = ref(false);
 let resourceRepository: ResourceRepository | undefined;
 let diagnosticRepository: SourceDiagnosticRepository | undefined;
 let loadGeneration = 0;
 let resourceSearchGeneration = 0;
+function sourceIdentity(config: SourceConfig): string {
+  return JSON.stringify([config.id, config.type, config.url, config.token ?? "", config.enabled]);
+}
+function currentSource(config: SourceConfig, version: number | undefined): boolean {
+  const current = sourceStore.configs.find((item) => item.id === config.id);
+  return Boolean(current?.enabled && sourceIdentity(current) === sourceIdentity(config)
+    && sourceVersions.get(config.id) === version);
+}
+// Saved links carry the final target. Only resources that need another
+// provider request depend on the source still being enabled after a restart.
+function isStandaloneLink(resource: ResourceItem): boolean {
+  const mode = resource.metadata.downloadMode;
+  return resource.metadata.needsFreshDownloadTarget !== true &&
+    (mode === undefined || mode === "direct_file" || mode === "external_link" || resource.sourceId === "manual");
+}
+watch(() => JSON.stringify(sourceStore.configs.map(sourceIdentity).sort()), () => {
+  const current = new Map(sourceStore.configs.map((config) => [config.id, sourceIdentity(config)]));
+  const changed = new Set([...new Set([...sourceIdentities.keys(), ...current.keys()])]
+    .filter((id) => sourceIdentities.get(id) !== current.get(id)));
+  const selectedSourceId = media.value?.metadata.sourceConfigId;
+  if (typeof selectedSourceId === "string" && changed.has(selectedSourceId) && sourceIdentities.has(selectedSourceId)) {
+    const before = JSON.parse(sourceIdentities.get(selectedSourceId)!) as unknown[];
+    const after = current.has(selectedSourceId) ? JSON.parse(current.get(selectedSourceId)!) as unknown[] : undefined;
+    if (!after || before[1] !== after[1] || before[2] !== after[2]) exactSourceInvalidated.value = true;
+  }
+  for (const id of changed) sourceVersions.set(id, (sourceVersions.get(id) ?? 0) + 1);
+  sourceIdentities.clear();
+  for (const [id, identity] of current) sourceIdentities.set(id, identity);
+  const stale = resources.value.filter((resource) => {
+    const config = resourceSourceConfigs.get(resource.id);
+    return config && changed.has(config.id);
+  });
+  const staleIds = new Set(stale.map((resource) => resource.id));
+  for (const id of staleIds) {
+    resourceSourceConfigs.delete(id); resourceSourceVersions.delete(id); resourceProviders.delete(id); resourceSourceNames.delete(id);
+    delete sourceNamesView.value[id]; delete resourceGroupTitles.value[id]; delete resourceWarnings.value[id];
+  }
+  if (staleIds.size) {
+    resources.value = resources.value.filter((resource) => !staleIds.has(resource.id));
+    selectedResourceIds.value = selectedResourceIds.value.filter((id) => !staleIds.has(id));
+  }
+  const pendingChanged = [...pendingResourceSources.keys()].some((id) => changed.has(id));
+  if (pendingChanged && [...pendingResourceSources].every(([id, version]) => sourceVersions.get(id) !== version)) {
+    resourceSearchGeneration++; pendingResourceSources.clear(); resourceLoading.value = false;
+  }
+  if (staleIds.size || pendingChanged) {
+    if (stale.some((resource) => resource.sourceId === resourceSourceFilter.value)) resourceSourceFilter.value = "all";
+    resourceSearchRequested.value = false;
+    resourceError.value = "来源配置已更改，相关旧资源已移除，请重新搜索。";
+  }
+}, { flush: "sync", immediate: true });
 const saved = computed(() => Boolean(media.value && library.isSaved(media.value.id)));
 const tracking = computed(() => media.value ? trackingStore.get(media.value) : { status: "wish" as const, episode: 0 });
 const exactSource = computed(() => media.value?.id.startsWith("source:") && typeof media.value.metadata.sourceConfigId === "string" && typeof media.value.metadata.sourceItemId === "string");
@@ -133,6 +231,7 @@ onUnmounted(() => { loadGeneration += 1; resourceSearchGeneration += 1; });
 async function load(): Promise<void> {
   const id = String(route.params.id ?? "");
   const generation = ++loadGeneration;
+  exactSourceInvalidated.value = false;
   resourceSearchGeneration += 1;
   media.value = undefined;
   details.value = undefined;
@@ -142,6 +241,8 @@ async function load(): Promise<void> {
   saveError.value = "";
   resources.value = [];
   sourceSearchKeyword.value = "";
+  editingTitle.value = false;
+  titleError.value = "";
   addingResourceId.value = "";
   manualResourceUrl.value = "";
   manualResourceTitle.value = "";
@@ -153,6 +254,7 @@ async function load(): Promise<void> {
   resourceSourceNames.clear();
   resourceSourceConfigs.clear();
   resourceProviders.clear();
+  resourceSourceVersions.clear(); pendingResourceSources.clear();
   resourceSearchRequested.value = false;
   resourceError.value = "";
   resourceNotice.value = "";
@@ -168,7 +270,7 @@ async function load(): Promise<void> {
   resourceWarnings.value = {};
   const show = (value: Media): void => {
     media.value = value;
-    sourceSearchKeyword.value = value.title;
+    sourceSearchKeyword.value = mediaTitles.apply(value).title;
     loading.value = false;
     void initializeDetailSections(value, generation);
     void loadDetails(value.id, generation);
@@ -240,8 +342,19 @@ async function initializeDetailSections(targetMedia: Media, generation: number):
     try {
       const stored = await resourceRepository.list();
       if (generation !== loadGeneration || searchGeneration !== resourceSearchGeneration) return;
-      resources.value = stored.filter((resource) => resource.mediaId === targetMedia.id);
-      for (const resource of resources.value) sourceNamesView.value[resource.id] = findSourceConfig(resource.sourceId)?.name || (resource.sourceId === "manual" ? "手动链接" : resource.sourceId);
+      const restored: ResourceItem[] = [];
+      for (const resource of stored) {
+        if (resource.mediaId !== targetMedia.id) continue;
+        const config = findSourceConfig(resource.sourceId);
+        if (!isStandaloneLink(resource)) {
+          if (!config?.enabled) continue;
+          resourceSourceConfigs.set(resource.id, config);
+          resourceSourceVersions.set(resource.id, sourceVersions.get(config.id)!);
+        }
+        sourceNamesView.value[resource.id] = config?.name ?? (resource.sourceId === "manual" ? "手动链接" : resource.sourceId);
+        restored.push(resource);
+      }
+      resources.value = restored;
     } catch {
       if (generation === loadGeneration) resourceError.value = "本地资源记录读取失败，可重新搜索来源资源。";
     }
@@ -296,9 +409,13 @@ async function loadResources(targetMedia: Media): Promise<void> {
     if (!current()) return;
     if (sourceStore.error) throw new Error(sourceStore.error);
     if (exactSource.value) {
-      const original = findSourceConfig(String(targetMedia.metadata.sourceConfigId));
+      const original = sourceStore.configs.find((config) => config.id === targetMedia.metadata.sourceConfigId);
       const unavailable = original && sourcePlatformUnavailableReason(original);
       if (unavailable) throw new Error(unavailable);
+      if (exactSourceInvalidated.value || original && typeof targetMedia.metadata.sourceProviderId === "string"
+        && createSourceProvider(original).id !== targetMedia.metadata.sourceProviderId) {
+        throw new Error("来源地址或类型已更改，请返回资源搜索重新选择准确作品。");
+      }
     }
     const configs = resourceSourceOptions.value.filter((option) => option.config.enabled &&
       (resourceSourceFilter.value === "all" || option.providerId === resourceSourceFilter.value)).map((option) => option.config);
@@ -306,6 +423,9 @@ async function loadResources(targetMedia: Media): Promise<void> {
       resourceNotice.value = "先选择下方适用来源，点击“启用并搜索”后即可在这里检索。";
       return;
     }
+    pendingResourceSources.clear();
+    const versions = new Map(configs.map((config) => [config.id, sourceVersions.get(config.id)!]));
+    for (const [id, version] of versions) pendingResourceSources.set(id, version);
     let found: Array<{ resource: ResourceItem; config: SourceConfig; provider: SourceProvider; sourceItemTitle: string; warnings: string[] }> = [];
     const failures: Array<{ config: SourceConfig; message: string }> = [];
     if (exactSource.value) {
@@ -314,36 +434,60 @@ async function loadResources(targetMedia: Media): Promise<void> {
       const result = await loadSourceItemResources({ config, sourceItemId: String(targetMedia.metadata.sourceItemId), title: targetMedia.title, mediaType: targetMedia.type });
       found = result.resources.map((resource) => ({ resource, config, provider: result.provider, sourceItemTitle: targetMedia.title, warnings: getResourceWarnings(resource, result.warnings) }));
     } else {
-      const keyword = sourceSearchKeyword.value.trim() || targetMedia.title;
+      const displayed = mediaTitles.apply(targetMedia);
+      const recognized = mediaTitles.recognized(targetMedia);
+      const input = sourceSearchKeyword.value.trim() || displayed.title;
+      const standardLookup = input === displayed.title;
+      const names = mediaTitleVariants(recognized);
+      const keyword = standardLookup && !names.includes(input) ? recognized.title : input;
       const result = await discoverResources({ media: targetMedia, keyword,
-        aliases: keyword === targetMedia.title ? [...new Set([targetMedia.originalTitle, ...targetMedia.aliases].filter((value): value is string => Boolean(value)))] : [],
+        aliases: standardLookup ? names : [],
         mediaType: targetMedia.type, sources: configs });
+      if (current() && standardLookup) {
+        const related = result.candidates.filter(({ config }) => currentSource(config, versions.get(config.id)));
+        const known = applyReviewedMediaTitle(targetMedia);
+        const sourceTitles = sourceDisplayTitleOptions(known, related);
+        const suggested = inferSourceDisplayTitle(known, related);
+        const completeComparison = resourceSourceFilter.value === "all" && !result.failures.length &&
+          configs.every((config) => currentSource(config, versions.get(config.id))) &&
+          new Set(related.map(({ config }) => config.type)).size >= 2;
+        try {
+          mediaTitles.rememberSources(targetMedia.id, sourceTitles, suggested, completeComparison);
+          if (sourceTitles.some((name) => name !== known.title)) new LocalMediaIndex().remember([targetMedia]);
+        }
+        catch { /* A storage failure must not discard the resource results. */ }
+      }
       found = result.items;
       failures.push(...result.failures);
     }
     if (!current()) return;
     const retained = resources.value.filter((resource) => resource.sourceId === "manual");
     resources.value = retained;
-    resourceSourceNames.clear(); resourceSourceConfigs.clear(); resourceProviders.clear();
+    resourceSourceNames.clear(); resourceSourceConfigs.clear(); resourceProviders.clear(); resourceSourceVersions.clear();
     resourceGroupTitles.value = {}; resourceWarnings.value = {}; sourceNamesView.value = {};
     const seen = new Set(retained.map(resourceDedupeKey));
     for (const item of found) {
+      if (!currentSource(item.config, versions.get(item.config.id))) continue;
       if (seen.has(resourceDedupeKey(item.resource))) continue;
       seen.add(resourceDedupeKey(item.resource));
       resources.value.push(item.resource);
       resourceSourceNames.set(item.resource.id, item.config.name);
       resourceSourceConfigs.set(item.resource.id, item.config);
+      resourceSourceVersions.set(item.resource.id, versions.get(item.config.id)!);
       resourceProviders.set(item.resource.id, item.provider);
       sourceNamesView.value[item.resource.id] = item.config.name;
       resourceGroupTitles.value[item.resource.id] = item.sourceItemTitle;
       resourceWarnings.value[item.resource.id] = getResourceWarnings(item.resource, item.warnings);
     }
-    resourceError.value = failures.map((failure) => `${failure.config.name}：${failure.message}`).join("\n");
-    for (const failure of failures) void recordSourceDiagnostic(failure.config, "search", failure.message, { mediaId: targetMedia.id });
+    const currentFailures = failures.filter((failure) => currentSource(failure.config, versions.get(failure.config.id)));
+    const changedSources = configs.some((config) => !currentSource(config, versions.get(config.id)));
+    resourceError.value = [changedSources ? "部分来源配置已更改，相关旧资源已移除，请重新搜索。" : "",
+      ...currentFailures.map((failure) => `${failure.config.name}：${failure.message}`)].filter(Boolean).join("\n");
+    for (const failure of currentFailures) void recordSourceDiagnostic(failure.config, "search", failure.message, { mediaId: targetMedia.id });
     if (!found.length && !failures.length) resourceNotice.value = "来源已返回，但没有匹配到这个作品。可修改检索词，或直接在来源中选择准确作品。";
   } catch (cause) {
     if (current()) resourceError.value = cause instanceof Error ? cause.message : "资源检索失败，请重试";
-  } finally { if (current()) resourceLoading.value = false; }
+  } finally { if (current()) { resourceLoading.value = false; pendingResourceSources.clear(); } }
 }
 
 async function requestResourceSearch(): Promise<void> {
@@ -376,10 +520,19 @@ async function addResource(resource: ResourceItem): Promise<boolean> {
   const targetMedia = media.value;
   const generation = loadGeneration;
   const sourceConfig = resourceSourceConfigs.get(resource.id) ?? findSourceConfig(resource.sourceId);
+  const sourceVersion = resourceSourceVersions.get(resource.id);
+  const dependsOnSource = resourceProviders.has(resource.id) || !isStandaloneLink(resource);
+  const assertCurrentResource = () => {
+    if (generation !== loadGeneration || media.value?.id !== targetMedia.id || !resources.value.some((item) => item === resource)
+      || dependsOnSource && (!sourceConfig || !currentSource(sourceConfig, sourceVersion))) {
+      throw new Error("作品或来源配置已更改，请重新搜索资源后再下载。");
+    }
+  };
   addingResourceId.value = resource.id;
   resourceError.value = "";
   let localTaskId: string | undefined;
   try {
+    assertCurrentResource();
     if (isAndroidRuntime() && (resource.protocol !== "http" || ["public_video", "jmcomic_cbz"].includes(String(resource.metadata.downloadMode)))) throw new Error("这个下载方式需要电脑版；安卓可使用文件直链、漫画 CBZ 与轻小说 TXT 来源");
     if (resource.metadata.downloadMode === "external_link") {
       const target = new URL(resource.targetUrl);
@@ -397,11 +550,13 @@ async function addResource(resource: ResourceItem): Promise<boolean> {
     const associatedResource = { ...resource, mediaId: targetMedia.id };
     if (!resourceRepository) await initializeResourceRepository();
     if (!resourceRepository) throw new Error("资源记录存储尚未就绪");
+    assertCurrentResource();
     // A rejected duplicate must not replace the original work's association.
     const format = resource.format?.toLowerCase();
     const isNovelFile = targetMedia.type === "novel" && (format === "epub" || format === "txt" && resource.metadata.downloadMode === "direct_file");
     const deferFileAssociation = targetMedia.type === "visual_novel" || format === "epub" || isNovelFile;
     if (!deferFileAssociation) await resourceRepository.upsert(associatedResource);
+    assertCurrentResource();
     const settings = loadSettings();
     if (resource.metadata.downloadMode === "public_video") {
       const outputRoot = settings.libraryDirectory;
@@ -432,6 +587,7 @@ async function addResource(resource: ResourceItem): Promise<boolean> {
             volume: metadataString(resource, "volumeTitle") || resource.title,
             chapterCount: 0,
           };
+      assertCurrentResource();
       if (!isAbsoluteWindowsPath(settings.obsidianEbookDirectory)) {
         throw new Error("请先在设置中填写有效的电子书输出目录（绝对路径）");
       }
@@ -471,6 +627,7 @@ async function addResource(resource: ResourceItem): Promise<boolean> {
             title: metadataString(resource, "seriesTitle") || targetMedia.title,
             chapter: metadataString(resource, "chapterName") || resource.title,
           };
+      assertCurrentResource();
       if (!isAbsoluteWindowsPath(settings.obsidianEbookDirectory) || !isAbsoluteWindowsPath(settings.incomingDirectory)) {
         throw new Error("请先在设置中填写有效的 Obsidian 电子书和 Incoming 绝对路径");
       }
@@ -525,6 +682,7 @@ async function addResource(resource: ResourceItem): Promise<boolean> {
     const configuredDirectory = isNovelFile ? settings.obsidianEbookDirectory : settings.downloadDirectory || settings.incomingDirectory;
     const friendlyName = sanitizeFileName(resource.title, "未命名资源");
     const directory = targetMedia.type === "visual_novel" ? await galgameDownloadDirectory(configuredDirectory, resource, targetMedia.title) : configuredDirectory;
+    assertCurrentResource();
     const extension = target.filename?.match(/\.[a-z0-9]{2,8}$/i)?.[0] ?? "";
     const bookName = metadataString(resource, "downloadFileName") || target.filename || `${friendlyName}.${format}`;
     const filename = targetMedia.type === "visual_novel" && target.protocol === "http"
@@ -532,7 +690,10 @@ async function addResource(resource: ResourceItem): Promise<boolean> {
         : isAndroidRuntime() ? sanitizeMobileFileName(resource.title + extension, "未命名资源") : `${friendlyName}${extension}`;
     const persistBeforeStart = resource.metadata.needsFreshDownloadTarget === true;
     await downloadStore.add(target.url, directory, { mediaId: targetMedia.id, resourceId: resource.id, sourceName: sourceConfig?.name, filename },
-      persistBeforeStart ? () => resourceRepository!.upsert(associatedResource) : undefined);
+      async () => {
+        assertCurrentResource();
+        if (persistBeforeStart) { await resourceRepository!.upsert(associatedResource); assertCurrentResource(); }
+      });
     let associationWarning = "";
     if (deferFileAssociation && !persistBeforeStart) {
       try { await resourceRepository.upsert(associatedResource); }
@@ -735,11 +896,25 @@ function isAbsoluteWindowsPath(value: string): boolean {
 
 <template>
   <div class="subject-detail-page">
-    <nav class="subject-breadcrumb"><RouterLink :to="searchReturnLocation">← {{ exactSource ? '返回资源搜索' : '返回作品搜索' }}</RouterLink><span v-if="media">{{ typeLabel(media.type) }} <i>/</i> {{ media.title }}</span></nav>
+    <nav class="subject-breadcrumb"><RouterLink :to="searchReturnLocation">← {{ exactSource ? '返回资源搜索' : '返回作品搜索' }}</RouterLink><span v-if="displayMedia">{{ typeLabel(displayMedia.type) }} <i>/</i> {{ displayMedia.title }}</span></nav>
     <div v-if="loading && !media" class="subject-loading-shell" role="status"><div></div><section><i></i><i></i><i></i><p>正在打开作品资料…</p></section></div>
     <section v-if="error && !media" class="subject-load-failed" role="alert"><h1>这次没能打开作品</h1><p>{{ error }}</p><div><button type="button" @click="load">重新加载</button><RouterLink to="/resources">从来源查找作品 →</RouterLink></div></section>
-    <template v-if="media">
-      <SubjectHero :media="media" :details="details" :saved="saved" :tracking="tracking" :busy="saving" @save="toggleSaved" @resources="openResources" @status="setTrackingStatus" @advance="advanceTracking" />
+    <template v-if="media && displayMedia">
+      <SubjectHero :media="displayMedia" :details="details" :saved="saved" :tracking="tracking" :busy="saving" @save="toggleSaved" @resources="openResources" @status="setTrackingStatus" @advance="advanceTracking">
+        <template #actions><button class="subject-title-button" type="button" :aria-expanded="editingTitle" @click="editingTitle ? editingTitle = false : editTitle()">选择显示名称</button></template>
+      </SubjectHero>
+      <form v-if="editingTitle" class="card display-title-form" aria-label="选择显示名称" @submit.prevent="saveTitle">
+        <label for="preferred-work-title">偏好的名称</label>
+        <input id="preferred-work-title" v-model="preferredTitle" maxlength="160" required />
+        <div v-if="titleOptions.length > 1" class="form-footer" aria-label="已知名称">
+          <button v-for="option in titleOptions" :key="option" type="button" class="ghost-button" :aria-pressed="preferredTitle === option" @click="preferredTitle = option">{{ option }}</button>
+        </div>
+        <div class="form-footer">
+          <button type="submit" class="primary-button">保存显示名称</button>
+          <button v-if="mediaTitles.hasPreferred(media.id)" type="button" class="ghost-button" @click="resetTitle">使用默认名称</button>
+        </div>
+        <p v-if="titleError" class="error-message" role="alert">{{ titleError }}</p>
+      </form>
       <p v-if="saveError || library.error || media.metadata.sourceSaveError" class="subject-inline-error" role="alert">{{ saveError || library.error || media.metadata.sourceSaveError }}；这不会影响当前作品的资料浏览。</p>
       <p v-if="metadataNotice" class="subject-inline-note">{{ metadataNotice }}</p>
       <SubjectResourcePanel :media-type="media.type" v-if="resourcePanelOpen || resources.length" v-model:source="resourceSourceFilter" v-model:work="resourceWorkFilter" v-model:keyword="sourceSearchKeyword" v-model:filter="resourceQuery" v-model:protocol="resourceProtocol" v-model:galgame-filters="galgameFilters" v-model:manual-url="manualResourceUrl" v-model:manual-title="manualResourceTitle" :options="resourceSourceOptions" :resources="visibleResources" :total-count="resources.length" :selected="selectedResourceIds" :loading="resourceLoading" :queried="resourceSearchRequested" :error="resourceError" :notice="resourceNotice" :adding="addingResourceId" :batch-adding="batchAdding" :source-names="sourceNamesView" :group-titles="resourceGroupTitles" :warnings="resourceWarnings" :manual-adding="manualAdding" :exact="!!exactSource" @search="requestResourceSearch" @enable="enableSourceAndSearch" @add="addResource" @batch="addSelectedResources" @toggle="toggleResource" @toggle-all="toggleAllVisible" @manual="addManualResource" />
@@ -755,5 +930,10 @@ function isAbsoluteWindowsPath(value: string): boolean {
 </template>
 
 <style scoped>
+.subject-title-button{padding:4px 0;border:0;background:none;color:#675383;text-decoration:underline;text-underline-offset:3px;font:inherit;font-size:12px;cursor:pointer}
+.display-title-form{margin-bottom:24px;display:grid;gap:10px}
+.display-title-form input{max-width:35rem;width:100%}
+.display-title-form .form-footer{display:flex;flex-wrap:wrap;gap:8px;justify-content:start}
+.display-title-form [aria-pressed="true"]{border-color:#8065a0;font-weight:600}
 .subject-detail-page{max-width:1400px;margin:0 auto}.subject-breadcrumb{display:flex;align-items:center;gap:20px;margin:0 0 23px;font-size:11px}.subject-breadcrumb>a{white-space:nowrap;color:#ab94bc;text-decoration:none}.subject-breadcrumb>span{color:#c0b2ca;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px}.subject-breadcrumb i{font-style:normal;margin:0 8px;color:#d7cbdc}.subject-inline-error{font-size:11px;line-height:1.8;color:#c789a1;margin:-10px 0 20px}.subject-inline-note{font-size:10px;color:#b8a4c5;line-height:1.8;margin:0 0 18px}.subject-information-grid{display:grid;grid-template-columns:1.8fr 1fr;gap:42px;margin:34px 0}.subject-story header,.subject-characters header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:15px}.subject-story h2,.subject-facts h2,.subject-characters h2{color:#82688f;font-size:15px;margin:0;font-weight:600}.subject-story header>span,.subject-characters header>span{font-size:10px;color:#c4b4cf}.subject-story>p{font-size:12px;color:#a38db0;line-height:2;white-space:pre-wrap}.subject-story>p.subject-inline-note{font-size:10px;color:#c3b2cf;margin-top:15px}.subject-topic-tags{display:flex;flex-wrap:wrap;gap:7px;margin-top:17px}.subject-topic-tags span{border:1px solid #ebe1f2;color:#b29ac3;font-size:9px;border-radius:6px;padding:5px 9px;background:#fdfafe}.subject-facts{border-left:1px solid #ece3f3;padding-left:27px}.subject-facts dl{display:grid;grid-template-columns:45px 1fr;gap:13px 15px;font-size:10px;margin-top:18px}.subject-facts dt{color:#c2afce}.subject-facts dd{color:#a189af;margin:0;line-height:1.7;overflow-wrap:anywhere}.subject-characters{margin-top:34px}.subject-characters>div{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}.subject-characters article{border:1px solid #ece4f2;border-radius:10px;padding:15px;background:#ffffff80}.subject-characters article strong{font-size:11px;color:#9e80af;font-weight:600}.subject-characters article small{font-size:8px;display:block;color:#c3afd0;margin-top:6px}.subject-characters article p{font-size:9px;color:#b39ac2;margin-top:10px;line-height:1.7}.subject-extra{border-top:1px solid #ece4f2;padding-top:21px;margin-top:35px}.subject-extra>summary,.subject-raw-info summary{font-size:11px;color:#b39ac3;cursor:pointer}.subject-staff{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:14px;margin:23px 0}.subject-staff article{display:flex;gap:15px;font-size:10px}.subject-staff article span{color:#c7b3d2;min-width:40px}.subject-staff strong{color:#ac91bc;font-weight:500}.subject-raw-info{font-size:10px;margin-top:20px}.subject-raw-info p{display:flex;gap:18px;padding:8px 0;color:#c1afcd}.subject-raw-info code{color:#b59ac3;overflow-wrap:anywhere}.subject-raw-info p>span{min-width:90px}.subject-loading-shell{display:grid;grid-template-columns:185px 1fr;gap:30px;padding:32px;border-radius:18px;background:#f0eaf5;margin-bottom:25px}.subject-loading-shell>div{aspect-ratio:2/2.92;background:#e4daec;border-radius:12px}.subject-loading-shell section{display:flex;flex-direction:column;gap:20px;padding-top:15px}.subject-loading-shell i{height:14px;width:55%;background:#e5dbed;border-radius:6px}.subject-loading-shell i:first-child{height:27px;width:70%}.subject-loading-shell section p{color:#b7a3c6;font-size:11px;margin-top:15px}.subject-load-failed{text-align:center;padding:75px 20px;color:#ad96bf}.subject-load-failed h1{font-size:20px;color:#8f72a2;font-weight:550;margin-bottom:17px}.subject-load-failed p{font-size:12px;line-height:1.9;max-width:500px;margin:0 auto}.subject-load-failed>div{display:flex;align-items:center;justify-content:center;gap:20px;margin-top:25px}.subject-load-failed button{border:0;background:#a88dc6;color:white;padding:10px 20px;border-radius:8px;font-size:11px}.subject-load-failed a{font-size:11px;color:#b091c7;text-decoration:none}@media(max-width:750px){.subject-information-grid{grid-template-columns:1fr;gap:25px}.subject-facts{border-left:0;border-top:1px solid #eee5f4;padding:22px 0 0}.subject-facts dl{grid-template-columns:60px 1fr}.subject-breadcrumb>span{display:none}.subject-loading-shell{grid-template-columns:110px 1fr;padding:22px;gap:20px}}
 </style>

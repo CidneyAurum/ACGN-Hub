@@ -10,7 +10,7 @@ export const DOWNLOAD_STATES = [
 export type DownloadState = (typeof DOWNLOAD_STATES)[number];
 
 export type DownloadProtocol = "http" | "magnet" | "torrent";
-export type DownloadStage = "queued_engine" | "fetching_torrent" | "fetching_metadata" | "connecting" | "downloading" | "checking" | "completed";
+export type DownloadStage = "queued_engine" | "fetching_torrent" | "fetching_metadata" | "connecting" | "retry_wait" | "downloading" | "checking" | "completed";
 
 export interface DownloadNaming {
   status: "renamed" | "failed" | "skipped";

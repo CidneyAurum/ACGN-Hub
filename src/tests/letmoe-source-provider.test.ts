@@ -357,6 +357,25 @@ describe("LetMoe public game versions and real file acquisition", () => {
     await expect(f.source.searchPage(query)).rejects.toThrow("别名");
   });
 
+  it("reports unreadable game summaries instead of showing an empty search", async () => {
+    const f = network({ "/games?q=Fate%2Fstay%20night&page=1": { items: [{ ...game, id: "572" }], total: 1 } });
+    await expect(f.source.searchPage(query)).rejects.toThrow("作品摘要");
+    expect(f.paths()).toEqual(["/games?q=Fate%2Fstay%20night&page=1"]);
+  });
+
+  it("preserves validated matches but warns when another game summary cannot be read", async () => {
+    const f = network({ "/games?q=Fate%2Fstay%20night&page=1": { items: [game, { ...game, id: "573" }], total: 2 } });
+    const result = await f.source.searchPage(query);
+    expect(result).toMatchObject({ items: [{ sourceItemId: "572" }], hasMore: false });
+    expect(result.items[0].raw?.warnings).toEqual(expect.arrayContaining([expect.stringContaining("部分检索")]));
+    expect(f.paths()).toEqual(["/games?q=Fate%2Fstay%20night&page=1"]);
+  });
+
+  it("still treats valid non-game summaries as inapplicable rather than unreadable", async () => {
+    const f = network({ "/games?q=Fate%2Fstay%20night&page=1": { items: [{ ...game, catalog: { medium: "novel", titles: [] } }], total: 1 } });
+    await expect(f.source.searchPage(query)).resolves.toEqual({ items: [], hasMore: false });
+  });
+
   it("does not let an empty alias response hide another alias verification failure", async () => {
     const f = network({ "/games?q=Fate%2Fstay%20night&page=1": { items: [{ id: 572, name_en_us: "Omitted alias" }], total: 1 },
       "/games/572": null, "/games?q=Other&page=1": { items: [], total: 0 } });

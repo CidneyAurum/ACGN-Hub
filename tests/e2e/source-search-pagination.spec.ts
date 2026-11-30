@@ -97,3 +97,85 @@ test("changing the keyword discards an in-flight next page and leaves the next s
   await expect(page.getByRole("heading", { name: "新的作品", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Fate old", exact: true })).toHaveCount(0);
 });
+
+test("stopping a second page aborts its fetch and retries with the same learned page size", async ({ page }) => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const requested: number[] = [];
+  await page.addInitScript(() => {
+    const originalFetch = globalThis.fetch;
+    document.documentElement?.setAttribute("data-test-aborted-pages", "0");
+    globalThis.fetch = (input, init) => {
+      if (String(input).includes("www.letmoe.com/api/v1/games?") && new URL(String(input)).searchParams.get("page") === "2") {
+        init?.signal?.addEventListener("abort", () => document.documentElement.setAttribute("data-test-aborted-pages", "1"), { once: true });
+      }
+      return originalFetch(input, init);
+    };
+  });
+  await page.route("https://www.letmoe.com/api/v1/games?**", async (route) => {
+    const number = Number(new URL(route.request().url()).searchParams.get("page"));
+    requested.push(number);
+    if (number === 2 && requested.filter((value) => value === 2).length === 1) {
+      await held;
+      await route.abort().catch(() => undefined);
+      return;
+    }
+    const ids = number === 1 ? [1, 2, 3, 4] : number === 2 ? [5, 6, 7] : [8, 9];
+    await route.fulfill({ json: { code: 0, data: { items: ids.map((id) => ({ id, name: `Fate 作品 ${id}` })), total: 9 } } });
+  });
+  try {
+    await page.goto("/#/resources?type=visual_novel&provider=letmoe&q=Fate");
+    await page.getByRole("button", { name: "启用此来源并搜索", exact: true }).click();
+    const more = page.getByRole("button", { name: "LetMoe · 一起萌 · 加载更多作品", exact: true });
+    await expect(page.locator(".resource-work-card")).toHaveCount(4);
+    await more.click();
+    await expect.poll(() => requested).toEqual([1, 2]);
+    await page.getByRole("button", { name: "停止等待", exact: true }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-test-aborted-pages", "1");
+    await expect(page.getByRole("status").filter({ hasText: "已停止等待" })).toBeVisible();
+    await expect(page.locator(".resource-work-card")).toHaveCount(4);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+
+    await more.click();
+    await expect(page.locator(".resource-work-card")).toHaveCount(7);
+    await more.click();
+    await expect(page.locator(".resource-work-card")).toHaveCount(9);
+    expect(requested).toEqual([1, 2, 2, 3]);
+  } finally { release(); }
+});
+
+test("stopping before a result arrives does not present an empty search or reuse the cancelled catalogue", async ({ page }) => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let requests = 0;
+  await page.addInitScript((catalog) => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      if (String(input) === catalog) {
+        init?.signal?.addEventListener("abort", () => document.documentElement.setAttribute("data-test-catalog-aborted", "yes"), { once: true });
+      }
+      return originalFetch(input, init);
+    };
+  }, wenkuCatalog);
+  await page.route(wenkuCatalog, async (route) => {
+    if (++requests === 1) {
+      await held;
+      await route.abort().catch(() => undefined);
+      return;
+    }
+    await route.fulfill({ json: { "43": epub(43) } });
+  });
+  try {
+    await page.goto("/#/resources?type=novel&provider=wenku8_epub&q=入間人間");
+    await page.getByRole("button", { name: "启用此来源并搜索", exact: true }).click();
+    await expect.poll(() => requests).toBe(1);
+    await page.getByRole("button", { name: "停止等待", exact: true }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-test-catalog-aborted", "yes");
+    await expect(page.getByRole("status").filter({ hasText: "已停止等待" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "这个来源没有找到对应作品", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await page.getByRole("button", { name: "搜索来源", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "分页小说 43", exact: true })).toBeVisible();
+    expect(requests).toBe(2);
+  } finally { release(); }
+});

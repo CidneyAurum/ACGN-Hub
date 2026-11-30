@@ -75,7 +75,7 @@ export class LetMoeSourceProvider implements SourceProvider {
   }
 
   async searchPage(query: SourceSearchQuery): Promise<SourceSearchPage> {
-    return this.withBudget((signal) => this.loadSearchPage(query, signal));
+    return this.withBudget((signal) => this.loadSearchPage(query, signal), query.signal);
   }
 
   private async loadSearchPage(query: SourceSearchQuery, operationSignal: AbortSignal): Promise<SourceSearchPage> {
@@ -130,9 +130,11 @@ export class LetMoeSourceProvider implements SourceProvider {
         ? response.items.length < response.total : (page - 1) * pageSize + response.items.length < response.total);
       const lookupIds = new Set<number>();
       let aliasFailures = 0;
+      let unreadableSummaries = 0;
       const candidates = await Promise.all(response.items.map(async (value) => {
         const parsed = gameSchema.safeParse(value);
-        if (!parsed.success || (parsed.data.catalog?.medium && parsed.data.catalog.medium !== "galgame")) return;
+        if (!parsed.success) { unreadableSummaries++; return; }
+        if (parsed.data.catalog?.medium && parsed.data.catalog.medium !== "galgame") return;
         let game = parsed.data;
         if (!matchesGalgameTitle(terms, gameNames(game))) {
           if (!lookupIds.has(game.id) && lookupIds.size >= 8) return;
@@ -149,8 +151,9 @@ export class LetMoeSourceProvider implements SourceProvider {
         if (matchesGalgameTitle(terms, gameNames(game))) return game;
       }));
       const matches = candidates.filter((candidate): candidate is Game => candidate !== undefined);
-      if (!matches.length && aliasFailures) throw new Error("LetMoe 作品别名核对暂时失败，请重试；未将核对失败当作没有作品。");
-      return { items: matches, hasMore, partial: aliasFailures > 0 };
+      if (!matches.length && unreadableSummaries) throw new Error("LetMoe 返回的作品摘要格式异常，请稍后重新搜索。");
+      if (!matches.length && aliasFailures) throw new Error("LetMoe 作品别名核对暂时失败，请稍后重新搜索。");
+      return { items: matches, hasMore, partial: aliasFailures > 0 || unreadableSummaries > 0 };
     }));
     throwIfAborted(this.signal);
     if (responses.every((result) => result.status === "rejected")) throw responses[0].status === "rejected" ? responses[0].reason : new Error("LetMoe 搜索失败");
@@ -340,14 +343,16 @@ export class LetMoeSourceProvider implements SourceProvider {
         searchTerms: [edition.title, TYPES[type], edition.version_label, translation, ...edition.runtime], warnings,
       }, createdAt: new Date().toISOString() };
   }
-  private async withBudget<T>(read: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    const signal = timeoutSignal(this.operationTimeoutMs);
-    try { throwIfAborted(this.signal); return await read(signal); }
+  private async withBudget<T>(read: (signal: AbortSignal) => Promise<T>, caller?: AbortSignal): Promise<T> {
+    const timeout = timeoutSignal(this.operationTimeoutMs);
+    const signal = caller ? anySignal([caller, timeout]) : timeout;
+    try { throwIfAborted(this.signal); throwIfAborted(caller); return await read(signal); }
     catch (cause) {
       throwIfAborted(this.signal);
-      if (signal.aborted) throw new Error("LetMoe 整体读取已超时，请稍后重新检索");
+      throwIfAborted(caller);
+      if (timeout.aborted) throw new Error("LetMoe 整体读取已超时，请稍后重新检索");
       throw cause;
-    } finally { disposeAbortSignal(signal); }
+    } finally { disposeAbortSignal(signal); disposeAbortSignal(timeout); }
   }
   private async request(path: string, operationSignal?: AbortSignal): Promise<unknown> {
     const timed = timeoutSignal(this.timeoutMs);

@@ -20,6 +20,7 @@ fn author_slug(host: &str) -> Option<&'static str> {
         "izumi-games.itch.io" => Some("cyber-obsession"),
         "yorubox.itch.io" => Some("mistbound"),
         "konayachi.itch.io" => Some("the-ice-cream-culprit"),
+        "nomnomnami.itch.io" => Some("syrup-and-the-ultimate-sweet"),
         _ => None,
     }
 }
@@ -35,7 +36,9 @@ fn allowed_route(url: &reqwest::Url, method: &str) -> bool {
         ("GET", [_]) | ("GET", [_, "purchase"]) => true,
         ("GET", [_, "download", key]) => valid_opaque_key(key),
         ("POST", [_, "download_url"]) => true,
-        ("POST", [_, "file", id]) => !id.is_empty() && !id.starts_with('0') && id.len() <= 18
+        ("POST", ["syrup-and-the-ultimate-sweet", "file", "18611215"]) => true,
+        ("POST", [entry, "file", id]) => *entry != "syrup-and-the-ultimate-sweet"
+            && !id.is_empty() && !id.starts_with('0') && id.len() <= 18
             && id.bytes().all(|b| b.is_ascii_digit()),
         _ => false,
     }
@@ -155,6 +158,11 @@ mod tests {
             ("POST", "https://yorubox.itch.io/mistbound/file/18387910"),
             ("GET", "https://konayachi.itch.io/the-ice-cream-culprit"),
             ("POST", "https://konayachi.itch.io/the-ice-cream-culprit/file/17295655"),
+            ("GET", "https://nomnomnami.itch.io/syrup-and-the-ultimate-sweet"),
+            ("GET", "https://nomnomnami.itch.io/syrup-and-the-ultimate-sweet/purchase"),
+            ("GET", "https://nomnomnami.itch.io/syrup-and-the-ultimate-sweet/download/anonymous-issued_key.123"),
+            ("POST", "https://nomnomnami.itch.io/syrup-and-the-ultimate-sweet/download_url"),
+            ("POST", "https://nomnomnami.itch.io/syrup-and-the-ultimate-sweet/file/18611215"),
         ] { assert!(allowed_route(&reqwest::Url::parse(url).unwrap(), method)); }
         for (method, url) in [
             ("GET", "http://npckc.itch.io/one-night-hot-springs"),
@@ -162,6 +170,9 @@ mod tests {
             ("POST", "https://izumi-games.itch.io/unreviewed/file/20779958"),
             ("GET", "https://yorubox.itch.io/other-game"),
             ("GET", "https://konayachi.itch.io/another-game"),
+            ("GET", "https://nomnomnami.itch.io/her-tears-were-my-light"),
+            ("POST", "https://nomnomnami.itch.io/syrup-and-the-ultimate-sweet/purchase"),
+            ("POST", "https://nomnomnami.itch.io/syrup-and-the-ultimate-sweet/file/18611216"),
             ("GET", "https://yorubox.itch.io/mistbound/rp/browser-payload"),
             ("GET", "https://yorubox.itch.io/mistbound/rh/browser-hit"),
             ("POST", "https://yorubox.itch.io/mistbound/purchase"),

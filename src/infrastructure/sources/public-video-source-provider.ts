@@ -1,4 +1,4 @@
-import { timeoutSignal } from "@/shared/abort-signals";
+import { abortableRequest, withRequestTimeout } from "@/infrastructure/metadata/abortable-request";
 import { invoke } from "@tauri-apps/api/core";
 import { z } from "zod";
 import type { SourceProvider, SourceSearchQuery, SourceSearchResult, SourceHealth } from "@/application/source-ports";
@@ -47,7 +47,7 @@ export class PublicVideoSourceProvider implements SourceProvider {
     if (!keyword) return [];
     const direct = parsePublicVideoInput(keyword);
     if (direct) {
-      const info = infoSchema.parse(await this.inspect(direct.url));
+      const info = infoSchema.parse(await abortableRequest(() => this.inspect(direct.url), query.signal));
       return [{ sourceId: this.id, sourceItemId: direct.itemId, title: info.title,
         ...(info.coverUrl ? { coverUrl: info.coverUrl } : {}), raw: { ...videoMetadata(info.duration ?? undefined, info.uploader ?? undefined, direct.url, info.title),
           ...(info.qualityLabel ? { qualityLabel: info.qualityLabel } : {}), ...(info.downloadHeightLimit ? { downloadHeightLimit: info.downloadHeightLimit } : {}) } }];
@@ -55,12 +55,14 @@ export class PublicVideoSourceProvider implements SourceProvider {
     const endpoint = new URL("https://api.bilibili.com/x/web-interface/search/type");
     endpoint.searchParams.set("search_type", "video"); endpoint.searchParams.set("keyword", keyword);
     endpoint.searchParams.set("page", String(query.page ?? 1)); endpoint.searchParams.set("page_size", "20");
-    const response = await this.fetcher(endpoint.toString(), { method: "GET", headers: {
-      Accept: "application/json", Referer: "https://search.bilibili.com/",
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36",
-    }, signal: timeoutSignal(this.timeoutMs), timeoutMs: this.timeoutMs });
-    if (response.status !== 200) throw new Error(`B站公开搜索 HTTP ${response.status}；可改用公开 BV 号或投稿链接`);
-    const parsed = searchSchema.safeParse(await response.json());
+    const parsed = await withRequestTimeout(this.timeoutMs, query.signal, async (signal) => {
+      const response = await this.fetcher(endpoint.toString(), { method: "GET", headers: {
+        Accept: "application/json", Referer: "https://search.bilibili.com/",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36",
+      }, signal, timeoutMs: this.timeoutMs });
+      if (response.status !== 200) throw new Error(`B站公开搜索 HTTP ${response.status}；可改用公开 BV 号或投稿链接`);
+      return searchSchema.safeParse(await response.json());
+    });
     if (!parsed.success) throw new Error("B站公开搜索响应格式发生变化，请改用公开投稿链接");
     if (parsed.data.code !== 0) throw new Error(`B站公开搜索不可用：${parsed.data.message || parsed.data.code}；不会尝试绕过访问限制`);
     return (parsed.data.data?.result ?? []).map((item) => {

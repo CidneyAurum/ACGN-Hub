@@ -68,7 +68,7 @@ Android downloads require the application to remain running. Native HTTP tasks s
 | Wenku8 EPUB archive | Public per-volume EPUB files with illustrations; higher-quality available variants are preferred, withdrawn books cannot be downloaded |
 | LNovel | Publicly readable Chinese light-novel text, exported as TXT without illustrations |
 | Author-licensed novel (local addition) | The complete 283-chapter Traditional Chinese TXT edition of The Space Grimoire and the Young Mage, CC BY 4.0, with no illustrations. Disabled by default. |
-| itch.io official freeware selection | Six audited complete games released by their creators, adding the Simplified Chinese The Ice Cream Culprit. Files are listed by platform, with links resolved on download. |
+| itch.io official freeware selection | Seven audited complete games, including the free Simplified Chinese Android edition of Syrup and the Ultimate Sweet. Files are listed by platform, with links resolved on download. |
 | Shinnku | Direct archive files from translated and original-language catalogs; editions and split archives remain distinct |
 | LetMoe (local addition) | Publicly hosted ZIP files and external mirrors are labelled separately; file links are resolved only on download, with archive contents available for review; disabled by default |
 | ShionLib | Edition, platform, file and hash listings; obtaining actual links may require source-site verification |
@@ -118,6 +118,14 @@ powershell -NoProfile -File .\src-tauri\scripts\build-android.ps1 -Action build
 ```
 
 The default build includes arm64 and x86_64. Packaging copies verified native libraries without changing Windows symbolic-link permissions. Release APKs must also be signed. See the [0.5.0 guide](docs/releases/v0.5.0-usage.md#开发构建) for tool versions and signing steps. Keep signing keys, passwords, profiles and build caches out of Git.
+
+Use `-CompactDebug` to generate a smaller debug APK for testers. Use `-Debug` for full native debugging. Add `-PackageOnly` to repackage verified debug JNI libraries from a previous build of **the same code**. Recompile after changing frontend assets, Rust code or build options.
+
+```powershell
+powershell -NoProfile -File .\src-tauri\scripts\build-android.ps1 -CompactDebug
+```
+
+The script prints the paths to the APK, `native-debug-symbols.zip` and `compact-debug.sha256`. Install the APK on the test device. Keep the three files together so you can check their hashes and use the matching symbols to diagnose native crashes. [Android native debug symbols](https://developer.android.com/build/include-native-symbols)
 
 ## Verification and credits
 

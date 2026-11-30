@@ -37,11 +37,54 @@ describe("plain text novel structure", () => {
     expect(parsed.blocks.some((block) => !block.heading && block.text.includes("間章的意義"))).toBe(true);
   });
 
+  it("links Roman chapter entries to the body instead of the book's printed contents", () => {
+    const text = [
+      "Contents", "", " CHAPTER I.     The Gate", " CHAPTER II.    The Garden", "",
+      "CHAPTER I.", "The Gate", "", "First body paragraph.", "",
+      "CHAPTER II.", "The Garden", "", "Second body paragraph.",
+    ].join("\n");
+    const parsed = parseNovelText(text);
+    expect(parsed.chapters.map(chapter => chapter.title)).toEqual(["CHAPTER I. The Gate", "CHAPTER II. The Garden"]);
+    expect(parsed.blocks[0].text).toBe("Contents");
+    for (const [i, chapter] of parsed.chapters.entries()) {
+      expect(parsed.blocks[chapter.blockIndex]).toMatchObject({ id: chapter.id, heading: true, chapterIndex: i });
+      expect(parsed.blocks[chapter.blockIndex + 1].text).toBe(i === 0 ? "First body paragraph." : "Second body paragraph.");
+    }
+    expect(parsed.blocks.filter(block => !block.heading).map(block => block.text).join("\n")).toContain(" CHAPTER II.    The Garden");
+  });
+
+  it("accepts conventional Roman headings and leaves invalid numerals and prose in body text", () => {
+    const parsed = parseNovelText([
+      "Chapter iv: A Return", "Some text.", "Chapter XLIX", "A single line of story.", "",
+      "CHAPTER IIV.", "Chapter XIV was the hardest chapter to write.", "Chapter civil rights came next.",
+      "Chapter 12 The Last Page", "End.",
+    ].join("\n"));
+    expect(parsed.chapters.map(chapter => chapter.title)).toEqual(["Chapter iv: A Return", "Chapter XLIX", "Chapter 12 The Last Page"]);
+    expect(parsed.blocks[parsed.chapters[1].blockIndex + 1].text).toBe("A single line of story.");
+  });
+
+  it("keeps a bare chapter navigable when only the printed table gives it a subtitle", () => {
+    const parsed = parseNovelText("Table of Contents\nChapter I: The gate\nChapter II: A new day\n\nCHAPTER I.\nThe Gate\n\nFirst paragraph.\n\nCHAPTER II.\nAn ordinary first sentence.");
+    expect(parsed.chapters.map(chapter => chapter.title)).toEqual(["CHAPTER I. The Gate", "CHAPTER II."]);
+    expect(parsed.blocks.at(-1)?.text).toBe("An ordinary first sentence.");
+  });
+
   it("bounds the number of rendered blocks and never discards the remaining text", () => {
     const text = Array.from({ length: 15_000 }, (_, index) => `段落${index}`).join("\n\n");
     const parsed = parseNovelText(text);
     expect(parsed.blocks.length).toBeLessThanOrEqual(12_001);
     expect(parsed.blocks.at(-1)?.text).toContain("段落14999");
+  });
+
+  it("keeps late chapters navigable when a long TXT exceeds the paragraph budget", () => {
+    const paragraphs = Array.from({ length: 12_100 }, (_, index) => `段落${index}`);
+    const text = ["第一章 起程", ...paragraphs, "第二章 归来", "最后一段"].join("\n\n");
+    const parsed = parseNovelText(text);
+    expect(parsed.chapters.map(chapter => chapter.title)).toEqual(["第一章 起程", "第二章 归来"]);
+    expect(parsed.blocks.length).toBeLessThanOrEqual(12_000);
+    expect(parsed.blocks.map(block => block.text).join("\n\n")).toBe(text);
+    const last = parsed.chapters[1];
+    expect(parsed.blocks[last.blockIndex]).toMatchObject({ id: last.id, heading: true, chapterIndex: 1 });
   });
 });
 

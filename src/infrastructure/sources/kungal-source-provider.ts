@@ -58,13 +58,14 @@ export class KUNGalgameSourceProvider implements SourceProvider {
     if (query.mediaType !== "visual_novel") return [];
     const explicitId = this.workIdFromInput(query.keyword);
     if (explicitId) {
-      const game = await this.loadWork(explicitId);
+      const game = await this.loadWork(explicitId, query.signal);
       return game.is_nsfw ? [] : [this.toSearchResult(game)];
     }
     const queries = [...new Set([query.keyword, ...query.aliases].map((value) => value.trim()).filter(Boolean))].slice(0, 4);
     if (!queries.length) return [];
-    const responses = await Promise.allSettled(queries.map((value) => this.searchWorks(value, query.page ?? 1)));
+    const responses = await Promise.allSettled(queries.map((value) => this.searchWorks(value, query.page ?? 1, query.signal)));
     throwIfAborted(this.signal);
+    throwIfAborted(query.signal);
     const successful = responses.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
     if (!successful.length) {
       const failure = responses.find((result): result is PromiseRejectedResult => result.status === "rejected")?.reason;
@@ -135,8 +136,8 @@ export class KUNGalgameSourceProvider implements SourceProvider {
     return { sourceId: this.id, sourceItemId: game.id, title: preferredTitle(game), aliases: workAliases(game), ...(coverUrl ? { coverUrl } : {}), ...(year ? { releaseYear: year } : {}),
       raw: { ...game, sourceUrl: `${this.baseUrl}/galgame/${game.id}`, catalogApiVersion: "v1" } };
   }
-  private async loadWork(id: string): Promise<Work> {
-    const parsed = workSchema.safeParse(await this.fetchJson(`${this.baseUrl}/api/v1/works/${id}`));
+  private async loadWork(id: string, signal?: AbortSignal): Promise<Work> {
+    const parsed = workSchema.safeParse(await this.fetchJson(`${this.baseUrl}/api/v1/works/${id}`, signal));
     if (!parsed.success || parsed.data.id !== id) throw new Error("鲲 Galgame 公开作品详情响应格式发生变化，请打开原站查看");
     this.games.set(id, parsed.data);
     return parsed.data;
@@ -151,17 +152,17 @@ export class KUNGalgameSourceProvider implements SourceProvider {
       return id;
     } catch { return undefined; }
   }
-  private async searchWorks(keyword: string, page: number): Promise<Work[]> {
+  private async searchWorks(keyword: string, page: number, signal?: AbortSignal): Promise<Work[]> {
     if (!Number.isSafeInteger(page) || page < 1 || page > 200) throw new Error("鲲 Galgame 搜索页码无效");
     const endpoint = new URL(`${this.baseUrl}/api/v1/search/works`);
     endpoint.searchParams.set("q", keyword); endpoint.searchParams.set("page", String(page)); endpoint.searchParams.set("limit", "24"); endpoint.searchParams.set("include_nsfw", "false");
-    const parsed = worksSchema.safeParse(await this.fetchJson(endpoint.toString()));
+    const parsed = worksSchema.safeParse(await this.fetchJson(endpoint.toString(), signal));
     if (!parsed.success) throw new Error("鲲 Galgame 公开作品目录响应格式发生变化，请打开原站查看"); return parsed.data.items;
   }
-  private async fetchJson(url: string): Promise<unknown> {
+  private async fetchJson(url: string, caller?: AbortSignal): Promise<unknown> {
     throwIfAborted(this.signal);
     const timed = timeoutSignal(this.timeoutMs);
-    const signal = this.signal ? anySignal([this.signal, timed]) : timed;
+    const signal = this.signal || caller ? anySignal([timed, ...(this.signal ? [this.signal] : []), ...(caller ? [caller] : [])]) : timed;
     try {
       const response = await abortableRequest(() => this.fetcher(url, {
         method: "GET", headers: { Accept: "application/json" }, credentials: "omit", signal, timeoutMs: this.timeoutMs,
@@ -171,6 +172,7 @@ export class KUNGalgameSourceProvider implements SourceProvider {
       return await abortableRequest(() => response.json(), signal);
     } catch (cause) {
       throwIfAborted(this.signal);
+      throwIfAborted(caller);
       if (timed.aborted || isTimeoutError(cause)) throw new Error("鲲 Galgame 目录请求超时，请稍后重试");
       if (cause instanceof Error && cause.message.startsWith("鲲 Galgame ")) throw cause;
       if (cause instanceof SyntaxError) throw new Error("鲲 Galgame 公开目录返回了无效 JSON，请稍后重试");

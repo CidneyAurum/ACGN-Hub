@@ -7,6 +7,7 @@ import { MemoryCache } from "./memory-cache";
 import { MinIntervalLimiter, type Sleep } from "./rate-limiter";
 import { createJsonFetcher, type JsonFetcher } from "./json-transport";
 import { classifyBangumiBook } from "./bangumi-book-kind";
+import { applyReviewedMediaTitle, findReviewedMediaTitle } from "@/domain/media-titles";
 
 const BANGUMI_API = "https://api.bgm.tv/v0";
 const BANGUMI_ANIME_TYPE = 2;
@@ -115,15 +116,31 @@ export class BangumiProvider implements MetadataProvider {
         sort: "match",
         filter: { type: [type === "anime" ? BANGUMI_ANIME_TYPE : BANGUMI_BOOK_TYPE], nsfw: false },
       };
-      const response = await this.request(
-        `${BANGUMI_API}/search/subjects?limit=${limit}&offset=${offset}`,
-        "POST",
-        body,
-      );
-      const parsed = parsePagedSubjects(response.body);
-      const media = parsed.data
-        .filter((subject) => classifySubject(subject) === type)
-        .map((subject) => toMedia(subject, type));
+      const reviewedId = page === 1 ? findReviewedMediaTitle(keyword, type) : undefined;
+      const loadReviewed = async (): Promise<Media | undefined> => {
+        if (!reviewedId) return;
+        const known = await this.getById(reviewedId).catch(() => undefined);
+        if (known?.id === reviewedId && known.type === type && (known.metadata.raw as { nsfw?: boolean } | undefined)?.nsfw !== true) return known;
+      };
+      let media: Media[];
+      try {
+        const response = await this.request(
+          `${BANGUMI_API}/search/subjects?limit=${limit}&offset=${offset}`,
+          "POST",
+          body,
+        );
+        media = parsePagedSubjects(response.body).data
+          .filter((subject) => classifySubject(subject) === type)
+          .map((subject) => toMedia(subject, type));
+      } catch (cause) {
+        const known = await loadReviewed();
+        if (known) return [known];
+        throw cause;
+      }
+      if (reviewedId && !media.some((item) => item.id === reviewedId)) {
+        const known = await loadReviewed();
+        if (known) return [known, ...media.slice(0, limit - 1)];
+      }
       return media;
     });
   }
@@ -289,7 +306,7 @@ function toMedia(subject: z.infer<typeof subjectSchema>, type: MediaType): Media
   const images = subject.images;
   const coverUrl = images?.large || images?.medium || images?.common || images?.grid || images?.small || undefined;
   const releaseYear = subject.date ? Number(subject.date.slice(0, 4)) : undefined;
-  return {
+  return applyReviewedMediaTitle({
     id: `bangumi:${subject.id}`,
     type,
     title,
@@ -307,7 +324,7 @@ function toMedia(subject: z.infer<typeof subjectSchema>, type: MediaType): Media
       platform: subject.platform ?? null,
       raw: subject,
     },
-  };
+  });
 }
 
 function extractInfoboxAliases(value: unknown): string[] {

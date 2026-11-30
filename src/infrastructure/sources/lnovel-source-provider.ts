@@ -1,4 +1,4 @@
-import { disposeAbortSignal, throwIfAborted, timeoutSignal } from "@/shared/abort-signals";
+import { anySignal, disposeAbortSignal, throwIfAborted, timeoutSignal } from "@/shared/abort-signals";
 import { invoke } from "@tauri-apps/api/core";
 import { z } from "zod";
 import type { SourceHealth, SourceProvider, SourceSearchPage, SourceSearchQuery, SourceSearchResult } from "@/application/source-ports";
@@ -133,7 +133,7 @@ export class LNovelSourceProvider implements SourceProvider {
     const directId = novelIdFromQuery(query.keyword, this.baseUrl);
     if (directId !== undefined) {
       if (page > 1) return { items: [], hasMore: false };
-      const novel = await this.loadNovel(directId);
+      const novel = await this.loadNovel(directId, query.signal);
       return { items: [{ sourceId: this.id, sourceItemId: String(directId), title: novel.name,
         ...(novel.cover ? { coverUrl: novel.cover } : {}), raw: novelSearchMetadata(novel) }], hasMore: false };
     }
@@ -141,14 +141,15 @@ export class LNovelSourceProvider implements SourceProvider {
     if (!terms.length) return { items: [], hasMore: false };
     let catalog: CatalogNovel[] = [];
     let catalogFailure: unknown;
-    try { catalog = await this.loadCatalog(); } catch (cause) { catalogFailure = cause; }
+    try { catalog = await this.loadCatalog(query.signal); } catch (cause) { throwIfAborted(query.signal); catalogFailure = cause; }
     const cachedMatches = catalog.filter((item) => item.isDeleted !== true &&
       (sourceTitleMatch(item.name, terms, [], { allowShortCjk: true }).score > 0 || authorMatch(item.authors, terms)));
     // /novels is only the materialized chapter cache. Popular original works
     // can be absent while their spin-offs are cached; consult the official
     // live index before concluding that only a derivative work is available.
     if (!cachedMatches.length || cachedMatches.every((item) => sourceTitleMatch(item.name, terms).warnings.length > 0 && !authorMatch(item.authors, terms))) {
-      const supplements = await Promise.allSettled([this.loadPopularIndex("monthvisit"), this.loadPopularIndex("weekvisit")]);
+      const supplements = await Promise.allSettled([this.loadPopularIndex("monthvisit", query.signal), this.loadPopularIndex("weekvisit", query.signal)]);
+      throwIfAborted(query.signal);
       const merged = new Map(catalog.map((item) => [item.nid, item]));
       for (const result of supplements) if (result.status === "fulfilled") {
         for (const item of result.value) if (!merged.has(item.nid)) merged.set(item.nid, item);
@@ -299,33 +300,33 @@ export class LNovelSourceProvider implements SourceProvider {
     }
   }
 
-  private async loadCatalog(): Promise<CatalogNovel[]> {
-    return this.cache.getOrLoad(`catalog:${this.baseUrl}`, CATALOG_TTL_MS, () => this.requestCatalog());
+  private async loadCatalog(signal?: AbortSignal): Promise<CatalogNovel[]> {
+    return this.cache.getOrLoad(`catalog:${this.baseUrl}`, CATALOG_TTL_MS, () => this.requestCatalog(signal), signal);
   }
 
-  private async requestCatalog(): Promise<CatalogNovel[]> {
-    const parsed = catalogResponseSchema.safeParse(await this.fetchJson(this.baseUrl + "/api/bili/novels", this.catalogTimeoutMs));
+  private async requestCatalog(signal?: AbortSignal): Promise<CatalogNovel[]> {
+    const parsed = catalogResponseSchema.safeParse(await this.fetchJson(this.baseUrl + "/api/bili/novels", this.catalogTimeoutMs, signal));
     if (!parsed.success || !parsed.data.ok) throw new Error("LNovel 中文轻小说目录响应无效");
     return parsed.data.data;
   }
 
-  private async loadPopularIndex(sort: "monthvisit" | "weekvisit"): Promise<CatalogNovel[]> {
+  private async loadPopularIndex(sort: "monthvisit" | "weekvisit", signal?: AbortSignal): Promise<CatalogNovel[]> {
     return this.cache.getOrLoad(`index:${this.baseUrl}:${sort}`, 10 * 60_000, async () => {
-      const parsed = indexResponseSchema.safeParse(await this.fetchJson(this.baseUrl + `/api/bili/top/${sort}`, this.catalogTimeoutMs));
+      const parsed = indexResponseSchema.safeParse(await this.fetchJson(this.baseUrl + `/api/bili/top/${sort}`, this.catalogTimeoutMs, signal));
       if (!parsed.success || !parsed.data.ok) throw new Error("LNovel 实时榜单索引响应无效");
       return parsed.data.data.items.map((item) => ({ ...item, name: item.title,
         authors: item.author ? [{ name: item.author, position: "author" }] : [], labels: [],
         catalogueScope: "popular-index", sourceIndex: sort }));
-    });
+    }, signal);
   }
 
-  private async loadNovel(nid: number): Promise<NovelDetail> {
+  private async loadNovel(nid: number, signal?: AbortSignal): Promise<NovelDetail> {
     return this.cache.getOrLoad(`novel:${this.baseUrl}:${nid}`, 5 * 60 * 1000, async () => {
-      const parsed = await this.fetchEnvelope(this.baseUrl + `/api/bili/novel/${nid}`, novelDetailSchema, "LNovel 作品详情");
+      const parsed = await this.fetchEnvelope(this.baseUrl + `/api/bili/novel/${nid}`, novelDetailSchema, "LNovel 作品详情", signal);
       if (parsed.nid !== nid) throw new Error("LNovel 作品身份不匹配，请重新搜索");
       if (parsed.isDeleted === true) throw new Error(lnovelErrorMessage(200, { message: "taken down" }));
       return parsed as unknown as NovelDetail;
-    });
+    }, signal);
   }
 
   private async loadVolume(nid: number, vid: number): Promise<Volume> {
@@ -371,16 +372,17 @@ export class LNovelSourceProvider implements SourceProvider {
     return { nid, volumeId };
   }
 
-  private async fetchEnvelope<T extends z.ZodTypeAny>(url: string, schema: T, label: string): Promise<z.output<T>> {
-    const envelope = envelopeSchema.safeParse(await this.fetchJson(url));
+  private async fetchEnvelope<T extends z.ZodTypeAny>(url: string, schema: T, label: string, signal?: AbortSignal): Promise<z.output<T>> {
+    const envelope = envelopeSchema.safeParse(await this.fetchJson(url, this.timeoutMs, signal));
     if (!envelope.success || !envelope.data.ok) throw new Error(`${label}响应无效`);
     const parsed = schema.safeParse(envelope.data.data);
     if (!parsed.success) throw new Error(`${label}响应无效`);
     return parsed.data;
   }
 
-  private async fetchJson(url: string, timeoutMs = this.timeoutMs): Promise<unknown> {
-    const signal = timeoutSignal(timeoutMs);
+  private async fetchJson(url: string, timeoutMs = this.timeoutMs, caller?: AbortSignal): Promise<unknown> {
+    const timed = timeoutSignal(timeoutMs);
+    const signal = caller ? anySignal([caller, timed]) : timed;
     try {
       const response = await abortableRequest(() => this.fetcher(url, {
         method: "GET", headers: { Accept: "application/json" }, signal, timeoutMs,
@@ -397,6 +399,7 @@ export class LNovelSourceProvider implements SourceProvider {
       return body;
     } finally {
       disposeAbortSignal(signal);
+      disposeAbortSignal(timed);
     }
   }
 }

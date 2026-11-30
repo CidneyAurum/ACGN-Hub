@@ -95,6 +95,27 @@ it("reports a fast source before the slow source settles and preserves a later s
   expect(result.failures).toHaveLength(1);
 });
 
+it("settles a cancelled source even when its provider ignores the signal, keeping the other results", async () => {
+  const fast = providerFixture();
+  const slow = providerFixture();
+  vi.mocked(slow.search).mockReturnValue(new Promise(() => {}));
+  const controller = new AbortController();
+  const progress = vi.fn();
+  const pending = searchSourceCandidates({
+    keyword: "葬送的芙莉莲", mediaType: "manga", sources: [source, { ...source, id: "slow" }],
+    signalForSource: (config) => config.id === "slow" ? controller.signal : undefined,
+    onSourceResult: progress,
+  }, (config) => config.id === "slow" ? slow : fast);
+  await vi.waitFor(() => expect(progress).toHaveBeenCalledTimes(1));
+  expect(slow.search).toHaveBeenCalledWith(expect.objectContaining({ signal: controller.signal }));
+  controller.abort();
+  const result = await pending;
+  expect(result.candidates.length).toBeGreaterThan(0);
+  expect(result.candidates.every((item) => item.config.id === source.id)).toBe(true);
+  expect(result.failures).toEqual([]);
+  expect(progress).toHaveBeenCalledTimes(1);
+});
+
 it("never automatically substitutes a cached side story when the original novel was requested", async () => {
   const provider = providerFixture();
   provider.supportedTypes.splice(0, 1, "novel");
@@ -276,6 +297,15 @@ describe("source work discovery", () => {
     ], "脑洞学生会");
     expect(ranked[0]).toMatchObject({ score: 100, candidate: { sourceItemId: "naoodngxueshenghui" } });
     expect(ranked[1].warnings.length).toBeGreaterThan(0);
+  });
+
+  it("retains a different display title only for an exact explicitly declared original title", () => {
+    const ranked = rankSourceCandidates([
+      { sourceId: "lnovel", sourceItemId: "exact", title: "星空来信", raw: { originalTitle: "星明かりの手紙！" } },
+      { sourceId: "lnovel", sourceItemId: "different-punctuation", title: "另一本书", raw: { originalTitle: "星明かりの手紙？" } },
+      { sourceId: "lnovel", sourceItemId: "prefix", title: "待续故事", raw: { originalTitle: "星明かりの手紙" } },
+    ], "星光下的信", ["星明かりの手紙!"]);
+    expect(ranked).toMatchObject([{ score: 100, candidate: { sourceItemId: "exact", title: "星空来信" } }]);
   });
 
   it("identifies an archived OST cover as related content instead of an anime episode", () => {

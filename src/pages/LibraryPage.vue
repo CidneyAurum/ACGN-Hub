@@ -11,9 +11,12 @@ import type { Media } from "@/domain/media";
 import type { LocalFileRepository } from "@/application/local-file-ports";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import MediaCard from "@/components/MediaCard.vue";
+import { useMediaTitlesStore } from "@/stores/media-titles";
+import { mediaTitleVariants } from "@/domain/media-titles";
 import { useTrackingStore, trackingLabels, type TrackingStatus } from "@/stores/tracking";
 
 const library = useMediaLibraryStore();
+const mediaTitles = useMediaTitlesStore();
 const route = useRoute();
 const tracking = useTrackingStore();
 const statusFilter = ref<"all" | TrackingStatus>("all");
@@ -36,7 +39,7 @@ const visibleMediaItems = computed(() => library.items.filter((item) => {
   if (statusFilter.value !== "all" && tracking.get(item).status !== statusFilter.value) return false;
   if (mediaTypeFilter.value !== "all" && item.type !== mediaTypeFilter.value) return false;
   const query = mediaQuery.value.trim().toLocaleLowerCase();
-  return !query || [item.title, item.originalTitle, ...item.aliases].some((title) => title?.toLocaleLowerCase().includes(query));
+  return !query || mediaTitleVariants(mediaTitles.apply(item)).some((title) => title.toLocaleLowerCase().includes(query));
 }));
 const filteredFiles = computed(() => files.value.filter((file) => {
   if (fileStatus.value !== "all" && file.status !== fileStatus.value) return false;
@@ -103,7 +106,8 @@ async function remove(mediaId: string): Promise<void> {
 }
 
 function mediaTitle(mediaId?: string): string {
-  return library.items.find((item) => item.id === mediaId)?.title ?? "未匹配作品";
+  const item = library.items.find((entry) => entry.id === mediaId);
+  return item ? mediaTitles.displayTitle(item) : "未匹配作品";
 }
 
 function updateFileMedia(fileId: string, event: Event): void {
@@ -170,7 +174,7 @@ function revealFile(file: LocalFile): void {
         <div class="file-index-actions">
           <select :value="file.mediaId ?? ''" aria-label="手动匹配作品" @change="updateFileMedia(file.id, $event)">
             <option value="">未匹配</option>
-            <option v-for="media in library.items" :key="media.id" :value="media.id">{{ media.title }}</option>
+            <option v-for="media in library.items" :key="media.id" :value="media.id">{{ mediaTitles.displayTitle(media) }}</option>
           </select>
           <button class="small-button" :disabled="file.status === 'missing'" type="button" @click="openFile(file)">打开文件</button>
           <button class="small-button" :disabled="file.status === 'missing'" type="button" @click="revealFile(file)">文件位置</button>

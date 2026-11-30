@@ -38,6 +38,17 @@ const searchCancelled = ref(false);
 let requestGeneration = 0;
 let selectionToken = 0;
 let sourceInitializationFinished = false;
+let disposed = false;
+let activeRequests = new Map<string, AbortController>();
+function trackRequests(configs: SourceConfig[]): (config: SourceConfig) => AbortSignal | undefined {
+  const requests = new Map(configs.map((config) => [config.id, new AbortController()]));
+  activeRequests = requests;
+  return (config) => requests.get(config.id)?.signal;
+}
+function abortRequests(): void {
+  for (const controller of activeRequests.values()) controller.abort();
+  activeRequests.clear();
+}
 // Keep per-query adapter observations (such as upstream page size) across
 // "load more" and same-page retry; a new query gets fresh adapter instances.
 const searchProviders = new Map<string, { identity: string; provider: SourceProvider }>();
@@ -102,10 +113,11 @@ onMounted(async () => {
   sourceInitializationFinished = true;
   chooseDefaultSource();
 });
-onUnmounted(() => { requestGeneration += 1; searchProviders.clear(); querySources.clear(); });
+onUnmounted(() => { disposed = true; requestGeneration += 1; abortRequests(); searchProviders.clear(); querySources.clear(); });
 function invalidateSearch(): void {
   selectionToken += 1;
   requestGeneration += 1; loading.value = false; searched.value = false;
+  abortRequests();
   candidates.value = []; failures.value = []; error.value = ""; selecting.value = ""; searchedSourceNames.value = [];
   completedSourceCount.value = 0; searchCancelled.value = false;
   nextPages.value.clear(); loadingPageSourceId.value = "";
@@ -115,6 +127,7 @@ function invalidateSearch(): void {
 }
 function cancelSearch(): void {
   requestGeneration += 1;
+  abortRequests();
   loading.value = false;
   loadingPageSourceId.value = "";
   searchCancelled.value = true;
@@ -169,7 +182,10 @@ function reconcileQuerySources(): void {
   }
   const selected = candidates.value.find((choice) => candidateKey(choice) === selecting.value);
   if (selected && stale.has(selected.config.id)) { selectionToken++; selecting.value = ""; }
-  for (const id of stale) { querySources.delete(id); searchProviders.delete(id); nextPages.value.delete(id); }
+  for (const id of stale) {
+    activeRequests.get(id)?.abort();
+    querySources.delete(id); searchProviders.delete(id); nextPages.value.delete(id);
+  }
   candidates.value = candidates.value.filter((choice) => !stale.has(choice.config.id));
   failures.value = failures.value.filter((failure) => !stale.has(failure.config.id));
   if (stale.has(loadingPageSourceId.value)) loadingPageSourceId.value = "";
@@ -202,7 +218,7 @@ async function search(): Promise<void> {
   // Persist the selection before capturing the generation: navigation can reuse
   // this component and must not let a previous provider populate the new view.
   await rememberRoute();
-  if (!matchesSearchContext(submitted)) return;
+  if (disposed || loading.value || loadingPageSourceId.value || selecting.value || !matchesSearchContext(submitted)) return;
   const requestedType = submitted.type;
   const requestedKeyword = submitted.keyword;
   const generation = ++requestGeneration;
@@ -224,6 +240,7 @@ async function search(): Promise<void> {
     for (const config of searchSources) querySources.set(config.id, sourceIdentity(config));
     searchedSourceNames.value = searchSources.map((config) => config.name);
     const result = await searchSourceCandidates({ keyword: requestedKeyword, mediaType: requestedType, sources: searchSources,
+      signalForSource: trackRequests(searchSources),
       onSourceResult: (progress) => {
         if (generation !== requestGeneration) return;
         completedSourceCount.value = progress.completed;
@@ -243,7 +260,7 @@ async function search(): Promise<void> {
     candidates.value = result.candidates.filter((choice) => currentQuerySource(choice.config)).sort((left, right) => right.score - left.score);
     failures.value = result.failures.filter((failure) => currentQuerySource(failure.config));
   } catch (cause) { if (generation === requestGeneration) error.value = cause instanceof Error ? cause.message : "来源暂时不可用，请换一个来源重试"; }
-  finally { if (generation === requestGeneration) loading.value = false; }
+  finally { if (generation === requestGeneration) { loading.value = false; activeRequests.clear(); } }
 }
 
 function updateNextPage(progress: SourceSearchProgress): void {
@@ -265,6 +282,7 @@ async function loadMore(config: SourceConfig): Promise<void> {
   nextPages.value.set(config.id, { config, page: next.page });
   try {
     await searchSourceCandidates({ keyword: context.keyword, mediaType: context.type, sources: [currentSource], page: next.page,
+      signalForSource: trackRequests([currentSource]),
       onSourceResult(progress) {
         if (generation !== requestGeneration || !matchesSearchContext(context)) return;
         if (!currentQuerySource(config)) {
@@ -285,7 +303,12 @@ async function loadMore(config: SourceConfig): Promise<void> {
   } catch (cause) {
     if (generation === requestGeneration && currentQuerySource(config)) nextPages.value.set(config.id, { config, page: next.page,
       error: cause instanceof Error ? cause.message : "暂时无法读取此页" });
-  } finally { if (generation === requestGeneration && loadingPageSourceId.value === config.id) loadingPageSourceId.value = ""; }
+  } finally {
+    if (generation === requestGeneration && loadingPageSourceId.value === config.id) {
+      loadingPageSourceId.value = "";
+      activeRequests.clear();
+    }
+  }
 }
 
 async function selectWork(choice: SourceCandidate): Promise<void> {
@@ -353,7 +376,7 @@ function candidateKey(choice: SourceCandidate): string { return `${choice.config
     <p v-for="failure in failures" :key="failure.config.id" class="error-message" role="alert">{{ failure.config.name }}：{{ failure.message }}</p>
   </section>
   <section v-if="loading && !candidates.length" class="resource-state" role="status"><span class="loading-spinner"></span><h2>正在读取来源目录</h2><p>只查询作品列表；确认作品后才会加载章节。</p></section>
-  <section v-else-if="searched && !candidates.length && !nextPages.size && !failures.length && !error" class="resource-state"><h2>{{ searchingAll ? '已启用来源中没有找到对应作品' : '这个来源没有找到对应作品' }}</h2><p>试试中文系列名、原名或更短的关键词，也可以换一个来源。</p></section>
+  <section v-else-if="searched && !searchCancelled && !candidates.length && !nextPages.size && !failures.length && !error" class="resource-state"><h2>{{ searchingAll ? '已启用来源中没有找到对应作品' : '这个来源没有找到对应作品' }}</h2><p>试试中文系列名、原名或更短的关键词，也可以换一个来源。</p></section>
   <section v-else-if="!searched" class="resource-state"><span class="resource-state-symbol">✦</span><h2>不必先找到元数据条目</h2><p>小说、漫画和动画都可以直接查来源。选择原作，避免把同人、番外或另一季当成目标作品。</p></section>
   <section v-if="candidates.length" aria-label="来源作品候选">
     <div class="resource-result-heading"><h2>确认你要的作品</h2><span>{{ candidates.length }} 个候选 · 选择后加入作品库并查看资源</span></div>

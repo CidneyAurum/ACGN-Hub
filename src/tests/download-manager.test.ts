@@ -163,6 +163,70 @@ describe("download task lifecycle", () => {
     expect(f.tasks()[0]).toMatchObject({ state: "downloading", engineTaskId: "still-active", completedBytes: 55, totalBytes: 100, speedBytesPerSecond: 10 });
   });
 
+  it.each(["failed", "paused"] as const)("adopts an ordinary Android %s record whose native transfer is still active", async (state) => {
+    const resolveTarget = vi.fn();
+    const f = fixture([task({ state, engineId: "mobile_http", engineTaskId: "ordinary-partial", totalBytes: 100, completedBytes: 50 })], 1, { resolveTarget });
+    f.settings.httpDownloadEngine = "mobile_http";
+    f.engine.resumeWithTarget = vi.fn();
+    vi.mocked(f.engine.status).mockResolvedValue({ state: "downloading", totalBytes: 100, completedBytes: 55, speedBytesPerSecond: 10, files: [] });
+    vi.mocked(f.engine.resume).mockRejectedValue(new Error("上一个下载请求仍在停止，请稍后再继续"));
+    if (state === "failed") await f.manager.retry("one"); else await f.manager.resume("one");
+    expect(f.tasks()[0]).toMatchObject({ state: "downloading", engineTaskId: "ordinary-partial", completedBytes: 55, speedBytesPerSecond: 10 });
+    expect(f.engine.status).toHaveBeenCalledExactlyOnceWith("ordinary-partial", { protocol: "http" });
+    expect(f.engine.resume).not.toHaveBeenCalled(); expect(f.engine.resumeWithTarget).not.toHaveBeenCalled();
+    expect(f.engine.cancel).not.toHaveBeenCalled(); expect(f.engine.add).not.toHaveBeenCalled(); expect(resolveTarget).not.toHaveBeenCalled();
+  });
+
+  it("recovers an ordinary Android completed file without restarting or losing its final path", async () => {
+    const f = fixture([task({ state: "failed", engineId: "mobile_http", engineTaskId: "ordinary-finished", completedBytes: 50 })]);
+    f.settings.httpDownloadEngine = "mobile_http";
+    vi.mocked(f.engine.status).mockResolvedValue({ state: "completed", totalBytes: 100, completedBytes: 100, speedBytesPerSecond: 0,
+      files: ["C:\\Downloads\\finished.zip"], filename: "finished.zip" });
+    await f.manager.retry("one");
+    expect(f.tasks()[0]).toMatchObject({ state: "completed", engineTaskId: "ordinary-finished", completedBytes: 100,
+      files: ["C:\\Downloads\\finished.zip"], tempPath: "C:\\Downloads\\finished.zip" });
+    expect(f.engine.resume).not.toHaveBeenCalled(); expect(f.engine.cancel).not.toHaveBeenCalled(); expect(f.engine.add).not.toHaveBeenCalled();
+    expect(f.completed).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["failed", "paused"] as const)("resumes an ordinary Android %s partial through the same native handle without refreshing its URL", async (state) => {
+    const resolveTarget = vi.fn();
+    const f = fixture([task({ state, engineId: "mobile_http", engineTaskId: "ordinary-partial", totalBytes: 100, completedBytes: 50 })], 1, { resolveTarget });
+    f.settings.httpDownloadEngine = "mobile_http";
+    f.engine.resumeWithTarget = vi.fn();
+    vi.mocked(f.engine.status).mockResolvedValue({ state, totalBytes: 100, completedBytes: 50, speedBytesPerSecond: 0, files: [] });
+    if (state === "failed") await f.manager.retry("one"); else await f.manager.resume("one");
+    expect(f.engine.status).toHaveBeenCalledExactlyOnceWith("ordinary-partial", { protocol: "http" });
+    expect(f.engine.resume).toHaveBeenCalledExactlyOnceWith("ordinary-partial");
+    expect(f.engine.resumeWithTarget).not.toHaveBeenCalled(); expect(resolveTarget).not.toHaveBeenCalled();
+    expect(f.engine.cancel).not.toHaveBeenCalled(); expect(f.engine.add).not.toHaveBeenCalled();
+    expect(f.tasks()[0]).toMatchObject({ state: "downloading", engineTaskId: "ordinary-partial", totalBytes: 100, completedBytes: 50 });
+  });
+
+  it.each([undefined, "ENGINE_TASK_NOT_FOUND"])("clears stale progress when an ordinary Android handle is confirmed missing (saved code=%s)", async (errorCode) => {
+    const f = fixture([task({ state: "failed", engineId: "mobile_http", engineTaskId: "ordinary-missing", errorCode,
+      totalBytes: 100, completedBytes: 50, files: ["C:\\Downloads\\old-partial.zip"], tempPath: "C:\\Downloads\\old-partial.zip" })]);
+    f.settings.httpDownloadEngine = "mobile_http";
+    vi.mocked(f.engine.status).mockResolvedValue({ state: "failed", totalBytes: 0, completedBytes: 0, speedBytesPerSecond: 0,
+      files: [], errorCode: "ENGINE_TASK_NOT_FOUND" });
+    vi.mocked(f.engine.resume).mockRejectedValue(new Error("没有找到安卓下载记录；请从资源页重新添加"));
+    await f.manager.retry("one");
+    expect(f.engine.add).toHaveBeenCalledTimes(1); expect(f.engine.cancel).not.toHaveBeenCalled();
+    expect(f.tasks()[0]).toMatchObject({ state: "downloading", engineTaskId: "remote-one", totalBytes: 0, completedBytes: 0, files: [] });
+    expect(f.tasks()[0].tempPath).toBeUndefined();
+  });
+
+  it("keeps an ordinary Android partial when native status cannot be checked, without blindly resuming or resubmitting", async () => {
+    const resolveTarget = vi.fn();
+    const f = fixture([task({ state: "failed", engineId: "mobile_http", engineTaskId: "ordinary-partial", totalBytes: 100, completedBytes: 50 })], 1, { resolveTarget });
+    f.settings.httpDownloadEngine = "mobile_http";
+    vi.mocked(f.engine.status).mockRejectedValue(new Error("下载记录读取失败"));
+    await expect(f.manager.retry("one")).rejects.toThrow("下载记录读取失败");
+    expect(f.tasks()[0]).toMatchObject({ state: "failed", engineTaskId: "ordinary-partial", totalBytes: 100, completedBytes: 50 });
+    expect(f.engine.resume).not.toHaveBeenCalled(); expect(f.engine.add).not.toHaveBeenCalled();
+    expect(f.engine.cancel).not.toHaveBeenCalled(); expect(resolveTarget).not.toHaveBeenCalled();
+  });
+
   it("recovers an engine-completed source task without cancelling, revealing a link or redownloading", async () => {
     const resolveTarget = vi.fn(async () => { throw new Error("来源已撤下"); });
     const f = fixture([task({ state: "failed", engineTaskId: "finished-native", error: "上次状态读取失败" })], 1,
@@ -439,7 +503,7 @@ describe("download task lifecycle", () => {
     f.settings.httpDownloadEngine = "mobile_http";
     f.resolve.mockReturnValue(new MobileHttpClient());
     await f.manager.refreshAll();
-    expect(f.tasks()[0]).toMatchObject({ state: state === "paused" ? "paused" : "downloading", engineTaskId: state === "paused" ? undefined : "recovered-native", completedBytes: 50 });
+    expect(f.tasks()[0]).toMatchObject({ state: state === "paused" ? "paused" : "downloading", engineTaskId: state === "paused" ? undefined : "recovered-native", completedBytes: state === "paused" ? 50 : 0 });
     expect(f.tasks()[1]).toMatchObject({ state: "completed", files: [completedFile] });
     expect(nativeInvoke.mock.calls.filter(([name]) => name === "mobile_http_start")).toHaveLength(state === "paused" ? 0 : 1);
   });
@@ -447,6 +511,7 @@ describe("download task lifecycle", () => {
   it("recreates a missing Android handle when resumed before its next status poll", async () => {
     nativeInvoke.mockReset();
     nativeInvoke.mockImplementation(async (name: string) => {
+      if (name === "mobile_http_status") return { engineTaskId: "lost-native", state: "paused", totalBytes: 100, completedBytes: 30, speedBytesPerSecond: 0, files: [] };
       if (name === "mobile_http_resume") throw "没有找到安卓下载记录；请从资源页重新添加";
       if (name === "mobile_http_start") return { engineTaskId: "new-native" };
       throw new Error("Unexpected native operation: " + name);
@@ -455,7 +520,9 @@ describe("download task lifecycle", () => {
     f.settings.httpDownloadEngine = "mobile_http";
     f.resolve.mockReturnValue(new MobileHttpClient());
     await f.manager.resume("one");
-    expect(f.tasks()[0]).toMatchObject({ state: "downloading", engineTaskId: "new-native", completedBytes: 30 });
+    expect(f.tasks()[0]).toMatchObject({ state: "downloading", engineTaskId: "new-native", completedBytes: 0 });
+    expect(nativeInvoke.mock.calls.filter(([name]) => name === "mobile_http_status")).toHaveLength(1);
+    expect(nativeInvoke.mock.calls.filter(([name]) => name === "mobile_http_resume")).toHaveLength(1);
     expect(nativeInvoke.mock.calls.filter(([name]) => name === "mobile_http_start")).toHaveLength(1);
   });
 

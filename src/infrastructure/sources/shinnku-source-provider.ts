@@ -64,8 +64,9 @@ export class ShinnkuSourceProvider implements SourceProvider {
     if ((query.page ?? 1) > 1) return [];
     const terms = sourceSearchTerms(query.keyword, query.aliases, 3);
     if (!terms.length) return [];
-    const responses = await Promise.allSettled(terms.map((term) => this.readCatalog(`${this.baseUrl}/search?q=${encodeURIComponent(term)}`)));
+    const responses = await Promise.allSettled(terms.map((term) => this.readCatalog(`${this.baseUrl}/search?q=${encodeURIComponent(term)}`, query.signal)));
     throwIfAborted(this.signal);
+    throwIfAborted(query.signal);
     const successful = responses.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
     if (!successful.length) {
       const failed = responses.find((result): result is PromiseRejectedResult => result.status === "rejected");
@@ -195,10 +196,10 @@ export class ShinnkuSourceProvider implements SourceProvider {
     };
   }
 
-  private async readCatalog(url: string): Promise<CatalogFile[]> {
+  private async readCatalog(url: string, caller?: AbortSignal): Promise<CatalogFile[]> {
     throwIfAborted(this.signal);
     const timed = timeoutSignal(this.timeoutMs);
-    const signal = this.signal ? anySignal([this.signal, timed]) : timed;
+    const signal = this.signal || caller ? anySignal([timed, ...(this.signal ? [this.signal] : []), ...(caller ? [caller] : [])]) : timed;
     try {
       const init: RequestInit & { timeoutMs: number } = { method: "GET", headers: { Accept: "text/html" }, signal, timeoutMs: this.timeoutMs };
       const response = await abortableRequest(() => this.fetcher(url, init), signal);
@@ -207,6 +208,7 @@ export class ShinnkuSourceProvider implements SourceProvider {
       return parseCatalog(html);
     } catch (cause) {
       throwIfAborted(this.signal);
+      throwIfAborted(caller);
       if (timed.aborted) throw new Error("真红小站目录请求超时，请稍后重试");
       if (cause instanceof Error && cause.message.startsWith("真红小站")) throw cause;
       throw new Error("真红小站目录暂时无法读取，请稍后重试或打开原站");

@@ -203,6 +203,73 @@ test("Cyber Obsession lists the author's three releases and queues the Windows p
   expect(tasks).not.toContain("X-Amz-Signature");
 });
 
+test("Syrup shows only the free Android edition and queues an APK from its Chinese alias", async ({ page, mockNetwork }) => {
+  const sourcePage = "https://nomnomnami.itch.io/syrup-and-the-ultimate-sweet";
+  const slug = new URL(sourcePage).pathname;
+  const filePath = slug + "/file/18611215";
+  const signedUrl = "https://itchio-mirror.fixed123.r2.cloudflarestorage.com/syrup.apk?X-Amz-Signature=fixed";
+  const filename = "Syrup and the Ultimate Sweet - 简体中文 - Android.apk";
+  const requests: Array<{ path: string; method: string }> = [];
+  await page.route("https://nomnomnami.itch.io/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    const method = request.method();
+    requests.push({ path, method });
+    const text = (body: string) => route.fulfill({ contentType: "text/html", body });
+    const json = (body: unknown) => route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
+    const csrfMeta = `<meta name="csrf_token" value="${csrf}">`;
+    if (method === "GET" && path === slug) return text(`<html><body>
+      <div class="game_info_panel_widget"><a href="https://itch.io/games/lang-zh_Hans">简体中文</a></div>
+      <div class="uploads"><p>syrup-3.1.0-pc.zip · 付费</p><p>syrup-3.1.0-mac.zip · 付费</p></div>
+      <script>init_ViewHtmlGame('#game', ${JSON.stringify({ generate_download_url: sourcePage + "/download_url",
+        game: { id: 41399, slug: slug.slice(1), min_price: 0, actual_price: 0 } })});</script>
+      </body></html>`);
+    if (method === "GET" && path === slug + "/purchase") return text(`<html><head>${csrfMeta}</head><body><a class="direct_download_btn">Free downloads</a></body></html>`);
+    if (method === "GET" && path === slug + "/download/fixture") {
+      return text(`<html><head>${csrfMeta}</head><body>${upload("18611215", "com.nomnomnami.syrup-release.apk", ["android"]).replace("Version 1.55", "").replace("<span>72</span>", "<span>104</span>")}</body></html>`);
+    }
+    if (method === "POST" && [slug + "/download_url", filePath].includes(path)) {
+      expect(request.postData()).toBe(new URLSearchParams({ csrf_token: csrf }).toString());
+      return json(path === filePath ? { url: signedUrl } : { url: sourcePage + "/download/fixture" });
+    }
+    throw new Error("Unexpected author request: " + method + " " + path);
+  });
+  await page.addInitScript(() => localStorage.setItem("acgn-hub.settings.v1", JSON.stringify({ incomingDirectory: "D:\\ACGN-E2E\\Incoming" })));
+  await page.goto("/#/resources?type=visual_novel&provider=itch_freeware&q=" + encodeURIComponent("糖浆与终极甜食"));
+  await page.getByRole("button", { name: "启用此来源并搜索", exact: true }).click();
+  const choice = page.locator(".resource-work-card").filter({ hasText: "Syrup and the Ultimate Sweet" });
+  await expect(choice).toContainText("NomnomNami");
+  await choice.getByRole("button", { name: "选择作品并查看资源", exact: true }).click();
+  const panel = page.getByRole("region", { name: "作品资源", exact: true });
+  const rows = panel.locator(".subject-resource-item");
+  await expect(rows).toHaveCount(1);
+  const chips = rows.first().locator(".resource-meta-chips");
+  await expect(chips).toContainText("Android");
+  await expect(chips).toContainText("APK");
+  await expect(chips).toContainText("简体中文");
+  await expect(panel).toContainText("Windows、Linux 和 macOS 离线包由原站收费");
+  await panel.getByRole("button", { name: "Windows", exact: true }).click();
+  await expect(rows).toHaveCount(0);
+  await expect(panel.getByText("没有符合这些条件的资源", { exact: true })).toBeVisible();
+  await panel.getByRole("button", { name: "Windows", exact: true }).click();
+  await panel.getByRole("searchbox", { name: "筛选资源" }).fill("Android");
+  await expect(rows).toHaveCount(1);
+  expect(requests.filter(({ path }) => path.includes("/file/"))).toEqual([]);
+  await rows.first().getByRole("button", { name: /直接下载/ }).click();
+  await expect.poll(() => mockNetwork.calls.filter((call) => call.method === "aria2.addUri")).toHaveLength(1);
+  const add = mockNetwork.calls.find((call) => call.method === "aria2.addUri")!;
+  expect(add.params.slice(-2)).toEqual([[signedUrl], expect.objectContaining({ out: filename })]);
+  expect(requests.filter(({ method }) => method === "POST").map(({ path }) => path)).toEqual([
+    slug + "/download_url", slug + "/download_url", filePath,
+  ]);
+  const saved = await page.evaluate(() => localStorage.getItem("acgn-hub.download-tasks.v1") ?? "[]");
+  expect(JSON.parse(saved)).toMatchObject([{
+    resourceId: "itch_freeware:nomnomnami/syrup-and-the-ultimate-sweet:18611215",
+    sourceUrl: sourcePage + "?acgn_upload=18611215", filename,
+  }]);
+  expect(saved).not.toContain("X-Amz-Signature");
+});
+
 test("a duplicate official file cannot replace the previous work's saved resource association", async ({ page, mockNetwork }) => {
   const network = await officialFreewareNetwork(page);
   const mediaId = `source:builtin:itch-freeware:${itemId}`;

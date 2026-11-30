@@ -1,5 +1,6 @@
 import type { SourceSearchResult } from "@/application/source-ports";
 import { matchAuthorName } from "@/domain/author";
+import { exactTitleKey } from "@/domain/source-title-evidence";
 
 // Common title glyph variants; this is a bounded search aid, not a translation engine.
 const glyphs: Record<string, string> = {
@@ -81,10 +82,15 @@ export function sourceCandidateAliases(candidate: SourceSearchResult): string[] 
 
 export function rankSourceCandidates(candidates: SourceSearchResult[], keyword: string, aliases: string[] = [], limit = 12, options: SourceMatchOptions = {}) {
   const terms = sourceSearchTerms(keyword, aliases);
+  const exactTitles = new Set([keyword, ...aliases].map(exactTitleKey).filter(Boolean));
   const unique = new Map<string, SourceSearchResult>();
   for (const candidate of candidates) unique.set(candidate.sourceItemId, candidate);
   return [...unique.values()].map((candidate) => {
-    const match = sourceTitleMatch(candidate.title, terms, sourceCandidateAliases(candidate), options);
+    const original = candidate.raw?.originalTitle;
+    const exactOriginal = typeof original === "string" && exactTitles.has(exactTitleKey(original)) ? original : undefined;
+    const names = sourceCandidateAliases(candidate);
+    const match = sourceTitleMatch(candidate.title, exactOriginal ? [...terms, exactOriginal] : terms,
+      exactOriginal ? [...names, exactOriginal] : names, options);
     const author = options.matchAuthors && Array.isArray(candidate.raw?.authors)
       && candidate.raw.authors.some((name) => typeof name === "string" && normalizeSourceTitle(name).length >= 2
         && matchAuthorName({ name, aliases: [] }, keyword) === 100);

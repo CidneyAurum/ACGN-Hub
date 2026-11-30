@@ -1,4 +1,5 @@
 import { cloneMetadata } from "./clone-metadata";
+import { throwIfAborted } from "@/shared/abort-signals";
 
 interface CacheEntry<T> {
   value: T;
@@ -34,9 +35,18 @@ export class MemoryCache {
     while (this.entries.size > this.maxEntries) this.entries.delete(this.entries.keys().next().value!);
   }
 
-  async getOrLoad<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T> {
+  async getOrLoad<T>(key: string, ttlMs: number, load: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    throwIfAborted(signal);
     const cached = this.get<T>(key);
     if (cached !== undefined) return cached;
+    if (signal) {
+      // Share the finished value, not a request another caller can cancel.
+      const generation = this.generation;
+      const value = await load();
+      throwIfAborted(signal);
+      if (generation === this.generation) this.set(key, value, ttlMs);
+      return value;
+    }
     let pending = this.pending.get(key) as Promise<T> | undefined;
     if (!pending) {
       const generation = this.generation;

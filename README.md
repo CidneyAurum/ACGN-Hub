@@ -88,7 +88,7 @@ Galgame 扩展真红小站原文合集文件目录，保留中文 Windows 版本
 | 日轻中文文本 | LNovel | 来源可公开读取的分卷生成 TXT；不含插图 |
 | 作者授权小说（本地新增） | 作者发布精选 | 《空間魔導書與少年魔法師》全书 283 章，繁体 TXT，无插图，CC BY 4.0；默认关闭 |
 | Galgame 文件 | 真红小站 | 中文目录及原文合集中的文件直链，保留版本和分卷信息 |
-| 作者官方免费游戏 | itch.io 精选 | 六部经核查的免费完整视觉小说，新增简体中文《The Ice Cream Culprit》；含《Cyber Obsession》和《Mistbound》，按平台列文件，下载时刷新官网链接 |
+| 作者官方免费游戏 | itch.io 精选 | 七部经核查的完整视觉小说，新增《Syrup and the Ultimate Sweet》简体中文 Android 免费版。按平台列出作者开放的文件，下载时刷新官网链接 |
 | Galgame 多版本目录 | ShionLib | 版本、平台、文件与哈希信息；获取实际链接可能需要原站验证 |
 | Galgame 版本补充（本地新增） | LetMoe · 一起萌 | 公开托管 ZIP 与网盘入口分开显示；点击下载时才解析文件链接，支持查看包内目录；默认关闭 |
 | Galgame 补充 | KUN、VNDB 官方发行 | 社区分享入口、官方商店、试玩及免费发行参考；网页入口由浏览器打开 |
@@ -148,6 +148,14 @@ powershell -NoProfile -File .\src-tauri\scripts\build-android.ps1 -Action build
 ```
 
 默认构建 arm64 与 x86_64，使用校验后复制原生库的方式封装，无需为此改变 Windows 符号链接权限。正式安装包仍需签名；工具版本与签名步骤见[0.5.0 指南](docs/releases/v0.5.0-usage.md#开发构建)。私钥、口令、用户数据和构建缓存不进入仓库。
+
+要生成便于传给测试者的调试 APK，使用 `-CompactDebug`。完整原生调试使用 `-Debug`。如果已经用此脚本编译过**同一版本的调试 JNI 库**，可以加 `-PackageOnly` 直接重新封装。前端、Rust 代码或编译选项发生变化时应重新编译。
+
+```powershell
+powershell -NoProfile -File .\src-tauri\scripts\build-android.ps1 -CompactDebug
+```
+
+脚本会打印 APK、`native-debug-symbols.zip` 和 `compact-debug.sha256` 的位置。测试设备只需安装 APK。排查原生崩溃时，使用与 APK 同次生成的符号包；把三个文件放在一起后可按校验清单确认配对。[Android 原生调试符号说明](https://developer.android.com/build/include-native-symbols)
 
 ## 验证与文档
 

@@ -102,6 +102,61 @@ describe("itch.io audited complete freeware", () => {
     expect(resources[0].metadata.itchUploadId).toBe("2436127");
   });
 
+  it("ignores download buttons for cards that still declare a purchase price", async () => {
+    const cards = [
+      upload("2436127", "one-night-hot-springs-win-linux.zip", ["windows8"]),
+      upload("1868851", "one-night-hot-springs-osx.zip", ["apple"]).replace(
+        "Version 1.55", '<span class="min_price">if you pay <span class="file_price">$2 USD</span> or more</span>',
+      ),
+    ].join("");
+    await expect(provider(flow(cards)).listResources(ITEM)).resolves.toMatchObject([
+      { metadata: { itchUploadId: "2436127" } },
+    ]);
+  });
+
+  it("lists and resolves only the audited free Android upload of the mixed-price Syrup release", async () => {
+    const page = "https://nomnomnami.itch.io/syrup-and-the-ultimate-sweet";
+    const item = "nomnomnami/syrup-and-the-ultimate-sweet";
+    const id = "18611215";
+    const homepage = main({ page, id: 41399, slug: "syrup-and-the-ultimate-sweet", languages: ["en", "zh_Hans"], htmlGame: true });
+    const apk = "com.nomnomnami.syrup-release.apk";
+    const files = downloadPage([
+      upload(id, apk, ["android"]),
+      upload("18611216", apk, ["android"]),
+      upload(id, apk, ["windows8", "android"]),
+      upload(id, "another-release.apk", ["android"]),
+      upload("18611217", "syrup-3.1.0-pc.zip", ["windows8", "tux"]),
+      upload("18611218", "syrup-3.1.0-mac.zip", ["apple"]),
+    ].join("").replaceAll("Version 1.55", "Jul 31, 2026"));
+    const fetcher = vi.fn<TextFetcher>(async (url, init) => {
+      if (url === page) return response(homepage);
+      if (url === page + "/purchase") return response(purchase());
+      if (url === page + "/download_url" && init?.method === "POST") return response(JSON.stringify({ url: `${page}/download/${ISSUED_KEY}` }));
+      if (url === page + "/download/" + ISSUED_KEY) return response(files);
+      if (url === page + "/file/" + id && init?.method === "POST") return response(JSON.stringify({ url: SIGNED }));
+      throw new Error("Unexpected public route: " + url);
+    });
+    const source = provider(fetcher);
+    await expect(source.search({ ...query, keyword: "糖浆与终极甜点" })).resolves.toMatchObject([
+      { sourceItemId: item, raw: { authors: ["NomnomNami"], languages: ["en", "zh-Hans"] } },
+    ]);
+    const resources = await source.listResources(item);
+    const filename = "Syrup and the Ultimate Sweet - 简体中文 - Android.apk";
+    expect(resources).toHaveLength(1);
+    expect(resources[0]).toMatchObject({
+      id: `itch_freeware:${item}:${id}`, targetUrl: `${page}?acgn_upload=${id}`, format: "APK",
+      metadata: { downloadFileName: filename, platforms: ["and"], languageLabels: ["英文", "简体中文"] },
+    });
+    for (const other of ["18611216", "18611217", "18611218"]) {
+      await expect(source.resolve(`itch_freeware:${item}:${other}`)).rejects.toThrow();
+    }
+    expect(fetcher.mock.calls.some(([url]) => url.includes("/file/"))).toBe(false);
+    await expect(source.resolve(resources[0].id)).resolves.toEqual({ protocol: "http", url: SIGNED, filename });
+    expect(fetcher.mock.calls.filter(([url]) => url.includes("/file/"))).toEqual([
+      [page + "/file/" + id, expect.objectContaining({ method: "POST", credentials: "omit" })],
+    ]);
+  });
+
   it("preserves valid extension when a second author's upload uses a display label", async () => {
     const page = "https://brianna-lei.itch.io/butterfly-soup";
     const fetcher = vi.fn<TextFetcher>()

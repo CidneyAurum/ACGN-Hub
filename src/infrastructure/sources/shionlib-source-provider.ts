@@ -78,14 +78,15 @@ export class ShionlibSourceProvider implements SourceProvider {
     if (query.mediaType !== "visual_novel") return [];
     const keyword = query.keyword.trim();
     const explicitId = this.gameIdFromInput(keyword);
-    if (explicitId) return [this.toSearchResult(await this.loadGame(explicitId))];
+    if (explicitId) return [this.toSearchResult(await this.loadGame(explicitId, query.signal))];
     const terms = sourceSearchTerms(keyword, query.aliases, 3);
     if (!terms.length) return [];
     const page = query.page ?? 1;
     if (!Number.isSafeInteger(page) || page < 1 || page > 200) throw new Error("Shionlib 搜索页码无效");
     const exactVndb = /^(?:vid:)?v[1-9]\d*$/i.test(keyword);
-    const responses = await Promise.allSettled((exactVndb ? [keyword] : terms).map((term) => this.searchGames(term, page)));
+    const responses = await Promise.allSettled((exactVndb ? [keyword] : terms).map((term) => this.searchGames(term, page, query.signal)));
     throwIfAborted(this.signal);
+    throwIfAborted(query.signal);
     const successful = responses.filter((result) => result.status === "fulfilled");
     if (!successful.length) {
       const cause = responses.find((result) => result.status === "rejected")?.reason;
@@ -213,8 +214,8 @@ export class ShionlibSourceProvider implements SourceProvider {
     };
   }
 
-  private async loadGame(id: string): Promise<Game> {
-    const parsed = titlesSchema.safeParse(await this.request(`/api/game/${id}`));
+  private async loadGame(id: string, signal?: AbortSignal): Promise<Game> {
+    const parsed = titlesSchema.safeParse(await this.request(`/api/game/${id}`, signal));
     if (!parsed.success) throw new Error("Shionlib 作品详情格式发生变化，请打开原站查看");
     // This endpoint deliberately omits id; identity is the validated requested ID.
     const game = { ...parsed.data, id: Number(id) };
@@ -231,17 +232,17 @@ export class ShionlibSourceProvider implements SourceProvider {
     } catch { return undefined; }
   }
 
-  private async searchGames(keyword: string, page: number): Promise<Game[]> {
+  private async searchGames(keyword: string, page: number, signal?: AbortSignal): Promise<Game[]> {
     const query = new URLSearchParams({ q: keyword, page: String(page), pageSize: "24", resources: "required" });
-    const parsed = searchSchema.safeParse(await this.request(`/api/search?${query}`));
+    const parsed = searchSchema.safeParse(await this.request(`/api/search?${query}`, signal));
     if (!parsed.success) throw new Error("Shionlib 作品目录格式发生变化，请打开原站查看");
     return parsed.data.games.items;
   }
 
-  private async request(path: string): Promise<unknown> {
+  private async request(path: string, caller?: AbortSignal): Promise<unknown> {
     throwIfAborted(this.signal);
     const timed = timeoutSignal(this.timeoutMs);
-    const signal = this.signal ? anySignal([this.signal, timed]) : timed;
+    const signal = this.signal || caller ? anySignal([timed, ...(this.signal ? [this.signal] : []), ...(caller ? [caller] : [])]) : timed;
     try {
       const response = await abortableRequest(() => this.fetcher(`${BASE_URL}${path}`, {
         method: "GET", headers: { Accept: "application/json" }, credentials: "omit", signal, timeoutMs: this.timeoutMs,
@@ -254,6 +255,7 @@ export class ShionlibSourceProvider implements SourceProvider {
       return envelope.data.data;
     } catch (cause) {
       throwIfAborted(this.signal);
+      throwIfAborted(caller);
       if (timed.aborted || isTimeoutError(cause)) throw new Error("Shionlib 目录请求超时，请稍后重试");
       if (cause instanceof Error && cause.message.startsWith("Shionlib ")) throw cause;
       if (cause instanceof SyntaxError) throw new Error("Shionlib 公开接口返回了无效 JSON，请稍后重试");

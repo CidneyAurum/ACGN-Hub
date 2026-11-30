@@ -9,6 +9,7 @@ export interface SourceSearchQuery {
   aliases: string[];
   mediaType: MediaType;
   page?: number;
+  signal?: AbortSignal;
 }
 
 export interface SourceSearchResult {

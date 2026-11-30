@@ -14,6 +14,9 @@ val tauriProperties = Properties().apply {
     }
 }
 
+val compactDebug = providers.gradleProperty("acgnCompactDebug")
+    .map { it.toBooleanStrict() }.getOrElse(false)
+
 android {
     compileSdk = 36
     ndkVersion = System.getenv("NDK_HOME")?.let { File(it, "source.properties") }
@@ -33,9 +36,12 @@ android {
         getByName("debug") {
             manifestPlaceholders["usesCleartextTraffic"] = "true"
             isDebuggable = true
-            isJniDebuggable = true
+            isJniDebuggable = !compactDebug
             isMinifyEnabled = false
-            packaging {                jniLibs.keepDebugSymbols.add("*/arm64-v8a/*.so")
+            if (compactDebug) {
+                ndk.debugSymbolLevel = "FULL"
+            } else packaging {
+                jniLibs.keepDebugSymbols.add("*/arm64-v8a/*.so")
                 jniLibs.keepDebugSymbols.add("*/armeabi-v7a/*.so")
                 jniLibs.keepDebugSymbols.add("*/x86/*.so")
                 jniLibs.keepDebugSymbols.add("*/x86_64/*.so")

@@ -1,4 +1,4 @@
-import { timeoutSignal, disposeAbortSignal } from "@/shared/abort-signals";
+import { anySignal, timeoutSignal, disposeAbortSignal, throwIfAborted } from "@/shared/abort-signals";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import type { FeedProvider, TextFetcher } from "@/application/feed-ports";
 import type { FeedDocument, FeedEnclosure, FeedItem } from "@/domain/feed";
@@ -55,22 +55,23 @@ export class RssAtomProvider implements FeedProvider {
     this.timeoutMs = options.timeoutMs ?? 10_000;
   }
 
-  async read(url: string): Promise<FeedDocument> {
+  async read(url: string, signal?: AbortSignal): Promise<FeedDocument> {
     const feedUrl = validateFeedUrl(url);
     const cacheKey = `feed:${feedUrl}`;
     return this.cache.getOrLoad<FeedDocument>(cacheKey, 2 * 60 * 1000, async () => {
 
-      const xml = await this.request(feedUrl);
+      const xml = await this.request(feedUrl, signal);
       const feed = parseFeedXml(xml, feedUrl);
       return feed;
-    });
+    }, signal);
   }
 
-  private async request(url: string): Promise<string> {
+  private async request(url: string, caller?: AbortSignal): Promise<string> {
     let attempt = 0;
     while (true) {
-      await this.limiter.wait();
-      const signal = timeoutSignal(this.timeoutMs);
+      await this.limiter.wait(caller);
+      const timeout = timeoutSignal(this.timeoutMs);
+      const signal = caller ? anySignal([caller, timeout]) : timeout;
       try {
         const init = {
           method: "GET",
@@ -82,25 +83,23 @@ export class RssAtomProvider implements FeedProvider {
         if (response.status >= 200 && response.status < 300) return await abortableRequest(() => response.text(), init.signal);
         if ((response.status === 429 || response.status >= 500) && attempt < this.maxRetries) {
           attempt += 1;
-          await this.delay(250 * 2 ** (attempt - 1));
+          await abortableRequest(() => this.sleep(250 * 2 ** (attempt - 1)), caller);
           continue;
         }
         throw errorForStatus(response.status);
       } catch (cause) {
+        throwIfAborted(caller);
         if (cause instanceof FeedProviderError) throw cause;
         if (attempt < this.maxRetries) {
           attempt += 1;
-          await this.delay(250 * 2 ** (attempt - 1));
+          await abortableRequest(() => this.sleep(250 * 2 ** (attempt - 1)), caller);
           continue;
         }
         throw feedRequestError(cause);
-      } finally { disposeAbortSignal(signal); }
+      } finally { disposeAbortSignal(signal); disposeAbortSignal(timeout); }
     }
   }
 
-  private async delay(milliseconds: number): Promise<void> {
-    await this.sleep(milliseconds);
-  }
 }
 
 /** Classify transport failures without putting URLs, tokens or raw response text in the UI. */

@@ -9,5 +9,5 @@ export type TextFetcher = (url: string, init?: RequestInit) => Promise<TextRespo
 
 export interface FeedProvider {
   readonly id: string;
-  read(url: string): Promise<FeedDocument>;
+  read(url: string, signal?: AbortSignal): Promise<FeedDocument>;
 }

@@ -7,6 +7,8 @@ import { createSourceProvider } from "@/infrastructure/sources/create-source-pro
 import { sourcePlatformUnavailableReason, sourceSupportsType } from "@/infrastructure/sources/source-catalog";
 import { parsePublicVideoInput } from "@/infrastructure/sources/public-video-source-provider";
 import { rankSourceCandidates, resourceTitleLabels, sourceSearchTerms, seasonNumber } from "@/infrastructure/sources/source-matching";
+import { abortableRequest } from "@/infrastructure/metadata/abortable-request";
+import { throwIfAborted } from "@/shared/abort-signals";
 
 export interface ResourceDiscoveryInput {
   media?: Media;
@@ -15,6 +17,7 @@ export interface ResourceDiscoveryInput {
   mediaType: MediaType;
   sources: SourceConfig[];
   page?: number;
+  signalForSource?: (config: SourceConfig) => AbortSignal | undefined;
   onSourceResult?: (result: SourceSearchProgress) => void;
 }
 
@@ -59,14 +62,18 @@ export async function searchSourceCandidates(input: ResourceDiscoveryInput, fact
   const terms = sourceSearchTerms(input.keyword, aliases);
   let completed = 0;
   const pending = sources.map(async (config) => {
+    const signal = input.signalForSource?.(config);
     try {
+      throwIfAborted(signal);
       const provider = factory(config);
       const query = { keyword: terms[0], aliases: terms.slice(1), mediaType: input.mediaType,
         ...(input.page === undefined ? {} : { page }),
+        ...(signal ? { signal } : {}),
         subjectId: input.media?.externalIds.find((id) => id.provider === "bangumi")?.value,
         episodeCount: expectedEpisodeCount(input.media) };
-      const pageResult = provider.searchPage ? await provider.searchPage(query)
-        : { items: page === 1 ? await provider.search(query) : [], hasMore: false };
+      const pageResult = await abortableRequest(async () => provider.searchPage
+        ? provider.searchPage(query)
+        : { items: page === 1 ? await provider.search(query) : [], hasMore: false }, signal);
       if (provider.searchPage && pageResult.items.length > 100) throw new Error("来源单页超过 100 个作品，请缩小检索词");
       const candidates = pageResult.items;
       const candidateLimit = provider.searchPage ? 100 : input.mediaType === "novel" ? 40 : 12;
@@ -102,27 +109,29 @@ export async function searchSourceCandidates(input: ResourceDiscoveryInput, fact
         const sourceWarnings = item.candidate.raw?.warnings;
         item.warnings = mergeWarnings(item.warnings, sourceWarnings);
       }
-      return { config, provider, hasMore: pageResult.hasMore && !explicitIdentity.length,
+      return { config, provider, signal, hasMore: pageResult.hasMore && !explicitIdentity.length,
         candidates: selected.slice(0, !provider.searchPage && config.type === "rss" ? 40 : candidateLimit).map((item) => ({ ...item, config, provider })) };
-    } catch (cause) { return { config, hasMore: false, message: errorText(cause) }; }
+    } catch (cause) { return { config, signal, hasMore: false, message: errorText(cause) }; }
   });
   const results = await Promise.all(pending.map(async (pendingResult) => {
     const result = await pendingResult;
+    if (result.signal?.aborted) return;
     input.onSourceResult?.({ config: result.config, candidates: result.candidates ?? [],
       ...(typeof result.message === "string" ? { failure: { config: result.config, message: result.message } } : {}),
       page, hasMore: result.hasMore, completed: ++completed, total: sources.length });
     return result;
   }));
+  const finished = results.filter((result) => result !== undefined);
   return {
-    candidates: results.flatMap((result) => result.candidates ?? []),
-    failures: results.flatMap((result) => typeof result.message === "string" ? [{ config: result.config, message: result.message }] : []),
+    candidates: finished.flatMap((result) => result.candidates ?? []),
+    failures: finished.flatMap((result) => typeof result.message === "string" ? [{ config: result.config, message: result.message }] : []),
     searchedSources: sources.length,
   };
 }
 
 /** Metadata details use a bounded best match; direct search exposes all ranked works for confirmation. */
 export async function discoverResources(input: ResourceDiscoveryInput, factory: ProviderFactory = createSourceProvider): Promise<{
-  items: DiscoveredResource[]; failures: SourceFailure[]; searchedSources: number;
+  items: DiscoveredResource[]; failures: SourceFailure[]; searchedSources: number; candidates: SourceCandidate[];
 }> {
   const searched = await searchSourceCandidates(input, factory);
   const groups = new Map<string, SourceCandidate[]>();
@@ -168,7 +177,7 @@ export async function discoverResources(input: ResourceDiscoveryInput, factory: 
     if (seen.has(key)) return false;
     seen.add(key); return true;
   });
-  return { items: unique, failures, searchedSources: searched.searchedSources };
+  return { items: unique, failures, searchedSources: searched.searchedSources, candidates: searched.candidates };
 }
 
 /** A selected source work survives reload without another broad title search. */

@@ -18,6 +18,7 @@ interface CatalogueEntry {
   id: string; page: string; gameId: number; title: string; aliases: string[]; author: string;
   vndbId?: string; fallbackLanguages: string[]; filePattern: RegExp;
   labelArchive?: "zip" | ((uploadId: string, name: string, platforms: string[]) => "zip" | "apk" | undefined);
+  androidUploadId?: string;
   versionFromName?: RegExp; contentNote?: string; htmlGame?: true; shortStory?: true;
 }
 /** Audited, author-owned complete freeware only. This is not a site-wide search.
@@ -54,6 +55,11 @@ const CATALOGUE: readonly CatalogueEntry[] = [
     filePattern: /^The Ice Cream Culprit v1\.4\.13i \((?:Windows & Linux|Mac|Android)\)$/i,
     versionFromName: /\bv(\d+(?:\.\d+){1,3}[a-z]?)\b/i,
     contentNote: "作者标注四个结局、约 5–15 分钟，并声明未使用生成式 AI。" },
+  { id: "nomnomnami/syrup-and-the-ultimate-sweet", page: "https://nomnomnami.itch.io/syrup-and-the-ultimate-sweet", gameId: 41399,
+    title: "Syrup and the Ultimate Sweet", aliases: ["糖浆与终极甜食", "糖漿與終極甜食", "糖浆与终极甜点"],
+    author: "NomnomNami", htmlGame: true, shortStory: true, fallbackLanguages: ["en", "zh-Hans"],
+    filePattern: /^com\.nomnomnami\.syrup-release\.apk$/i, androidUploadId: "18611215",
+    contentNote: "作者免费发行 Android 完整版，Windows、Linux 和 macOS 离线包由原站收费。部分情节含画面震动、闪烁和角色死亡。" },
 ];
 
 interface HtmlNode { tag: string; attributes: Record<string, string>; children: HtmlNode[]; text: string; order?: Array<string | HtmlNode> }
@@ -94,8 +100,9 @@ export class ItchFreewareSourceProvider implements SourceProvider {
     const terms = sourceSearchTerms(query.keyword, query.aliases, 4);
     const entries = explicit ? [explicit] : CATALOGUE.filter((entry) => matchesGalgameTitle(terms,
       [entry.title, ...entry.aliases, ...(entry.vndbId ? [entry.vndbId] : [])]));
-    const results = await Promise.allSettled(entries.map(async (entry) => this.toSearchResult(await this.loadGame(entry))));
+    const results = await Promise.allSettled(entries.map(async (entry) => this.toSearchResult(await this.loadGame(entry, query.signal))));
     throwIfAborted(this.signal);
+    throwIfAborted(query.signal);
     const successes = results.filter((result) => result.status === "fulfilled");
     if (entries.length && !successes.length) throw results.find((result) => result.status === "rejected")!.reason;
     return successes.map((result) => result.value);
@@ -152,8 +159,8 @@ export class ItchFreewareSourceProvider implements SourceProvider {
     catch (cause) { return { ok: false, checkedAt, message: cause instanceof Error ? cause.message : "itch.io 免费精选暂时不可用" }; }
   }
 
-  private async loadGame(entry: CatalogueEntry): Promise<GamePage> {
-    const body = await this.request(entry.page);
+  private async loadGame(entry: CatalogueEntry, signal?: AbortSignal): Promise<GamePage> {
+    const body = await this.request(entry.page, undefined, signal);
     const view = readViewOptions(body, entry.htmlGame === true);
     if (view.game.id !== entry.gameId || view.game.slug !== new URL(entry.page).pathname.slice(1) || view.generate_download_url !== `${entry.page}/download_url`) {
       throw new Error("itch.io 作者页面的作品身份发生变化，请在原站核对");
@@ -196,10 +203,10 @@ export class ItchFreewareSourceProvider implements SourceProvider {
     return { game, uploads, csrf: csrfFrom(download) };
   }
 
-  private async request(url: string, csrf?: string): Promise<string> {
+  private async request(url: string, csrf?: string, caller?: AbortSignal): Promise<string> {
     throwIfAborted(this.signal);
     const timed = timeoutSignal(this.timeoutMs);
-    const signal = this.signal ? anySignal([this.signal, timed]) : timed;
+    const signal = this.signal || caller ? anySignal([timed, ...(this.signal ? [this.signal] : []), ...(caller ? [caller] : [])]) : timed;
     try {
       const response = await abortableRequest(() => this.fetcher(url, {
         method: csrf === undefined ? "GET" : "POST", credentials: "omit", signal,
@@ -214,6 +221,7 @@ export class ItchFreewareSourceProvider implements SourceProvider {
       return body;
     } catch (cause) {
       throwIfAborted(this.signal);
+      throwIfAborted(caller);
       if (timed.aborted) throw new Error("itch.io 免费精选请求超时，请稍后重试");
       if (cause instanceof Error && (cause.message.startsWith("itch.io ") || cause.message.startsWith("作者"))) throw cause;
       throw new Error("itch.io 免费精选暂时无法连接，请检查网络或在原站重试");
@@ -290,6 +298,7 @@ function readUploads(root: HtmlNode, entry: CatalogueEntry): Upload[] {
   const items = new Map<string, Upload>();
   for (const card of all(root).filter((node) => hasClass(node, "upload"))) {
     const nodes = all(card);
+    if (nodes.some((node) => hasClass(node, "min_price") || hasClass(node, "file_price"))) continue;
     const button = nodes.find((node) => node.tag === "a" && hasClass(node, "download_btn") && /^[1-9]\d{0,17}$/.test(node.attributes["data-upload_id"] ?? ""));
     const named = nodes.find((node) => hasClass(node, "name"));
     const name = (named?.attributes.title || (named ? content(named) : "")).trim();
@@ -300,6 +309,7 @@ function readUploads(root: HtmlNode, entry: CatalogueEntry): Upload[] {
       /(?:^|\s)icon-apple(?:\s|$)/.test(classes) ? "mac" : "", /(?:^|\s)icon-android(?:\s|$)/.test(classes) ? "and" : ""].filter(Boolean);
     if (!platforms.length) continue;
     const id = button.attributes["data-upload_id"];
+    if (entry.androidUploadId && (id !== entry.androidUploadId || platforms.join(",") !== "and")) continue;
     const format = name.match(/\.(zip|apk)$/i)?.[1].toLowerCase()
       ?? (typeof entry.labelArchive === "function" ? entry.labelArchive(id, name, platforms) : entry.labelArchive);
     if (!format) continue;

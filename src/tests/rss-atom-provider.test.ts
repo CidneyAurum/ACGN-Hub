@@ -187,7 +187,7 @@ describe("RSS/Atom provider", () => {
     const results = await source.search({ keyword: "进击的巨人", aliases: [], mediaType: "anime" });
     const resources = await source.listResources(results[0].sourceItemId);
 
-    expect(read).toHaveBeenCalledWith("https://share.acgnx.se/rss.xml?keyword=%E8%BF%9B%E5%87%BB%E7%9A%84%E5%B7%A8%E4%BA%BA");
+    expect(read).toHaveBeenCalledWith("https://share.acgnx.se/rss.xml?keyword=%E8%BF%9B%E5%87%BB%E7%9A%84%E5%B7%A8%E4%BA%BA", undefined);
     expect(resources).toHaveLength(1);
     expect(resources[0]).toMatchObject({ protocol: "magnet", targetUrl: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567" });
   });

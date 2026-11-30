@@ -51,6 +51,13 @@ test("stopping a partial source search during a pending work save releases the s
   let releaseSlow!: () => void;
   const slow = new Promise<void>((resolve) => { releaseSlow = resolve; });
   await page.addInitScript(() => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      if (String(input) === "https://selection-fixture.example.test/slow.xml") {
+        init?.signal?.addEventListener("abort", () => document.documentElement.setAttribute("data-test-feed-aborted", "yes"), { once: true });
+      }
+      return originalFetch(input, init);
+    };
     const stamp = "2026-10-30T00:00:00Z";
     localStorage.setItem("acgn-hub.source-configs.v1", JSON.stringify(["fast", "slow"].map((id) => ({
       id: `rss:${id}`, type: "rss", name: id, url: `https://selection-fixture.example.test/${id}.xml`, enabled: true, createdAt: stamp, updatedAt: stamp,
@@ -80,6 +87,7 @@ test("stopping a partial source search during a pending work save releases the s
     await title.click();
     await expect.poll(() => page.evaluate(() => (window as unknown as { sourceSaveStarted: boolean }).sourceSaveStarted)).toBe(true);
     await page.getByRole("button", { name: "停止等待", exact: true }).click();
+    await expect(page.locator("html")).toHaveAttribute("data-test-feed-aborted", "yes");
     await page.evaluate(() => (window as unknown as { finishSourceSave(): void }).finishSourceSave());
     await expect.poll(() => page.evaluate(() => (window as unknown as { sourceSaveReturned: boolean }).sourceSaveReturned)).toBe(true);
     await expect(page).toHaveURL(/#\/resources/);

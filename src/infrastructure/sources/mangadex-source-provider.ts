@@ -1,4 +1,5 @@
-import { timeoutSignal } from "@/shared/abort-signals";
+import { throwIfAborted } from "@/shared/abort-signals";
+import { withRequestTimeout } from "@/infrastructure/metadata/abortable-request";
 import { z } from "zod";
 import type { SourceHealth, SourceProvider, SourceSearchQuery, SourceSearchResult } from "@/application/source-ports";
 import type { DownloadTarget } from "@/domain/download";
@@ -100,7 +101,7 @@ export class MangaDexSourceProvider implements SourceProvider {
     let failure: unknown;
     for (const keyword of queries) {
       let items: Manga[];
-      try { items = await this.searchManga(keyword); succeeded = true; } catch (cause) { failure = cause; continue; }
+      try { items = await this.searchManga(keyword, query.signal); succeeded = true; } catch (cause) { throwIfAborted(query.signal); failure = cause; continue; }
       for (const item of items) {
         if (sourceTitleMatch(preferredTitle(item), queries, titleAliases(item)).score <= 0) continue;
         result.set(item.id, item);
@@ -213,9 +214,9 @@ export class MangaDexSourceProvider implements SourceProvider {
     }
   }
 
-  private async searchManga(keyword: string): Promise<Manga[]> {
+  private async searchManga(keyword: string, signal?: AbortSignal): Promise<Manga[]> {
     const url = this.baseUrl + "/manga?title=" + encodeURIComponent(keyword) + "&limit=24&offset=0&order[relevance]=desc&includes[]=cover_art";
-    const parsed = mangaSearchResponseSchema.safeParse(await this.fetchJson(url));
+    const parsed = mangaSearchResponseSchema.safeParse(await this.fetchJson(url, signal));
     if (!parsed.success || parsed.data.result !== "ok") throw new Error("MangaDex 搜索响应无效");
     return parsed.data.data;
   }
@@ -236,14 +237,16 @@ export class MangaDexSourceProvider implements SourceProvider {
     return [...chapters.values()].sort((left, right) => chapterSortValue(left) - chapterSortValue(right));
   }
 
-  private async fetchJson(url: string): Promise<unknown> {
-    const response = await this.fetcher(url, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      signal: timeoutSignal(this.timeoutMs),
+  private async fetchJson(url: string, caller?: AbortSignal): Promise<unknown> {
+    return withRequestTimeout(this.timeoutMs, caller, async (signal) => {
+      const response = await this.fetcher(url, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal,
+      });
+      if (response.status < 200 || response.status >= 300) throw new Error("MangaDex API HTTP " + response.status);
+      return response.json();
     });
-    if (response.status < 200 || response.status >= 300) throw new Error("MangaDex API HTTP " + response.status);
-    return response.json();
   }
 }
 

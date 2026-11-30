@@ -192,3 +192,19 @@ Project Gutenberg 镜像的繁体 EPUB 3《西遊記》通过匿名完整下载�
 生产适配器通过作者匿名免费流程取得 Windows/Linux 包，文件签发一次，收到 **75,221,006 字节**，ZIP **1,515 项** CRC 和安全路径检查通过。成品 SHA-256 为 `c377d860d0d346c91e403d7b70184a544f2e868100f461c60f15ddd3e2a0c6d6`，耗时约 7.2 秒，仅代表本次网络样本。适配器实际列出 Windows/Linux ZIP、macOS ZIP 和 Android APK，三者都带版本、平台和简体中文文件名。应用不会安装或运行游戏。实测回执在 `.work/goal-20261128/ice-cream-audit-run3/verification.json`，目录与解析回执在 `.work/goal-20261128/ice-cream-real-provider.log`。
 
 本轮续接再次通过生产适配器核对三个平台的语言、版本和扩展名。Android APK 与 macOS ZIP 均返回 `206`，各检查 8 字节文件头，总长分别为 84,473,542 和 69,368,403 字节。原生路由白名单和命令注册已静态复核，30 项来源单测通过。回执为 `.work/continue-20261128/source-review.json`。这次没有重复下载 Windows 完整包，也没有完整下载或运行 Android、macOS 游戏；Node 适配器联网结果与桌面原生 UI 验证分别记载。
+
+## 11-29 简中图文电子书候选
+
+ADLA 团队的《AFTER DEATH, LIFE AGAIN》发行页列出了 EPUB 附件。实际检查简中 ZIP 的完整中央目录，121 项均无 EPUB，Extras 中的文字附件为 RTF。本次仅用 Range 读取 16,285 字节核对目录，归档总长 257,777,902 字节。此候选已排除，后续检索中文插图 EPUB 时可直接跳过。回执位于 `.work/goal-20261129/novel-candidate/verification.json`。[团队发行页](https://discoelysiumzine.itch.io/adla)
+
+## 11-29 免费视觉小说候选
+
+npckc 的《last day of spring》和《spring leaves no flowers》曾独立发行。两部作品的旧作者页本次均返回 HTTP 404。现行合集《A YEAR OF SPRINGS》支持简体中文，检查时为收费发行且社区副本已领完。本次未找到两部作品当前可匿名免费下载的独立完整包。核验结果位于 `.work/goal-20261129/creator-spring/verification.json`。[作者合集发行页](https://npckc.itch.io/a-year-of-springs)
+
+## 11-29 Syrup and the Ultimate Sweet
+
+NomnomNami 的作者页有一个免费 Android 完整包和另售的桌面版及画集。正常匿名获取只列出 `com.nomnomnami.syrup-release.apk`，上传号 `18611215`。作者页标注剧本和美术由 NomnomNami 创作、简体中文由 Yuriatelier 翻译。应用仅收录该上传号、精确文件名和 Android 单平台标记都相符的 APK，并过滤明确标价的条目。可搜原名或「糖浆与终极甜点」。[作者发行页](https://nomnomnami.itch.io/syrup-and-the-ultimate-sweet)
+
+普通匿名流程完整获取 109,593,103 字节，APK 版本为 `3.1.0`，包名 `com.nomnomnami.syrup`。808 个归档项 CRC 和 APK v1/v2 签名核验通过。正文含完整 Ren'Py 脚本、简体中文剧情和界面资源。SHA-256 为 `949d749f48ade2d3cab8f9b7ef8e689bef1c25a3ac3a4245dbced8669b0c8518`。当前作者文件行没有版本文字，因此下载中心文件名保留语言和平台，实测版本记录在核验回执。实物与生产适配器联网回执位于本机 `.work/goal-20261129/syrup/`。
+
+Android 15 x86_64 模拟器使用本轮覆盖安装的调试包，在「找资源」中搜索 `Syrup`、打开作品详情并点击唯一 Android 项。原生下载完成 109,593,103 字节，设备内成品 SHA-256 与独立样本一致。原生任务保存作品和上传号，应用记录中的来源链接为作者页的稳定标识。测试范围为获取和核验 APK，结束于下载中心。设备记录位于本机 `.work/goal-20261129/syrup-device/transfer-verification.json`。

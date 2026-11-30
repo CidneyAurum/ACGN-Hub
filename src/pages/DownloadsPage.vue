@@ -142,6 +142,7 @@ function stateLabel(task: DownloadTask): string {
     if (task.errorCode === "ENGINE_STATUS_UNAVAILABLE") return "状态待刷新";
   }
   if (task.state === "downloading" || task.state === "queued") {
+    if (waitingForRetry(task)) return "等待自动重试";
     if (task.error?.includes("正在恢复")) return "正在恢复任务";
     if (task.error) return "引擎状态异常";
     switch (task.stage) {
@@ -167,6 +168,18 @@ function statusUnavailable(task: DownloadTask): boolean {
   return ["ENGINE_UNREACHABLE", "ENGINE_STATUS_UNAVAILABLE"].includes(task.errorCode ?? "");
 }
 
+function waitingForRetry(task: DownloadTask): boolean {
+  return task.state === "downloading" && task.stage === "retry_wait" && !statusUnavailable(task);
+}
+
+function httpFailureHint(task: DownloadTask): string {
+  if (!android || task.engineId !== "mobile_http" || task.protocol !== "http" || task.state !== "failed" || statusUnavailable(task)) return "";
+  const status = task.error?.match(/^下载来源返回 HTTP (429|503)(?:\s|$)/)?.[1];
+  if (status === "503") return "文件服务器暂时不可用（HTTP 503）。可以稍后点击“重试”，或在上方添加其它可用的文件直链。";
+  if (status === "429") return "文件服务器限制了请求频率（HTTP 429）。请等待来源允许后再点“重试”，避免连续点击；也可在上方添加其它可用的文件直链。";
+  return "";
+}
+
 function peerCount(task: DownloadTask): number | undefined {
   return task.peers ?? task.connections;
 }
@@ -174,6 +187,7 @@ function peerCount(task: DownloadTask): number | undefined {
 function phaseDetail(task: DownloadTask): string {
   if (statusUnavailable(task)) return "当前无法确认引擎状态，保留上次收到的进度；可以刷新状态或到设置中检查连接。";
   if (["paused", "completed", "failed", "cancelled"].includes(task.state)) return "";
+  if (waitingForRetry(task)) return task.error || "来源暂时不可用，正在等待自动重试。";
   if (task.stage === "fetching_torrent") return "正在取得种子描述文件，之后才会下载其中的视频或其它内容。";
   if (task.stage === "fetching_metadata") return "正在向节点获取文件信息，暂时无法计算正片进度。";
   if (task.stage === "queued_engine") return "任务已交给引擎，正在等待可用下载名额。";
@@ -485,9 +499,10 @@ function rebuildLocalRecords(): void {
             <span v-if="task.protocol === 'http' && task.connections !== undefined">连接：{{ task.connections }}</span>
             <span v-if="task.sourceName">来源：{{ task.sourceName }}</span>
             <span v-if="task.errorCode && !['0', 'USER_CANCELLED'].includes(task.errorCode)" class="error-text">错误码：{{ task.errorCode }}</span>
-            <span v-if="task.error" class="error-text">{{ task.error }}</span>
+            <span v-if="task.error && !waitingForRetry(task)" class="error-text">{{ task.error }}</span>
           </div>
           <p v-if="phaseDetail(task)" class="hint task-phase-detail">{{ phaseDetail(task) }}</p>
+          <p v-if="httpFailureHint(task)" class="hint task-http-guidance">{{ httpFailureHint(task) }}</p>
           <p v-if="pendingTaskActions.has(task.id)" class="hint" role="status">正在处理任务操作…</p>
           <p v-if="store.namingBusy.has(task.id)" class="hint" role="status">正在保存成品名称，下载文件不会重新下载…</p>
           <p v-if="task.naming?.message" class="hint" :class="{ 'error-text': task.naming.status === 'failed' }">{{ task.naming.status === 'failed' ? '成品命名未完成：' : '' }}{{ task.naming.message }}</p>

@@ -23,7 +23,7 @@ export interface SourceUsage {
 
 const capabilities: Record<string, SourceCapability> = {
   letmoe: { label: "LetMoe 一起萌", supportedTypes: ["visual_novel"], mode: "direct", setup: "none", requiresDesktop: true, description: "按准确作品查看完整游戏、补丁、语言及平台。公开托管文件可在应用内下载；网盘版本打开原站资源页，机翻和原文版本分别注明。只在开始下载时向原站请求文件链接，检索和连接检查不触发下载计数。" },
-  itch_freeware: { label: "itch.io 官方免费精选", supportedTypes: ["visual_novel"], mode: "direct", setup: "none", requiresDesktop: true, description: "精选作者官网免费完整视觉小说，包括简体中文《The Ice Cream Culprit》、Cyber Obsession、蝴蝶汤、one night, hot springs、missed messages. 和 Mistbound，提供来源标明的语言、平台和版本；按官网实际文件下载。精选清单不等于全站搜索，付费附件和画集不混入游戏本体。中文支持依作者标注，下载后按平台自行安装或解压。" },
+  itch_freeware: { label: "itch.io 官方免费精选", supportedTypes: ["visual_novel"], mode: "direct", setup: "none", requiresDesktop: false, description: "搜索精选作者的免费完整版，按原站标注筛选语言、平台和版本。《Syrup and the Ultimate Sweet》免费文件为简体中文 Android APK。下载后可按文件所标平台自行安装或解压。" },
   wenku8_epub: { label: "Wenku8 EPUB", supportedTypes: ["novel"], mode: "direct", setup: "none", requiresDesktop: true, description: "按书名或作者检索中文轻小说，分卷下载保留正文和插图的 EPUB，可在应用内阅读。目录来自社区公开归档，版权下架和未生成的作品会明确标记；收录和更新以来源为准。下载需能访问 GitHub。" },
   author_novel: { label: "作者授权小说", supportedTypes: ["novel"], mode: "direct", setup: "none", requiresDesktop: false, description: "按书名或作者检索，当前收录《空間魔導書與少年魔法師》一部。作者睡半夜怎麼三更以 CC BY 4.0 发布，繁体中文完整 TXT，无插图。" },
   shinnku: { label: "真红小站", supportedTypes: ["visual_novel"], mode: "direct", setup: "none", requiresDesktop: true, description: "检索中文目录与原文合集，中文 Windows 版优先；原文语言按文件注明，游戏本体与补丁分别标注。文件交给内置下载器，容量与分卷以原站列表为准，下载后需要自行解压。" },

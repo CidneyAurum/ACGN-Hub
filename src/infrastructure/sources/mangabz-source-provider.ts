@@ -1,4 +1,5 @@
-import { timeoutSignal } from "@/shared/abort-signals";
+import { throwIfAborted } from "@/shared/abort-signals";
+import { withRequestTimeout } from "@/infrastructure/metadata/abortable-request";
 import { XMLParser } from "fast-xml-parser";
 import type { TextFetcher } from "@/application/feed-ports";
 import type { SourceHealth, SourceProvider, SourceSearchQuery, SourceSearchResult } from "@/application/source-ports";
@@ -65,7 +66,7 @@ export class MangabzSourceProvider implements SourceProvider {
         const url = new URL("/search", ORIGIN);
         url.searchParams.set("title", term);
         url.searchParams.set("page", String(Math.min(20, Math.max(1, Math.trunc(query.page || 1)))));
-        const document = parseHtml(await this.request(url.href));
+        const document = parseHtml(await this.request(url.href, undefined, query.signal));
         succeeded = true;
         const list = find(document, (node) => hasClass(node, "mh-list"));
         for (const item of list?.children ?? []) {
@@ -84,7 +85,7 @@ export class MangabzSourceProvider implements SourceProvider {
           matches.set(id, manga);
           this.mangas.set(id, manga);
         }
-      } catch (cause) { failure = cause; }
+      } catch (cause) { throwIfAborted(query.signal); failure = cause; }
       if ([...matches.values()].some((item) => sourceTitleMatch(item.title, terms).score >= 100)) break;
     }
     if (!succeeded && failure) throw failure;
@@ -190,16 +191,18 @@ export class MangabzSourceProvider implements SourceProvider {
     return entry;
   }
 
-  private async request(url: string, referer = ORIGIN + "/"): Promise<string> {
-    await this.limiter.wait();
-    const response = await this.fetcher(url, { method: "GET", headers: { Accept: "text/html,application/javascript;q=0.9,*/*;q=0.5", Referer: referer, "User-Agent": AGENT }, signal: timeoutSignal(this.timeoutMs) });
-    if (response.status < 200 || response.status >= 300) throw new Error(`MangaBZ HTTP ${response.status}，请稍后重试或在原站确认访问状态`);
-    const body = await response.text();
-    if (body.length > 4_000_000) throw new Error("MangaBZ 响应过大，已停止解析");
-    if (/<(?:title|h1)[^>]*>[^<]*(?:Just a moment|Access Denied|Forbidden|人机验证|人機驗證|验证码|驗證碼)/iu.test(body) || /class\s*=\s*["'][^"']*captcha-container/iu.test(body)) {
-      throw new Error("MangaBZ 要求人机验证或限制访问，请在原站处理后重试；应用不会绕过验证");
-    }
-    return body;
+  private async request(url: string, referer = ORIGIN + "/", caller?: AbortSignal): Promise<string> {
+    await this.limiter.wait(caller);
+    return withRequestTimeout(this.timeoutMs, caller, async (signal) => {
+      const response = await this.fetcher(url, { method: "GET", headers: { Accept: "text/html,application/javascript;q=0.9,*/*;q=0.5", Referer: referer, "User-Agent": AGENT }, signal });
+      if (response.status < 200 || response.status >= 300) throw new Error(`MangaBZ HTTP ${response.status}，请稍后重试或在原站确认访问状态`);
+      const body = await response.text();
+      if (body.length > 4_000_000) throw new Error("MangaBZ 响应过大，已停止解析");
+      if (/<(?:title|h1)[^>]*>[^<]*(?:Just a moment|Access Denied|Forbidden|人机验证|人機驗證|验证码|驗證碼)/iu.test(body) || /class\s*=\s*["'][^"']*captcha-container/iu.test(body)) {
+        throw new Error("MangaBZ 要求人机验证或限制访问，请在原站处理后重试；应用不会绕过验证");
+      }
+      return body;
+    });
   }
 }
 

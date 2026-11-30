@@ -51,7 +51,7 @@ export function isDownloadTask(value: unknown): value is DownloadTask {
     [item.totalBytes, item.completedBytes, item.speedBytesPerSecond].every((size) => typeof size === "number" && Number.isFinite(size) && size >= 0) &&
     [item.connections, item.seeders].every((count) => count === undefined || (typeof count === "number" && Number.isFinite(count) && count >= 0)) &&
     [item.peers, item.verifiedBytes].every((count) => count === undefined || (typeof count === "number" && Number.isSafeInteger(count) && count >= 0)) &&
-    (item.stage === undefined || ["queued_engine", "fetching_torrent", "fetching_metadata", "connecting", "downloading", "checking", "completed"].includes(item.stage)) &&
+    (item.stage === undefined || ["queued_engine", "fetching_torrent", "fetching_metadata", "connecting", "retry_wait", "downloading", "checking", "completed"].includes(item.stage)) &&
     (item.infoHash === undefined || (typeof item.infoHash === "string" && /^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(item.infoHash))) &&
     (item.verifyIntegrityPending === undefined || typeof item.verifyIntegrityPending === "boolean") &&
     (item.freshOutputRequired === undefined || typeof item.freshOutputRequired === "boolean") &&

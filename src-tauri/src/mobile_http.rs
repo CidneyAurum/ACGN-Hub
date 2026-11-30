@@ -85,6 +85,8 @@ struct Record {
     effective_object_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effective_url_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    r2_object_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     replacement_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +121,36 @@ fn effective_url_sha256(url: &reqwest::Url) -> String {
     let mut url = url.clone();
     url.set_fragment(None);
     format!("{:x}", Sha256::digest(url.as_str().as_bytes()))
+}
+
+// R2 SigV4 URLs can renew their credentials for the same object. Preserve
+// the path and every other raw query field, including version selectors.
+fn r2_object_sha256(url: &reqwest::Url) -> Option<String> {
+    if url.scheme() != "https" || !url.host_str()?.ends_with(".r2.cloudflarestorage.com") {
+        return None;
+    }
+    let query = url.query()?;
+    if !query.split('&').any(|field| field == "X-Amz-Algorithm=AWS4-HMAC-SHA256")
+        || !query.split('&').any(|field| field.starts_with("X-Amz-Signature="))
+    {
+        return None;
+    }
+    let content_fields: Vec<_> = query.split('&').filter(|field| {
+        let name = field.split('=').next().unwrap_or("");
+        !matches!(name, "X-Amz-Credential" | "X-Amz-Date" | "X-Amz-Expires" | "X-Amz-Security-Token" | "X-Amz-Signature")
+    }).collect();
+    let mut identity = url.clone();
+    identity.set_query(Some(&content_fields.join("&")));
+    Some(effective_url_sha256(&identity))
+}
+
+fn same_resume_object(record: &Record, actual: &reqwest::Url) -> bool {
+    if record.effective_url_sha256.as_deref() == Some(effective_url_sha256(actual).as_str()) {
+        return true;
+    }
+    record.replacement_pending && record.r2_object_sha256.as_ref().is_some_and(|expected| {
+        r2_object_sha256(actual).as_ref() == Some(expected)
+    })
 }
 
 fn strong_etag(value: Option<&str>) -> Option<&str> {
@@ -708,6 +740,7 @@ async fn transfer_with_retries(task: &Task, base_delay: Duration) -> Result<(), 
                 message,
                 retry_after,
             }) if attempt < AUTO_RETRIES => {
+                let delay = retry_after.max(base_delay * (1 << attempt));
                 {
                     let mut record = task.record.lock().map_err(|_| "下载任务不可用")?;
                     if task.control.load(Ordering::Acquire) != 0 {
@@ -723,21 +756,26 @@ async fn transfer_with_retries(task: &Task, base_delay: Duration) -> Result<(), 
                             "{message}；无法核实断点，已保留已下载内容，请手动重试"
                         ));
                     }
-                    record.status.stage = "connecting".into();
+                    record.status.stage = "retry_wait".into();
                     record.status.speed_bytes_per_second = 0;
                     record.status.connections = 0;
                     record.status.error = Some(format!(
-                        "连接不稳定，正在重试（{}/{AUTO_RETRIES}）",
-                        attempt + 1
+                        "{message}。本轮等待 {} 秒后自动重试（{}/{AUTO_RETRIES}）",
+                        delay.as_secs(), attempt + 1
                     ));
                 }
-                let delay = retry_after.max(base_delay * (1 << attempt));
                 if until_stopped(task, tokio::time::sleep(delay))
                     .await
                     .is_none()
                 {
                     return Ok(());
                 }
+                let mut record = task.record.lock().map_err(|_| "下载任务不可用")?;
+                if task.control.load(Ordering::Acquire) != 0 {
+                    return Ok(());
+                }
+                record.status.stage = "connecting".into();
+                record.status.error = None;
             }
             Err(failure) => return Err(failure.message()),
         }
@@ -789,7 +827,10 @@ async fn transfer_once(task: &Task, preserve_partial: bool) -> Result<(), Transf
     } else {
         strong.or(record.last_modified.as_deref())
     };
-    if validator.is_none() {
+    // Old records without a complete effective-URL identity cannot prove that
+    // two query-selected resources share an object, even with the same ETag.
+    // Keep their bytes until a validated full response is ready to replace them.
+    if validator.is_none() || record.effective_url_sha256.is_none() {
         offset = 0;
     }
     let mut full_retry = offset == 0 && (record.replacement_pending || partial_bytes > 0);
@@ -833,7 +874,12 @@ async fn transfer_once(task: &Task, preserve_partial: bool) -> Result<(), Transf
                     && record
                         .effective_object_url
                         .as_ref()
-                        .is_some_and(|path| *path != object_url(response.url()))))
+                        .is_some_and(|path| *path != object_url(response.url())))
+                || (response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                    && !record.replacement_pending
+                    && record.effective_url_sha256.as_deref().is_some_and(|previous| {
+                        previous != effective_url_sha256(response.url()).as_str()
+                    })))
         {
             // An obsolete offset (for example, an upstream file that shrank)
             // must not cause every retry to repeat the same failing Range.
@@ -979,6 +1025,7 @@ async fn transfer_once(task: &Task, preserve_partial: bool) -> Result<(), Transf
             restarting.last_modified = None;
             restarting.effective_object_url = None;
             restarting.effective_url_sha256 = None;
+            restarting.r2_object_sha256 = None;
             persist(&task.root, &restarting)?;
             *current = restarting;
             file.set_len(0)
@@ -998,6 +1045,7 @@ async fn transfer_once(task: &Task, preserve_partial: bool) -> Result<(), Transf
             .map(str::to_string);
         receiving.effective_object_url = Some(object_url(response.url()));
         receiving.effective_url_sha256 = Some(effective_url_sha256(response.url()));
+        receiving.r2_object_sha256 = r2_object_sha256(response.url());
         receiving.replacement_pending = false;
         receiving.status.total_bytes = total;
         receiving.status.completed_bytes = offset;
@@ -1120,6 +1168,7 @@ fn parse_range(value: &str) -> Result<(u64, u64, u64), String> {
 fn matches_replacement(record: &Record, response: &reqwest::Response, offset: u64) -> bool {
     response.status() == reqwest::StatusCode::PARTIAL_CONTENT
         && record.effective_object_url.as_deref() == Some(object_url(response.url()).as_str())
+        && same_resume_object(record, response.url())
         && strong_etag(record.etag.as_deref()).is_some_and(|etag| {
             response
                 .headers()
@@ -1193,6 +1242,7 @@ pub fn mobile_http_start(
         last_modified: None,
         effective_object_url: None,
         effective_url_sha256: None,
+        r2_object_sha256: None,
         replacement_pending: false,
         publication_identity: None,
         status: Status {
@@ -1331,6 +1381,7 @@ mod tests {
                 last_modified: None,
                 effective_object_url: None,
                 effective_url_sha256: None,
+                r2_object_sha256: None,
                 replacement_pending: false,
                 publication_identity: None,
                 status: Status {
@@ -1516,11 +1567,19 @@ mod tests {
         (format!("http://{address}/archive.zip"), worker)
     }
 
+    fn seed_ordinary_range_identity(task: &Task) {
+        let mut record = task.record.lock().unwrap();
+        let url = reqwest::Url::parse(&record.url).unwrap();
+        record.etag = Some("\"fixture-v1\"".into());
+        record.effective_object_url = Some(object_url(&url));
+        record.effective_url_sha256 = Some(effective_url_sha256(&url));
+    }
+
     #[tokio::test]
     async fn range_body_cannot_exceed_the_declared_range_even_when_total_size_matches() {
         let (url, server) = raw_http_server(b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/zip\r\nContent-Range: bytes 4-5/8\r\nContent-Length: 4\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\n5678");
         let task = fixture(url, 0);
-        task.record.lock().unwrap().etag = Some("\"fixture-v1\"".into());
+        seed_ordinary_range_identity(&task);
         let partial = partial_path(&task.root, &"a".repeat(64));
         fs::write(&partial, b"1234").unwrap();
         assert!(
@@ -1537,7 +1596,7 @@ mod tests {
     async fn resumed_response_with_changed_validator_does_not_mix_file_versions() {
         let (url, server) = raw_http_server(b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/zip\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nETag: \"fixture-v2\"\r\nConnection: close\r\n\r\nBBBB");
         let task = fixture(url, 0);
-        task.record.lock().unwrap().etag = Some("\"fixture-v1\"".into());
+        seed_ordinary_range_identity(&task);
         let partial = partial_path(&task.root, &"a".repeat(64));
         fs::write(&partial, b"AAAA").unwrap();
         assert!(
@@ -1558,7 +1617,7 @@ mod tests {
     async fn range_body_without_content_length_still_cannot_overrun_content_range() {
         let (url, server) = raw_http_server(b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/zip\r\nContent-Range: bytes 4-5/8\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\n5678");
         let task = fixture(url, 0);
-        task.record.lock().unwrap().etag = Some("\"fixture-v1\"".into());
+        seed_ordinary_range_identity(&task);
         let part = partial_path(&task.root, &"a".repeat(64));
         fs::write(&part, b"1234").unwrap();
         assert!(transfer(&task).await.is_err());
@@ -1576,7 +1635,7 @@ mod tests {
         ] {
             let (url, server) = raw_http_server(response);
             let task = fixture(url, 0);
-            task.record.lock().unwrap().etag = Some("\"fixture-v1\"".into());
+            seed_ordinary_range_identity(&task);
             fs::write(partial_path(&task.root, &"a".repeat(64)), b"1234").unwrap();
             transfer(&task).await.unwrap();
             assert_eq!(snapshot(&task).unwrap().state, "completed");
@@ -1656,8 +1715,7 @@ mod tests {
             let mut record = task.record.lock().unwrap();
             record.etag = Some("\"fixture-v1\"".into());
             record.last_modified = Some("Wed, 21 Oct 2015 07:28:00 GMT".into());
-            let mut previous_url = reqwest::Url::parse(&url).unwrap();
-            previous_url.set_query(Some("signature=old-secret"));
+            let previous_url = reqwest::Url::parse(&url).unwrap();
             record.effective_object_url = Some(object_url(&previous_url));
             record.effective_url_sha256 = Some(effective_url_sha256(&previous_url));
             record.replacement_pending = true;
@@ -1840,16 +1898,17 @@ mod tests {
                 }
             });
             tokio::time::timeout(Duration::from_secs(3), async {
-                while !snapshot(&task)
-                    .unwrap()
-                    .error
-                    .is_some_and(|error| error.contains("正在重试"))
-                {
+                while snapshot(&task).unwrap().stage != "retry_wait" {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await
             .unwrap();
+            let waiting = snapshot(&task).unwrap();
+            assert_eq!(waiting.state, "downloading");
+            assert_eq!(waiting.speed_bytes_per_second, 0);
+            let message = waiting.error.unwrap();
+            assert!(message.contains("HTTP 503") && message.contains("10 秒") && message.contains("1/2"));
             let status =
                 tokio::time::timeout(Duration::from_secs(1), stop_task(task.clone(), cancel))
                     .await
@@ -1865,7 +1924,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refreshed_query_resumes_only_the_same_strongly_identified_object() {
+    async fn refreshed_link_cannot_join_different_query_selected_files() {
+        let (url, requests, server) = replacement_server(vec![
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\nEFGH".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nABCDEFGH".to_vec(),
+        ]);
+        let task = pending_replacement(url.replace("signature=refreshed-secret", "file=B"));
+        {
+            let mut record = task.record.lock().unwrap();
+            let mut previous = reqwest::Url::parse(&record.url).unwrap();
+            previous.set_query(Some("file=A"));
+            record.effective_url_sha256 = Some(effective_url_sha256(&previous));
+        }
+        transfer(&task).await.unwrap();
+        assert_eq!(fs::read(task.root.join("Incoming/archive.zip")).unwrap(), b"ABCDEFGH");
+        server.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(requests[0].to_ascii_lowercase().contains("\r\nrange: bytes=4-"));
+        assert!(!requests[1].to_ascii_lowercase().contains("\r\nrange:"));
+        fs::remove_dir_all(&task.root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refreshed_link_resumes_when_final_url_and_validator_match() {
         let (url, requests, server) = replacement_server(vec![
             b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/zip\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\n5678".to_vec(),
         ]);
@@ -1972,7 +2053,7 @@ mod tests {
 
     #[tokio::test]
     async fn refreshed_legacy_or_weak_identity_restarts_instead_of_sending_a_range() {
-        for case in ["legacy", "weak-etag", "no-etag", "unknown-total"] {
+        for case in ["legacy", "missing-url-hash", "weak-etag", "no-etag", "unknown-total"] {
             let (url, requests, server) = replacement_server(vec![
                 b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"fixture-v2\"\r\nConnection: close\r\n\r\nABCDEFGH".to_vec(),
             ]);
@@ -1981,6 +2062,7 @@ mod tests {
                 let mut record = task.record.lock().unwrap();
                 match case {
                     "legacy" => record.effective_object_url = None,
+                    "missing-url-hash" => record.effective_url_sha256 = None,
                     "weak-etag" => record.etag = Some("W/\"fixture-v1\"".into()),
                     "no-etag" => record.etag = None,
                     "unknown-total" => record.status.total_bytes = 0,
@@ -2091,6 +2173,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_manual_resume_restarts_when_only_the_final_query_changes() {
+        let (url, requests, server) = replacement_server(vec![
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\nEFGH".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\nABCDEFGH".to_vec(),
+        ]);
+        let task = pending_replacement(url.clone());
+        {
+            let mut record = task.record.lock().unwrap();
+            record.replacement_pending = false;
+            let mut previous = reqwest::Url::parse(&url).unwrap();
+            previous.set_query(Some("object=previous-secret"));
+            record.effective_object_url = Some(object_url(&previous));
+            record.effective_url_sha256 = Some(effective_url_sha256(&previous));
+        }
+        transfer(&task).await.unwrap();
+        assert_eq!(
+            fs::read(task.root.join("Incoming/archive.zip")).unwrap(),
+            b"ABCDEFGH",
+            "manual resume combined two query-selected objects with the same ETag and length"
+        );
+        server.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].to_ascii_lowercase().contains("\r\nrange: bytes=4-\r\n"));
+        assert!(!requests[1].to_ascii_lowercase().contains("\r\nrange:"));
+        fs::remove_dir_all(&task.root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ordinary_manual_query_restart_failure_preserves_original_bytes_and_identity() {
+        for response in [
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+            b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+        ] {
+            let (url, requests, server) = replacement_server(vec![
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\nEFGH".to_vec(),
+                response.to_vec(),
+            ]);
+            let task = pending_replacement(url.clone());
+            {
+                let mut record = task.record.lock().unwrap();
+                record.replacement_pending = false;
+                let mut previous = reqwest::Url::parse(&url).unwrap();
+                previous.set_query(Some("object=previous-secret"));
+                record.effective_object_url = Some(object_url(&previous));
+                record.effective_url_sha256 = Some(effective_url_sha256(&previous));
+            }
+            let before = serde_json::to_value(task.record.lock().unwrap().clone()).unwrap();
+            assert!(transfer(&task).await.is_err());
+            server.join().unwrap();
+            assert_eq!(fs::read(partial_path(&task.root, &"a".repeat(64))).unwrap(), b"1234");
+            assert!(!task.root.join("Incoming/archive.zip").exists());
+            assert_eq!(serde_json::to_value(task.record.lock().unwrap().clone()).unwrap(), before);
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].to_ascii_lowercase().contains("\r\nrange: bytes=4-\r\n"));
+            assert!(!requests[1].to_ascii_lowercase().contains("\r\nrange:"));
+            fs::remove_dir_all(&task.root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_manual_matching_complete_url_keeps_its_range() {
+        let (url, requests, server) = replacement_server(vec![
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\n5678".to_vec(),
+        ]);
+        let task = pending_replacement(url.clone());
+        {
+            let mut record = task.record.lock().unwrap();
+            record.replacement_pending = false;
+            record.effective_url_sha256 = Some(effective_url_sha256(&reqwest::Url::parse(&url).unwrap()));
+        }
+        transfer(&task).await.unwrap();
+        server.join().unwrap();
+        assert_eq!(fs::read(task.root.join("Incoming/archive.zip")).unwrap(), b"12345678");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].to_ascii_lowercase().contains("\r\nrange: bytes=4-\r\n"));
+        fs::remove_dir_all(&task.root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ordinary_manual_legacy_identity_fetches_a_complete_file_without_ranging() {
+        for success in [false, true] {
+            let response = if success {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\nABCDEFGH".as_slice()
+            } else {
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
+            };
+            let (url, requests, server) = replacement_server(vec![response.to_vec()]);
+            let task = pending_replacement(url);
+            {
+                let mut record = task.record.lock().unwrap();
+                record.replacement_pending = false;
+                record.effective_url_sha256 = None;
+            }
+            let result = transfer(&task).await;
+            server.join().unwrap();
+            if success {
+                result.unwrap();
+                assert_eq!(fs::read(task.root.join("Incoming/archive.zip")).unwrap(), b"ABCDEFGH");
+            } else {
+                assert!(result.unwrap_err().contains("503"));
+                assert_eq!(fs::read(partial_path(&task.root, &"a".repeat(64))).unwrap(), b"1234");
+                assert!(!task.root.join("Incoming/archive.zip").exists());
+            }
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(!requests[0].to_ascii_lowercase().contains("\r\nrange:"));
+            fs::remove_dir_all(&task.root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_manual_stopped_transfer_does_not_issue_a_request_or_touch_the_partial() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let task = pending_replacement(format!("http://{}/archive.zip", listener.local_addr().unwrap()));
+        task.record.lock().unwrap().replacement_pending = false;
+        task.control.store(1, Ordering::Release);
+        transfer(&task).await.unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(fs::read(partial_path(&task.root, &"a".repeat(64))).unwrap(), b"1234");
+        assert!(!task.root.join("Incoming/archive.zip").exists());
+        fs::remove_dir_all(&task.root).unwrap();
+    }
+
+    #[tokio::test]
     async fn ordinary_resume_does_not_join_two_objects_with_the_same_etag() {
         let (url, requests, server) = replacement_server(vec![
             b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nETag: \"fixture-v1\"\r\nConnection: close\r\n\r\nEFGH".to_vec(),
@@ -2180,6 +2392,7 @@ mod tests {
                 }
             });
             let task = fixture(url, 0);
+            seed_ordinary_range_identity(&task);
             {
                 let mut record = task.record.lock().unwrap();
                 record.etag = Some("\"fixture-v1\"".into());
@@ -2491,6 +2704,30 @@ mod tests {
             assert_eq!(fs::read(&part).unwrap(), b"partial");
             fs::remove_dir_all(&task.root).unwrap();
         }
+    }
+
+    #[test]
+    fn renewed_r2_credentials_preserve_only_the_same_object_and_query() {
+        let url = reqwest::Url::parse("https://bucket.account.r2.cloudflarestorage.com/file?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=old&versionId=A%26B&X-Amz-Signature=first").unwrap();
+        let task = fixture(url.to_string(), 0);
+        let mut record = task.record.lock().unwrap();
+        record.effective_url_sha256 = Some(effective_url_sha256(&url));
+        record.r2_object_sha256 = r2_object_sha256(&url);
+        assert!(record.r2_object_sha256.is_some());
+        let renewed = reqwest::Url::parse(&url.as_str().replace("=old", "=new").replace("=first", "=second")).unwrap();
+        assert!(!same_resume_object(&record, &renewed));
+        record.replacement_pending = true;
+        assert!(same_resume_object(&record, &renewed));
+        for (from, to) in [("A%26B", "A&B"), ("versionId=A%26B", "versionId=B"), ("/file?", "/other?"), ("bucket.account", "other.account")] {
+            let different = reqwest::Url::parse(&renewed.as_str().replace(from, to)).unwrap();
+            assert!(!same_resume_object(&record, &different));
+        }
+        record.r2_object_sha256 = None;
+        assert!(!same_resume_object(&record, &renewed));
+        assert!(same_resume_object(&record, &url));
+        assert!(r2_object_sha256(&reqwest::Url::parse("https://example.org/file?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=new").unwrap()).is_none());
+        drop(record);
+        fs::remove_dir_all(&task.root).unwrap();
     }
 
     #[test]

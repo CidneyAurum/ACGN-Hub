@@ -13,6 +13,7 @@ import type { Media } from "@/domain/media";
 import { getMediaRating } from "@/domain/media-rating";
 import type { VndbDiscoveryResult, VndbDiscoverySort } from "@/infrastructure/metadata/vndb-provider";
 import { useSearchSessionStore } from "@/stores/search-session";
+import { useMediaTitlesStore } from "@/stores/media-titles";
 
 const props = defineProps<{
   sort: VndbDiscoverySort;
@@ -22,6 +23,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ "toggle-save": [media: Media]; "change-sort": [sort: VndbDiscoverySort] }>();
 const session = useSearchSessionStore();
+const titles = useMediaTitlesStore();
 const items = ref<Media[]>([]);
 const result = ref<VndbDiscoveryResult>();
 const loading = ref(false);
@@ -99,8 +101,8 @@ function rating(media: Media): string { const score = getMediaRating(media); ret
     <section class="gal-intro"><div><p class="gal-kicker">A STORY ONLY YOU CAN CHOOSE</p><h2>下一次相遇，从选择开始。</h2><p>从中文可用的经典到近两年新作，挑一段想亲自走过的故事。</p></div><div class="gal-intro-actions"><RouterLink :to="{ path: '/search', query: { type: 'visual_novel' } }">搜索作品 <AppIcon name="search" :size="15" /></RouterLink><RouterLink :to="{ path: '/resources', query: { type: 'visual_novel' } }">寻找资源 <AppIcon name="arrow" :size="15" /></RouterLink></div></section>
     <section v-if="featured" class="gal-spotlight" aria-label="Galgame 精选">
       <div class="gal-backdrop" aria-hidden="true"><MediaPoster :src="featured.coverUrl" alt="" loading="eager" /></div>
-      <div class="gal-feature-copy"><p class="gal-kicker">{{ sortName }} · VNDB</p><h2>{{ featured.title }}</h2><p v-if="featured.originalTitle && featured.originalTitle !== featured.title" class="gal-original">{{ featured.originalTitle }}</p><div class="gal-feature-meta"><strong>★ {{ rating(featured) }}</strong><span>{{ featured.releaseYear || '年份待定' }}</span><span>视觉小说</span></div><p class="gal-description">{{ featured.description?.replace(/\s+/g, ' ').trim() || '打开作品详情，了解故事、开发团队与登场人物，再选择适合自己的版本。' }}</p><div class="gal-feature-actions"><RouterLink class="gal-primary" :to="'/media/' + encodeURIComponent(featured.id)" @click="remember(featured)">探索这部作品 <AppIcon name="arrow" :size="16" /></RouterLink><button type="button" class="gal-secondary" :disabled="saving.has(featured.id)" @click="emit('toggle-save', featured)">{{ saving.has(featured.id) ? '保存中…' : isSaved(featured.id) ? '♥ 已收藏' : '＋ 加入想玩' }}</button></div><div class="gal-picks" aria-label="切换 Galgame 精选"><button v-for="(media, index) in highlights" :key="media.id" type="button" :class="{ active: picked === index }" :aria-pressed="picked === index" :aria-label="'精选：' + media.title" @click="picked = index">{{ String(index + 1).padStart(2, '0') }}</button></div></div>
-      <RouterLink class="gal-feature-cover" :to="'/media/' + encodeURIComponent(featured.id)" :aria-label="'查看精选' + featured.title" @click="remember(featured)"><MediaPoster :src="featured.coverUrl" :alt="featured.title + ' 封面'" loading="eager" /></RouterLink>
+      <div class="gal-feature-copy"><p class="gal-kicker">{{ sortName }} · VNDB</p><h2>{{ titles.displayTitle(featured) }}</h2><p v-if="featured.originalTitle && featured.originalTitle !== titles.displayTitle(featured)" class="gal-original">{{ featured.originalTitle }}</p><div class="gal-feature-meta"><strong>★ {{ rating(featured) }}</strong><span>{{ featured.releaseYear || '年份待定' }}</span><span>视觉小说</span></div><p class="gal-description">{{ featured.description?.replace(/\s+/g, ' ').trim() || '打开作品详情，了解故事、开发团队与登场人物，再选择适合自己的版本。' }}</p><div class="gal-feature-actions"><RouterLink class="gal-primary" :to="'/media/' + encodeURIComponent(featured.id)" @click="remember(featured)">探索这部作品 <AppIcon name="arrow" :size="16" /></RouterLink><button type="button" class="gal-secondary" :disabled="saving.has(featured.id)" @click="emit('toggle-save', featured)">{{ saving.has(featured.id) ? '保存中…' : isSaved(featured.id) ? '♥ 已收藏' : '＋ 加入想玩' }}</button></div><div class="gal-picks" aria-label="切换 Galgame 精选"><button v-for="(media, index) in highlights" :key="media.id" type="button" :class="{ active: picked === index }" :aria-pressed="picked === index" :aria-label="'精选：' + titles.displayTitle(media)" @click="picked = index">{{ String(index + 1).padStart(2, '0') }}</button></div></div>
+      <RouterLink class="gal-feature-cover" :to="'/media/' + encodeURIComponent(featured.id)" :aria-label="'查看精选' + titles.displayTitle(featured)" @click="remember(featured)"><MediaPoster :src="featured.coverUrl" :alt="titles.displayTitle(featured) + ' 封面'" loading="eager" /></RouterLink>
     </section>
     <slot name="resources" />
     <section class="gal-catalog" aria-label="Galgame 推荐封面墙">

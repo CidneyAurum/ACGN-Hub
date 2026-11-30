@@ -4,6 +4,7 @@ import { BangumiProvider } from "@/infrastructure/metadata/bangumi-provider";
 import { rssFixture } from "@/tests/fixtures/feeds";
 import { anySignal, disposeAbortSignal, throwIfAborted, timeoutSignal } from "@/shared/abort-signals";
 import { KUNGalgameSourceProvider } from "@/infrastructure/sources/kungal-source-provider";
+import { MinIntervalLimiter } from "@/infrastructure/metadata/rate-limiter";
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
@@ -81,5 +82,23 @@ describe("old WebView network compatibility", () => {
     expect(remove).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
     expect(live.signal.aborted).toBe(false);
+  });
+
+  it("does not charge a rate-limit interval for a cancelled queued request", async () => {
+    vi.useFakeTimers();
+    const limiter = new MinIntervalLimiter(100);
+    await limiter.wait();
+    const controller = new AbortController();
+    const cancelled = expect(limiter.wait(controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    const nextReady = vi.fn();
+    const next = limiter.wait().then(nextReady);
+    await vi.advanceTimersByTimeAsync(30);
+    controller.abort();
+    await cancelled;
+    await vi.advanceTimersByTimeAsync(69);
+    expect(nextReady).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await next;
+    expect(nextReady).toHaveBeenCalledTimes(1);
   });
 });

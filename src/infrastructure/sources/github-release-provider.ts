@@ -1,4 +1,5 @@
-import { timeoutSignal } from "@/shared/abort-signals";
+import { throwIfAborted, timeoutSignal } from "@/shared/abort-signals";
+import { abortableRequest, withRequestTimeout } from "@/infrastructure/metadata/abortable-request";
 import { z } from "zod";
 import type { SourceProvider, SourceHealth, SourceSearchQuery, SourceSearchResult } from "@/application/source-ports";
 import { parseDownloadTarget } from "@/shared/validation";
@@ -70,7 +71,7 @@ export class GithubReleaseSourceProvider implements SourceProvider {
   }
 
   async search(query: SourceSearchQuery): Promise<SourceSearchResult[]> {
-    const releases = await this.loadReleases();
+    const releases = await this.loadReleases(query.signal);
     const terms = [query.keyword, ...query.aliases].map(normalize).filter(Boolean);
     return releases
       .filter((release) => {
@@ -139,18 +140,21 @@ export class GithubReleaseSourceProvider implements SourceProvider {
     }
   }
 
-  private async loadReleases(): Promise<Array<z.infer<typeof releaseSchema>>> {
+  private async loadReleases(signal?: AbortSignal): Promise<Array<z.infer<typeof releaseSchema>>> {
+    throwIfAborted(signal);
     if (this.releaseCache && this.releaseCache.expiresAt > Date.now()) return this.releaseCache.value;
     try {
-      const releases = await this.loadReleasesFromApi();
+      const releases = await this.loadReleasesFromApi(signal);
       this.releaseCache = { expiresAt: Date.now() + this.cacheTtlMs, value: releases };
       return releases;
     } catch (apiCause) {
+      throwIfAborted(signal);
       try {
-        const releases = await this.loadReleasesFromAtom();
+        const releases = await this.loadReleasesFromAtom(signal);
         this.releaseCache = { expiresAt: Date.now() + this.cacheTtlMs, value: releases };
         return releases;
       } catch (atomCause) {
+        throwIfAborted(signal);
         const apiMessage = apiCause instanceof Error ? apiCause.message : "GitHub API 请求失败";
         const atomMessage = atomCause instanceof Error ? atomCause.message : "Release Atom 请求失败";
         throw new Error(apiMessage + "；已尝试 Releases Atom 降级：" + atomMessage);
@@ -158,30 +162,33 @@ export class GithubReleaseSourceProvider implements SourceProvider {
     }
   }
 
-  private async loadReleasesFromApi(): Promise<Array<z.infer<typeof releaseSchema>>> {
+  private async loadReleasesFromApi(caller?: AbortSignal): Promise<Array<z.infer<typeof releaseSchema>>> {
     let attempt = 0;
     while (true) {
       try {
-        const response = await this.fetcher(this.apiUrl, {
-          method: "GET",
-          headers: { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
-          signal: timeoutSignal(this.timeoutMs),
-        });
-        if (response.status >= 200 && response.status < 300) {
+        const { status, releases } = await withRequestTimeout(this.timeoutMs, caller, async (signal) => {
+          const response = await this.fetcher(this.apiUrl, {
+            method: "GET",
+            headers: { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
+            signal,
+          });
+          if (response.status < 200 || response.status >= 300) return { status: response.status };
           const parsed = releasesSchema.safeParse(await response.json());
           if (!parsed.success) throw new Error("GitHub Release 响应格式不符合预期");
-          return parsed.data;
-        }
-        if ((response.status === 429 || response.status >= 500) && attempt < this.maxRetries) {
+          return { status: response.status, releases: parsed.data };
+        });
+        if (releases) return releases;
+        if ((status === 429 || status >= 500) && attempt < this.maxRetries) {
           attempt += 1;
-          await this.sleep(250 * 2 ** (attempt - 1));
+          await abortableRequest(() => this.sleep(250 * 2 ** (attempt - 1)), caller);
           continue;
         }
-        throw new Error(response.status === 404 ? "GitHub 仓库或 Release 不存在" : `GitHub API HTTP ${response.status}`);
+        throw new Error(status === 404 ? "GitHub 仓库或 Release 不存在" : `GitHub API HTTP ${status}`);
       } catch (cause) {
+        throwIfAborted(caller);
         if (attempt < this.maxRetries) {
           attempt += 1;
-          await this.sleep(250 * 2 ** (attempt - 1));
+          await abortableRequest(() => this.sleep(250 * 2 ** (attempt - 1)), caller);
           continue;
         }
         throw cause instanceof Error ? cause : new Error("无法连接 GitHub API");
@@ -189,17 +196,18 @@ export class GithubReleaseSourceProvider implements SourceProvider {
     }
   }
 
-  private async loadReleasesFromAtom(): Promise<Array<z.infer<typeof releaseSchema>>> {
+  private async loadReleasesFromAtom(caller?: AbortSignal): Promise<Array<z.infer<typeof releaseSchema>>> {
     const atomUrl = "https://github.com/" + this.repository.owner + "/" + this.repository.repo + "/releases.atom";
-    const response = await this.textFetcher(atomUrl, {
-      method: "GET",
-      headers: { Accept: "application/atom+xml, application/xml, text/xml" },
-      signal: timeoutSignal(this.timeoutMs),
+    const body = await withRequestTimeout(this.timeoutMs, caller, async (signal) => {
+      const response = await this.textFetcher(atomUrl, {
+        method: "GET",
+        headers: { Accept: "application/atom+xml, application/xml, text/xml" },
+        signal,
+      });
+      if (response.status < 200 || response.status >= 300) throw new Error("GitHub Releases Atom HTTP " + response.status);
+      return response.text();
     });
-    if (response.status < 200 || response.status >= 300) {
-      throw new Error("GitHub Releases Atom HTTP " + response.status);
-    }
-    const feed = parseFeedXml(await response.text(), atomUrl);
+    const feed = parseFeedXml(body, atomUrl);
     return feed.items.map((item) => ({
       id: "atom:" + item.id,
       tag_name: item.title,

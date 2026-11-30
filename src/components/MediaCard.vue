@@ -5,9 +5,12 @@ import type { Media } from "@/domain/media";
 import { getMediaRating } from "@/domain/media-rating";
 import MediaPoster from "./MediaPoster.vue";
 import { useSearchSessionStore } from "@/stores/search-session";
+import { useMediaTitlesStore } from "@/stores/media-titles";
 const props = withDefaults(defineProps<{ media: Media; saved?: boolean; showSave?: boolean }>(), { saved: false, showSave: true });
 defineEmits<{ "toggle-save": [media: Media] }>();
 const session = useSearchSessionStore();
+const titles = useMediaTitlesStore();
+const display = computed(() => titles.apply(props.media));
 const destination = computed(() => "/media/" + encodeURIComponent(props.media.id));
 const rating = computed(() => getMediaRating(props.media));
 const typeLabels = { anime: "动画", manga: "漫画", novel: "轻小说", visual_novel: "Galgame" };
@@ -15,15 +18,15 @@ function remember(): void { session.remember([{ media: props.media, score: 100, 
 </script>
 <template>
   <article class="subject-card media-card">
-    <RouterLink class="subject-cover-link media-cover" :to="destination" :aria-label="'查看' + media.title" @click="remember">
-      <MediaPoster :src="media.coverUrl" :alt="media.title + ' 封面'" />
+    <RouterLink class="subject-cover-link media-cover" :to="destination" :aria-label="'查看' + display.title" @click="remember">
+      <MediaPoster :src="media.coverUrl" :alt="display.title + ' 封面'" />
       <span v-if="rating && rating > 0" class="subject-score">★ {{ rating.toFixed(1) }}</span>
       <span class="subject-type">{{ typeLabels[media.type] }}</span>
       <span class="subject-hover-action">查看作品 <span>↗</span></span>
     </RouterLink>
-    <button v-if="showSave" class="subject-save" :class="{ saved }" :aria-label="(saved ? '取消收藏' : '收藏') + media.title" type="button" @click="$emit('toggle-save', media)">{{ saved ? '♥' : '+' }}</button>
-    <RouterLink class="subject-name" :to="destination" @click="remember">{{ media.title }}</RouterLink>
-    <div class="subject-caption"><slot name="footer"><span>{{ media.releaseYear || '年份未定' }}</span><span>{{ media.originalTitle && media.originalTitle !== media.title ? media.originalTitle : typeLabels[media.type] }}</span></slot></div>
+    <button v-if="showSave" class="subject-save" :class="{ saved }" :aria-label="(saved ? '取消收藏' : '收藏') + display.title" type="button" @click="$emit('toggle-save', media)">{{ saved ? '♥' : '+' }}</button>
+    <RouterLink class="subject-name" :to="destination" @click="remember">{{ display.title }}</RouterLink>
+    <div class="subject-caption"><slot name="footer"><span>{{ media.releaseYear || '年份未定' }}</span><span>{{ media.originalTitle && media.originalTitle !== display.title ? media.originalTitle : typeLabels[media.type] }}</span></slot></div>
   </article>
 </template>
 <style scoped>

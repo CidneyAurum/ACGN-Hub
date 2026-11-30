@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import MediaCard from "@/components/MediaCard.vue";
+import { useMediaTitlesStore } from "@/stores/media-titles";
 import MediaPoster from "@/components/MediaPoster.vue";
 import AppIcon from "@/components/AppIcon.vue";
 import BookDiscovery from "@/components/BookDiscovery.vue";
@@ -63,6 +64,7 @@ const weekdays = ["一", "二", "三", "四", "五", "六", "日"];
 const allMedia = computed(() => [...new Map([...(calendar.value?.days.flatMap((value) => value.items) ?? []), ...seasonItems.value].map((item) => [item.id, item])).values()]);
 const popular = computed(() => seasonItems.value);
 const spotlight = computed(() => popular.value.slice(0, 5));
+const mediaTitles = useMediaTitlesStore();
 const featured = computed(() => spotlight.value[picked.value % Math.max(1, spotlight.value.length)]);
 const dailyMedia = computed(() => calendar.value?.days.find((value) => value.id === day.value)?.items ?? []);
 const following = computed(() => library.items.filter((item) => item.type === "anime" && readTracking(item).status === "watching"));
@@ -193,9 +195,9 @@ function remember(media: Media): void { session.remember([{ media, score: 100, r
       <p v-if="seasonResult?.cached" class="discovery-cache-note" role="status"><template v-if="seasonResult.stale">网络暂不可用，正在显示 {{ seasonLabel }}的已保存目录。</template>更新于 {{ new Date(seasonResult.updatedAt).toLocaleString() }}。</p>
       <p v-if="seasonError && featured" class="error-message" role="alert">{{ seasonError }}</p>
       <section v-if="featured" class="anime-spotlight" aria-label="热门番剧">
-        <div class="spotlight-backdrop"><MediaPoster :src="featured.coverUrl" :alt="featured.title" loading="eager" /></div>
-        <div class="spotlight-copy"><span class="spotlight-eyebrow"><i></i> 大家在关注</span><h2>{{ featured.title }}</h2><p v-if="featured.originalTitle" class="spotlight-original">{{ featured.originalTitle }}</p><div class="spotlight-meta"><strong>★ {{ score(featured) }}</strong><span>{{ featured.releaseYear || '放送年份待定' }}</span><span>Bangumi</span></div><p class="spotlight-description">{{ summary(featured) }}</p><div class="spotlight-actions"><RouterLink class="spotlight-open" :to="'/media/' + encodeURIComponent(featured.id)" @click="remember(featured)">探索这部作品 <AppIcon name="arrow" :size="16" /></RouterLink><button class="spotlight-wish" :disabled="saving.has(featured.id)" @click="toggleSaved(featured)">{{ saving.has(featured.id) ? '保存中…' : library.isSaved(featured.id) ? '♥ 已想看' : '＋ 加入想看' }}</button></div><div class="spotlight-dots"><button v-for="(item, index) in spotlight" :key="item.id" :class="{ active: picked === index }" :aria-label="'切换到' + item.title" :aria-pressed="picked === index" @click="picked = index"></button></div></div>
-        <RouterLink class="spotlight-poster" :to="'/media/' + encodeURIComponent(featured.id)" :aria-label="'查看' + featured.title" @click="remember(featured)"><MediaPoster :src="featured.coverUrl" :alt="featured.title + '封面'" loading="eager" /></RouterLink>
+        <div class="spotlight-backdrop"><MediaPoster :src="featured.coverUrl" :alt="mediaTitles.displayTitle(featured)" loading="eager" /></div>
+        <div class="spotlight-copy"><span class="spotlight-eyebrow"><i></i> 大家在关注</span><h2>{{ mediaTitles.displayTitle(featured) }}</h2><p v-if="featured.originalTitle" class="spotlight-original">{{ featured.originalTitle }}</p><div class="spotlight-meta"><strong>★ {{ score(featured) }}</strong><span>{{ featured.releaseYear || '放送年份待定' }}</span><span>Bangumi</span></div><p class="spotlight-description">{{ summary(featured) }}</p><div class="spotlight-actions"><RouterLink class="spotlight-open" :to="'/media/' + encodeURIComponent(featured.id)" @click="remember(featured)">探索这部作品 <AppIcon name="arrow" :size="16" /></RouterLink><button class="spotlight-wish" :disabled="saving.has(featured.id)" @click="toggleSaved(featured)">{{ saving.has(featured.id) ? '保存中…' : library.isSaved(featured.id) ? '♥ 已想看' : '＋ 加入想看' }}</button></div><div class="spotlight-dots"><button v-for="(item, index) in spotlight" :key="item.id" :class="{ active: picked === index }" :aria-label="'切换到' + mediaTitles.displayTitle(item)" :aria-pressed="picked === index" @click="picked = index"></button></div></div>
+        <RouterLink class="spotlight-poster" :to="'/media/' + encodeURIComponent(featured.id)" :aria-label="'查看' + mediaTitles.displayTitle(featured)" @click="remember(featured)"><MediaPoster :src="featured.coverUrl" :alt="mediaTitles.displayTitle(featured) + '封面'" loading="eager" /></RouterLink>
       </section>
       <section v-else-if="seasonLoading" class="spotlight-skeleton" role="status"><div></div><p>正在载入季度新番…</p></section>
       <section v-else class="discovery-load-error"><AppIcon name="warning" :size="24" /><div><h2>{{ seasonError ? '季度新番暂时未能加载' : '这个季度暂时没有收录作品' }}</h2><p>{{ seasonError || '可以切换其它季度，或稍后刷新。' }}</p></div><button class="ghost-button" @click="loadSeason(true)">重新加载</button><RouterLink to="/search">直接搜索作品 →</RouterLink></section>
@@ -209,7 +211,7 @@ function remember(media: Media): void { session.remember([{ media, score: 100, r
 
       <section v-if="following.length" class="discovery-section continue-section">
         <div class="discovery-section-heading"><div><span class="section-marker pink"></span><h2>继续追番</h2><small>上次的故事，还在等你</small></div><RouterLink to="/library?status=watching">全部在看 <AppIcon name="arrow" :size="15" /></RouterLink></div>
-        <div class="continue-row"><article v-for="media in following.slice(0, 4)" :key="media.id" class="continue-card"><RouterLink :to="'/media/' + encodeURIComponent(media.id)"><MediaPoster :src="media.coverUrl" :alt="media.title" /><div><h3>{{ media.title }}</h3><p>看到第 {{ tracking.get(media).episode }} 集<template v-if="tracking.get(media).total"> / {{ tracking.get(media).total }} 集</template></p><span>继续了解作品 →</span></div></RouterLink><button :aria-label="media.title + '进度加一集'" @click="nextEpisode(media)">＋1 集</button></article></div>
+        <div class="continue-row"><article v-for="media in following.slice(0, 4)" :key="media.id" class="continue-card"><RouterLink :to="'/media/' + encodeURIComponent(media.id)"><MediaPoster :src="media.coverUrl" :alt="mediaTitles.displayTitle(media)" /><div><h3>{{ mediaTitles.displayTitle(media) }}</h3><p>看到第 {{ tracking.get(media).episode }} 集<template v-if="tracking.get(media).total"> / {{ tracking.get(media).total }} 集</template></p><span>继续了解作品 →</span></div></RouterLink><button :aria-label="mediaTitles.displayTitle(media) + '进度加一集'" @click="nextEpisode(media)">＋1 集</button></article></div>
       </section>
 
       <section class="discovery-section schedule-section" id="schedule">

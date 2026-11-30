@@ -64,6 +64,12 @@ export class VndbReleaseSourceProvider implements SourceProvider {
   }
 
   async search(query: SourceSearchQuery, signal = this.signal): Promise<SourceSearchResult[]> {
+    const combined = signal && query.signal && signal !== query.signal ? anySignal([signal, query.signal]) : undefined;
+    try { return await this.searchWorks(query, combined ?? query.signal ?? signal); }
+    finally { if (combined) disposeAbortSignal(combined); }
+  }
+
+  private async searchWorks(query: SourceSearchQuery, signal?: AbortSignal): Promise<SourceSearchResult[]> {
     if (query.mediaType !== "visual_novel") return [];
     const explicitId = vndbIdFromInput(query.keyword);
     const keywords = explicitId ? [explicitId] : [...new Set([query.keyword, ...query.aliases].map((value) => value.trim()).filter(Boolean))].slice(0, 3);
@@ -195,7 +201,7 @@ export class VndbReleaseSourceProvider implements SourceProvider {
 
   private async request(endpoint: "vn" | "release", body: unknown, signal?: AbortSignal): Promise<unknown> {
     throwIfAborted(signal);
-    await abortableRequest(() => this.limiter.wait(), signal);
+    await this.limiter.wait(signal);
     const timedSignal = timeoutSignal(this.timeoutMs);
     const combinedSignal = signal ? anySignal([signal, timedSignal]) : timedSignal;
     try {

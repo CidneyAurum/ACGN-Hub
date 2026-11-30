@@ -25,6 +25,24 @@ beforeEach(() => { state.db = new DatabaseSync(":memory:"); });
 afterEach(() => { state.db?.close(); vi.unstubAllGlobals(); });
 
 describe("SqliteTaskRepository with an isolated SQLite database", () => {
+  it("round-trips retry waits and older HTTP failure diagnostics across reopen", async () => {
+    const repository = new SqliteTaskRepository();
+    await repository.initialize();
+    const waiting: DownloadTask = { ...task, engineId: "mobile_http", engineEndpoint: undefined,
+      state: "downloading", stage: "retry_wait", files: [],
+      error: "下载来源返回 HTTP 503 Service Unavailable；等待 3 秒后自动重试（1/2）" };
+    await repository.insert(waiting);
+    const reopened = new SqliteTaskRepository();
+    await reopened.initialize();
+    await expect(reopened.findById(task.id)).resolves.toEqual(waiting);
+    const legacy: DownloadTask = { ...waiting, state: "failed", stage: "connecting",
+      error: "下载来源返回 HTTP 429 Too Many Requests" };
+    await reopened.update(legacy);
+    await expect(repository.findById(task.id)).resolves.toEqual(legacy);
+    expect(state.db!.prepare("SELECT diagnostics_json, error_code FROM download_tasks WHERE id = ?").get(task.id))
+      .toMatchObject({ diagnostics_json: JSON.stringify({ stage: "connecting" }), error_code: null });
+  });
+
   it("restores naming and diagnostics without Object.hasOwn and ignores identity injection", async () => {
     const original = Object.hasOwn;
     Object.hasOwn = undefined as never;

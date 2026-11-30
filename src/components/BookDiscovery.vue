@@ -8,6 +8,7 @@ import type { Media } from "@/domain/media";
 import { getMediaRating } from "@/domain/media-rating";
 import { getBookDiscovery, type BookDiscoveryResult } from "@/infrastructure/metadata/book-discovery-provider";
 import { useSearchSessionStore } from "@/stores/search-session";
+import { useMediaTitlesStore } from "@/stores/media-titles";
 
 type BookType = "manga" | "novel";
 type BookSort = "heat" | "score" | "recent";
@@ -20,6 +21,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ "toggle-save": [media: Media]; "change-sort": [sort: BookSort] }>();
 const session = useSearchSessionStore();
+const titles = useMediaTitlesStore();
 const items = ref<Media[]>([]);
 const result = ref<BookDiscoveryResult>();
 const loading = ref(false);
@@ -122,8 +124,8 @@ function tags(media: Media): string[] {
 
     <section v-if="featured" class="book-spotlight" :aria-label="typeName + '精选'">
       <div class="book-backdrop" aria-hidden="true"><MediaPoster :src="featured.coverUrl" alt="" loading="eager" /></div>
-      <div class="book-feature-copy"><span class="book-feature-kicker">{{ currentSort.label }} <span>·</span> 本期书架</span><h2>{{ featured.title }}</h2><p v-if="featured.originalTitle && featured.originalTitle !== featured.title" class="book-original">{{ featured.originalTitle }}</p><div class="book-feature-meta"><strong>★ {{ rating(featured) }}</strong><span>{{ featured.releaseYear || '年份待定' }}</span><span>{{ typeName }}</span></div><p class="book-description">{{ summary(featured) }}</p><div v-if="tags(featured).length" class="book-tags"><span v-for="tag in tags(featured)" :key="tag">{{ tag }}</span></div><div class="book-feature-actions"><RouterLink class="book-open" :to="'/media/' + encodeURIComponent(featured.id)" @click="remember(featured)">探索这部作品 <AppIcon name="arrow" :size="16" /></RouterLink><button class="book-wish" type="button" :disabled="saving.has(featured.id)" @click="emit('toggle-save', featured)">{{ saving.has(featured.id) ? '保存中…' : isSaved(featured.id) ? '♥ 已收藏' : '＋ 加入书架' }}</button></div><div class="book-picks" aria-label="切换精选作品"><button v-for="(media, index) in highlights" :key="media.id" type="button" :class="{ active: picked === index }" :aria-label="'精选：' + media.title" :aria-pressed="picked === index" @click="picked = index">{{ String(index + 1).padStart(2, '0') }}</button></div></div>
-      <div class="book-feature-covers"><div class="book-cover-shadow" aria-hidden="true"></div><RouterLink class="book-feature-cover" :to="'/media/' + encodeURIComponent(featured.id)" :aria-label="'查看精选' + featured.title" @click="remember(featured)"><MediaPoster :src="featured.coverUrl" :alt="featured.title + ' 封面'" loading="eager" /></RouterLink><span class="book-cover-caption">{{ type === 'manga' ? 'ONE MORE CHAPTER' : 'JUST ONE MORE PAGE' }}</span></div>
+      <div class="book-feature-copy"><span class="book-feature-kicker">{{ currentSort.label }} <span>·</span> 本期书架</span><h2>{{ titles.displayTitle(featured) }}</h2><p v-if="featured.originalTitle && featured.originalTitle !== titles.displayTitle(featured)" class="book-original">{{ featured.originalTitle }}</p><div class="book-feature-meta"><strong>★ {{ rating(featured) }}</strong><span>{{ featured.releaseYear || '年份待定' }}</span><span>{{ typeName }}</span></div><p class="book-description">{{ summary(featured) }}</p><div v-if="tags(featured).length" class="book-tags"><span v-for="tag in tags(featured)" :key="tag">{{ tag }}</span></div><div class="book-feature-actions"><RouterLink class="book-open" :to="'/media/' + encodeURIComponent(featured.id)" @click="remember(featured)">探索这部作品 <AppIcon name="arrow" :size="16" /></RouterLink><button class="book-wish" type="button" :disabled="saving.has(featured.id)" @click="emit('toggle-save', featured)">{{ saving.has(featured.id) ? '保存中…' : isSaved(featured.id) ? '♥ 已收藏' : '＋ 加入书架' }}</button></div><div class="book-picks" aria-label="切换精选作品"><button v-for="(media, index) in highlights" :key="media.id" type="button" :class="{ active: picked === index }" :aria-label="'精选：' + titles.displayTitle(media)" :aria-pressed="picked === index" @click="picked = index">{{ String(index + 1).padStart(2, '0') }}</button></div></div>
+      <div class="book-feature-covers"><div class="book-cover-shadow" aria-hidden="true"></div><RouterLink class="book-feature-cover" :to="'/media/' + encodeURIComponent(featured.id)" :aria-label="'查看精选' + titles.displayTitle(featured)" @click="remember(featured)"><MediaPoster :src="featured.coverUrl" :alt="titles.displayTitle(featured) + ' 封面'" loading="eager" /></RouterLink><span class="book-cover-caption">{{ type === 'manga' ? 'ONE MORE CHAPTER' : 'JUST ONE MORE PAGE' }}</span></div>
     </section>
     <section v-else-if="loading" class="book-feature-skeleton" role="status"><div></div><p>正在整理{{ typeName }}推荐书架…</p></section>
 

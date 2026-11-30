@@ -279,7 +279,7 @@ function saveNovelPreferences(): void {
 
 function jumpNovelChapter(): void {
   const current = textArea.value;
-  const heading = current?.querySelector<HTMLElement>(`[id="${novelChapter.value}"]`);
+  const heading = novelChapter.value ? current?.querySelector<HTMLElement>(`#${novelChapter.value}`) : null;
   if (!current || !heading) return;
   readingInteracted.value = true; cancelAutoContinue();
   current.scrollTop += heading.getBoundingClientRect().top - current.getBoundingClientRect().top - 25;
@@ -294,19 +294,24 @@ function updateNovelChapter(): void {
   // stops while its heading is still lower in the viewport. Keep that visible
   // ending selected rather than reporting the previous chapter at book end.
   const final = novel.value.chapters[novel.value.chapters.length - 1];
-  const finalHeading = current.querySelector<HTMLElement>(`[id="${final.id}"]`);
+  const finalHeading = current.querySelector<HTMLElement>(`#${final.id}`);
   if (current.scrollTop > 0 && current.scrollHeight - current.clientHeight - current.scrollTop <= 2
     && finalHeading && finalHeading.getBoundingClientRect().top < bounds.bottom) {
     novelChapter.value = final.id;
     return;
   }
-  let selected = novel.value.chapters[0].id;
-  for (const chapter of novel.value.chapters) {
-    const heading = current.querySelector<HTMLElement>(`[id="${chapter.id}"]`);
-    if (heading && heading.getBoundingClientRect().top <= marker) selected = chapter.id;
-    else break;
+  // TXT and EPUB chapter anchors follow document order. Read current layout
+  // on demand so font changes and illustrations can move the headings.
+  const chapters = novel.value.chapters;
+  let low = 0;
+  let high = chapters.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    const heading = current.querySelector<HTMLElement>(`#${chapters[middle].id}`);
+    if (heading && heading.getBoundingClientRect().top <= marker) low = middle + 1;
+    else high = middle;
   }
-  novelChapter.value = selected;
+  novelChapter.value = chapters[Math.max(0, low - 1)].id;
 }
 
 function flowPageElement(index: number, element: unknown): void {

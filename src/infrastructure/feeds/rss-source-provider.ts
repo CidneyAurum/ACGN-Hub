@@ -1,4 +1,5 @@
-import { timeoutSignal } from "@/shared/abort-signals";
+import { anySignal, disposeAbortSignal, throwIfAborted, timeoutSignal } from "@/shared/abort-signals";
+import { abortableRequest } from "@/infrastructure/metadata/abortable-request";
 import type { SourceProvider, SourceSearchQuery, SourceSearchResult } from "@/application/source-ports";
 import { parseDownloadTarget } from "@/shared/validation";
 import type { DownloadTarget } from "@/domain/download";
@@ -32,6 +33,7 @@ export class RssSourceProvider implements SourceProvider {
 
   async search(query: SourceSearchQuery & { subjectId?: string; episodeCount?: number }): Promise<SourceSearchResult[]> {
     const feed = await this.readSearchFeed(query);
+    throwIfAborted(query.signal);
     this.items.clear();
     const terms = [query.keyword, ...query.aliases].map(normalize).filter(Boolean);
     const candidates = feed.items
@@ -120,10 +122,12 @@ export class RssSourceProvider implements SourceProvider {
   }
 
   private async readSearchFeed(query: SourceSearchQuery & { subjectId?: string; episodeCount?: number }): Promise<FeedDocument> {
+    const signal = query.signal;
+    throwIfAborted(signal);
     if (isMikanSource(this.feedUrl)) {
       const cachedFeed = query.subjectId ? mikanSubjectFeedCache.get<string>(query.subjectId) : undefined;
       if (cachedFeed) {
-        try { return await this.feedProvider.read(cachedFeed); } catch { /* Retry discovery while keyword search remains usable. */ }
+        try { return await this.feedProvider.read(cachedFeed, signal); } catch { throwIfAborted(signal); }
       }
       const keywords = sourceSearchTerms(query.keyword, query.aliases, 3);
       const items: FeedItem[] = [];
@@ -134,7 +138,7 @@ export class RssSourceProvider implements SourceProvider {
         try {
           const url = new URL("https://mikanani.me/RSS/Search");
           url.searchParams.set("searchstr", keyword);
-          const feed = await this.feedProvider.read(url.toString());
+          const feed = await this.feedProvider.read(url.toString(), signal);
           const matching = feed.items.filter((item) => matchesSearchText(normalize(item.title), normalize(keyword)));
           if (matching.length) {
             if (query.subjectId) {
@@ -144,21 +148,21 @@ export class RssSourceProvider implements SourceProvider {
                   resourceTitleLabels(item.title, query.keyword, query.episodeCount).warnings.some((warning) => warning.startsWith("集数")) ? 1 : 0;
                 return penalty(left) - penalty(right);
               });
-              const exact = await this.findMikanFeedFromEpisodes(keyword, query.subjectId, ordered.slice(0, 2));
+              const exact = await this.findMikanFeedFromEpisodes(keyword, query.subjectId, ordered.slice(0, 2), signal);
               if (exact) return exact;
             }
             return feed;
           }
-        } catch { /* Fall back to the catalog HTML if the RSS endpoint is unavailable. */ }
+        } catch { throwIfAborted(signal); /* RSS failures can fall back to the HTML index. */ }
         try {
-          const found = await this.readMikanSearch(keyword);
+          const found = await this.readMikanSearch(keyword, signal);
           if (query.subjectId) {
-            const exactFeed = await this.findMikanSubjectFeed(keyword, query.subjectId);
+            const exactFeed = await this.findMikanSubjectFeed(keyword, query.subjectId, signal);
             if (exactFeed) return exactFeed;
           }
           responses.push({ status: "fulfilled", value: found }); items.push(...found); if (found.length) break;
         }
-        catch (reason) { responses.push({ status: "rejected", reason }); }
+        catch (reason) { throwIfAborted(signal); responses.push({ status: "rejected", reason }); }
       }
       if (!items.length && responses.some((result) => result.status === "rejected")) {
         const failure = responses.find((result): result is PromiseRejectedResult => result.status === "rejected")?.reason;
@@ -171,8 +175,8 @@ export class RssSourceProvider implements SourceProvider {
       const keywords = sourceSearchTerms(query.keyword, query.aliases, 2);
       const responses: PromiseSettledResult<FeedDocument>[] = [];
       for (const keyword of keywords) {
-        try { const found = await this.feedProvider.read(this.keywordFeedUrl(keyword)); responses.push({ status: "fulfilled", value: found }); if (found.items.length) break; }
-        catch (reason) { responses.push({ status: "rejected", reason }); }
+        try { const found = await this.feedProvider.read(this.keywordFeedUrl(keyword), signal); responses.push({ status: "fulfilled", value: found }); if (found.items.length) break; }
+        catch (reason) { throwIfAborted(signal); responses.push({ status: "rejected", reason }); }
       }
       const feeds = responses.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
       if (!feeds.length && responses.some((result) => result.status === "rejected")) {
@@ -182,59 +186,59 @@ export class RssSourceProvider implements SourceProvider {
       return mergeFeed(this.feedUrl, "末日动漫关键词搜索", feeds.flatMap((feed) => feed.items));
     }
 
-    return this.feedProvider.read(this.feedUrl);
+    return this.feedProvider.read(this.feedUrl, signal);
   }
 
-  private async findMikanFeedFromEpisodes(keyword: string, subjectId: string, items: FeedItem[]): Promise<FeedDocument | undefined> {
+  private async findMikanFeedFromEpisodes(keyword: string, subjectId: string, items: FeedItem[], signal?: AbortSignal): Promise<FeedDocument | undefined> {
     for (const item of items) {
       if (!item.url || !/^https:\/\/mikanani\.me\/Home\/Episode\//i.test(item.url)) continue;
       try {
-        const init = { method: "GET", signal: timeoutSignal(20_000), timeoutMs: 20_000 };
-        const response = await this.textFetcher(item.url, init);
-        if (response.status < 200 || response.status >= 300) continue;
-        const html = await response.text();
+        const html = await this.readMikanHtml(item.url, signal);
         const ids = [...new Set([...html.matchAll(/\/Home\/Bangumi\/(\d+)/gi)].map((match) => match[1]))].slice(0, 2);
         this.mikanSubjects.set(keyword, ids);
-        const exact = await this.findMikanSubjectFeed(keyword, subjectId);
+        const exact = await this.findMikanSubjectFeed(keyword, subjectId, signal);
         if (exact) return exact;
-      } catch { /* The reviewed RSS result remains usable with season warnings. */ }
+      } catch { throwIfAborted(signal); /* Keep the RSS result if the episode page failed. */ }
     }
     return undefined;
   }
 
-  private async readMikanSearch(keyword: string): Promise<FeedItem[]> {
+  private async readMikanSearch(keyword: string, signal?: AbortSignal): Promise<FeedItem[]> {
     const url = new URL("https://mikanani.me/Home/Search");
     url.searchParams.set("searchstr", keyword);
-    const init = {
-      method: "GET",
-      headers: { Accept: "text/html, application/xhtml+xml" },
-      signal: timeoutSignal(20_000),
-      timeoutMs: 20_000,
-    };
-    const response = await this.textFetcher(url.toString(), init);
-    if (response.status < 200 || response.status >= 300) throw new Error(`蜜柑计划搜索 HTTP ${response.status}`);
-    const html = await response.text();
+    const html = await this.readMikanHtml(url.toString(), signal, { Accept: "text/html, application/xhtml+xml" });
     this.mikanSubjects.set(keyword, [...new Set([...html.matchAll(/href=["'](?:https:\/\/mikanani\.me)?\/Home\/Bangumi\/(\d+)["'/?]/gi)].map((match) => match[1]))].slice(0, 4));
     return parseMikanSearchHtml(html, url.toString());
   }
 
-  private async findMikanSubjectFeed(keyword: string, subjectId: string): Promise<FeedDocument | undefined> {
+  private async findMikanSubjectFeed(keyword: string, subjectId: string, signal?: AbortSignal): Promise<FeedDocument | undefined> {
     if (!/^\d+$/.test(subjectId)) return undefined;
     for (const id of this.mikanSubjects.get(keyword) ?? []) {
       try {
-        const init = { method: "GET", signal: timeoutSignal(20_000), timeoutMs: 20_000 };
-        const response = await this.textFetcher("https://mikanani.me/Home/Bangumi/" + id, init);
-        if (response.status < 200 || response.status >= 300) continue;
-        const html = await response.text();
+        const html = await this.readMikanHtml("https://mikanani.me/Home/Bangumi/" + id, signal);
         const matches = [...html.matchAll(/(?:bgm\.tv|bangumi\.tv|chii\.in)\/subject\/(\d+)/gi)];
         if (!matches.some((match) => match[1] === subjectId)) continue;
         const feedUrl = "https://mikanani.me/RSS/Bangumi?bangumiId=" + id;
-        const feed = await this.feedProvider.read(feedUrl);
+        const feed = await this.feedProvider.read(feedUrl, signal);
         mikanSubjectFeedCache.set(subjectId, feedUrl, 24 * 60 * 60 * 1000);
         return feed;
-      } catch { /* An index page may fail while keyword RSS still works. */ }
+      } catch { throwIfAborted(signal); /* An index page may fail while keyword RSS still works. */ }
     }
     return undefined;
+  }
+
+  private async readMikanHtml(url: string, caller?: AbortSignal, headers?: HeadersInit): Promise<string> {
+    const timeout = timeoutSignal(20_000);
+    const signal = caller ? anySignal([caller, timeout]) : timeout;
+    const init = { method: "GET", headers, signal, timeoutMs: 20_000 };
+    try {
+      const response = await abortableRequest(() => this.textFetcher(url, init), signal);
+      if (response.status < 200 || response.status >= 300) throw new Error(`蜜柑计划搜索 HTTP ${response.status}`);
+      return await abortableRequest(() => response.text(), signal);
+    } finally {
+      disposeAbortSignal(signal);
+      disposeAbortSignal(timeout);
+    }
   }
 
   private keywordFeedUrl(keyword: string): string {

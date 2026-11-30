@@ -74,11 +74,11 @@ function scoreVariant(keyword: string, variant: string, isPrimaryTitle: boolean)
   return undefined;
 }
 
-export function rankMedia(keyword: string, media: Media[]): SearchCandidate[] {
+export function rankMedia(keyword: string, media: Media[], display: (item: Media) => Media = (item) => item): SearchCandidate[] {
   return media
     .map((item) => {
       let best: SearchCandidate | undefined;
-      for (const [index, variant] of titleVariants(item).entries()) {
+      for (const [index, variant] of titleVariants(display(item)).entries()) {
         const match = scoreVariant(keyword, variant, index === 0);
         if (!match || (best && best.score >= match.score)) continue;
         best = { media: item, score: match.score, reason: match.reason };
@@ -96,8 +96,8 @@ export class LocalMediaIndex {
     this.items = readItems(storage);
   }
 
-  search(keyword: string, type: Media["type"]): SearchCandidate[] {
-    return rankMedia(keyword, this.items.filter((item) => item.type === type));
+  search(keyword: string, type: Media["type"], display?: (item: Media) => Media): SearchCandidate[] {
+    return rankMedia(keyword, this.items.filter((item) => item.type === type), display);
   }
 
   remember(media: Media[]): void {

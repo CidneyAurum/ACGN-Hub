@@ -145,6 +145,13 @@ test("separate LNovel APIs return independently and stopped searches discard lat
   const slowBaseUrl = "https://slow-novel.example.test";
   const slowTitle = "审稿男孩和投稿女孩";
   await page.addInitScript(({ stamp, baseUrl, slowBaseUrl }) => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      if (String(input) === slowBaseUrl + "/api/bili/novels") {
+        init?.signal?.addEventListener("abort", () => document.documentElement.setAttribute("data-test-slow-novel-aborted", "yes"), { once: true });
+      }
+      return originalFetch(input, init);
+    };
     const source = (id: string, name: string, url: string) => ({ id, type: "lnovel", name, url, enabled: true, createdAt: stamp, updatedAt: stamp });
     localStorage.setItem("acgn-hub.resource-source-migration.v18", "1");
     localStorage.setItem("acgn-hub.source-configs.v1", JSON.stringify([
@@ -162,7 +169,11 @@ test("separate LNovel APIs return independently and stopped searches discard lat
   });
   await page.route(`${slowBaseUrl}/api/bili/novels`, async (route) => {
     slowRequests += 1;
-    await slowGate;
+    if (slowRequests === 1) {
+      await slowGate;
+      await route.abort().catch(() => undefined);
+      return;
+    }
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, data: [{ nid: 1325, name: slowTitle, authors: authorCredits }] }) });
   });
   try {
@@ -180,18 +191,15 @@ test("separate LNovel APIs return independently and stopped searches discard lat
     await stop.click();
     await expect(page.locator(".resource-search-sources")).toContainText("已停止等待，保留已返回结果");
     await expect(stop).toHaveCount(0);
-    const slowResponse = page.waitForResponse(`${slowBaseUrl}/api/bili/novels`);
+    await expect(page.locator("html")).toHaveAttribute("data-test-slow-novel-aborted", "yes");
     releaseSlow();
-    await (await slowResponse).finished();
-    // Flush the fulfilled transport and Promise.all continuations before checking stale results.
-    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     await expect(page.locator(".resource-work-card")).toHaveCount(1);
     await expect(page.locator(".resource-work-source")).toHaveText("快速日轻索引");
     await expect(page.getByRole("heading", { name: slowTitle, exact: true })).toHaveCount(0);
     await expect(page.locator(".resource-search-sources")).toContainText("已停止等待，保留已返回结果");
     await expect(page.getByRole("button", { name: "搜索来源", exact: true })).toBeEnabled();
 
-    // A fresh search may use each API's cache, but the two catalogs must remain separate.
+    // Only the completed catalogue can be reused.
     await page.getByRole("button", { name: "搜索来源", exact: true }).click();
     await expect(page.locator(".resource-work-card")).toHaveCount(2);
     const fastChoice = page.locator(".resource-work-card").filter({ has: page.getByRole("heading", { name: title, exact: true }) });
@@ -199,7 +207,7 @@ test("separate LNovel APIs return independently and stopped searches discard lat
     await expect(fastChoice.locator(".resource-work-source")).toHaveText("快速日轻索引");
     await expect(slowChoice.locator(".resource-work-source")).toHaveText("稍慢日轻索引");
     expect(fastRequests).toBe(1);
-    expect(slowRequests).toBe(1);
+    expect(slowRequests).toBe(2);
   } finally {
     releaseSlow();
   }

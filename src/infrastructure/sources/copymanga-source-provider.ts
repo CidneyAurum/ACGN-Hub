@@ -1,4 +1,5 @@
-import { timeoutSignal } from "@/shared/abort-signals";
+import { throwIfAborted } from "@/shared/abort-signals";
+import { withRequestTimeout } from "@/infrastructure/metadata/abortable-request";
 import { z } from "zod";
 import type { SourceHealth, SourceProvider, SourceSearchQuery, SourceSearchResult } from "@/application/source-ports";
 import type { DownloadTarget } from "@/domain/download";
@@ -114,7 +115,7 @@ export class CopyMangaSourceProvider implements SourceProvider {
     let failure: unknown;
     for (const term of terms) {
       let items: Comic[];
-      try { items = await this.searchComics(term); succeeded = true; } catch (cause) { failure = cause; continue; }
+      try { items = await this.searchComics(term, query.signal); succeeded = true; } catch (cause) { throwIfAborted(query.signal); failure = cause; continue; }
       for (const comic of items) {
         if (sourceTitleMatch(comic.name, terms, [comic.alias]).score <= 0) continue;
         comics.set(comic.path_word, comic);
@@ -240,15 +241,16 @@ export class CopyMangaSourceProvider implements SourceProvider {
     }
   }
 
-  private async searchComics(keyword: string): Promise<Comic[]> {
+  private async searchComics(keyword: string, signal?: AbortSignal): Promise<Comic[]> {
     let lastMessage = "拷贝漫画搜索响应无效";
     for (const origin of this.apiOrigins) {
       try {
         const url = `${origin}/api/v3/search/comic?platform=3&q=${encodeURIComponent(keyword)}&_update=true&limit=24&offset=0`;
-        const parsed = searchResponseSchema.safeParse(await this.fetchJson(url));
+        const parsed = searchResponseSchema.safeParse(await this.fetchJson(url, signal));
         if (parsed.success && parsed.data.code === 200) return parsed.data.results?.list ?? [];
         if (parsed.success && parsed.data.message) lastMessage = `拷贝漫画 API：${parsed.data.message}`;
       } catch (cause) {
+        throwIfAborted(signal);
         lastMessage = cause instanceof Error ? cause.message : lastMessage;
       }
     }
@@ -318,24 +320,26 @@ export class CopyMangaSourceProvider implements SourceProvider {
     throw new Error(lastError);
   }
 
-  private async fetchJson(url: string): Promise<unknown> {
-    const response = await this.fetcher(url, {
-      method: "GET",
-      headers: {
-        Accept: "application/json",
-        "User-Agent": `COPY/${COPYMANGA_API_VERSION}`,
-        version: COPYMANGA_API_VERSION,
-        source: "Official",
-        "x-requested-with": "com.manga2020.app",
-        platform: "3",
-        region: "1",
-        webp: "1",
-        ...(this.authorization ? { authorization: this.authorization } : {}),
-      },
-      signal: timeoutSignal(this.timeoutMs),
+  private async fetchJson(url: string, caller?: AbortSignal): Promise<unknown> {
+    return withRequestTimeout(this.timeoutMs, caller, async (signal) => {
+      const response = await this.fetcher(url, {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          "User-Agent": `COPY/${COPYMANGA_API_VERSION}`,
+          version: COPYMANGA_API_VERSION,
+          source: "Official",
+          "x-requested-with": "com.manga2020.app",
+          platform: "3",
+          region: "1",
+          webp: "1",
+          ...(this.authorization ? { authorization: this.authorization } : {}),
+        },
+        signal,
+      });
+      if (response.status < 200 || response.status >= 300) throw new Error(`拷贝漫画 API HTTP ${response.status}`);
+      return response.json();
     });
-    if (response.status < 200 || response.status >= 300) throw new Error(`拷贝漫画 API HTTP ${response.status}`);
-    return response.json();
   }
 }
 

@@ -475,6 +475,26 @@ test("fullscreen keeps mouse page controls, page jumps and exit inside the activ
   await expect(page.getByRole("button", { name: "全屏观看", exact: true })).toBeVisible();
 });
 
+test("long TXT keeps late chapters selectable and follows scrolling back across chapters", async ({ page }) => {
+  const saved = localTask("long-txt", "novel", "长篇.txt");
+  const chapters = Array.from({ length: 240 }, (_, index) => [
+    `第${index + 1}章`, ...Array.from({ length: 52 }, (_, paragraph) => `正文${paragraph}`),
+  ].join("\n\n"));
+  const text = chapters.join("\n\n");
+  const simulation = await simulateViewer(page);
+  simulation.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title: saved.title, sizeBytes: text.length, modifiedAt, text });
+  await seedTasks(page, [saved]);
+  await page.goto("/#/viewer/local/long-txt");
+  const contents = page.getByRole("combobox", { name: "小说章节目录", exact: true });
+  await expect(contents.getByRole("option")).toHaveCount(chapters.length);
+  const body = page.getByRole("article", { name: "小说正文" });
+  await contents.selectOption({ label: "第239章" });
+  await expect(body.getByRole("heading", { name: "第239章", exact: true })).toBeInViewport();
+  const earlier = body.getByRole("heading", { name: "第110章", exact: true });
+  await earlier.evaluate(element => element.scrollIntoView({ block: "start" }));
+  await expect(contents.locator("option:checked")).toHaveText("第110章");
+});
+
 for (const mode of ["native", "webview-fallback"] as const) {
   test(`fullscreen survives loading the next novel volume and exits cleanly (${mode})`, async ({ page }) => {
     if (mode === "webview-fallback") await page.setViewportSize({ width: 390, height: 844 });
@@ -659,6 +679,56 @@ test("plain-text novel exposes chapter navigation, reading controls and restores
   await expect(page.getByRole("article", { name: "小说正文", exact: true })).toBeVisible();
   await expect.poll(() => page.getByRole("article", { name: "小说正文", exact: true }).evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
   await expect(page.getByRole("combobox", { name: "小说章节目录", exact: true }).locator("option:checked")).toHaveText("第三章 远航");
+});
+
+test("a Gutenberg-style contents list does not duplicate Roman body chapters or steal their reading position", async ({ page }) => {
+  const saved = localTask("roman-chapter-reader", "novel", "pg11-three-chapters.txt");
+  const chapters = [
+    { numeral: "I", title: "Down the Rabbit-Hole" },
+    { numeral: "II", title: "The Pool of Tears" },
+    { numeral: "III", title: "A Caucus-Race and a Long Tale" },
+  ];
+  const labels = chapters.map(({ numeral, title }) => `CHAPTER ${numeral}. ${title}`);
+  // Match the device's pg11 structure: each contents entry has its title on
+  // the same line, while the body title immediately follows its Roman heading.
+  const text = [
+    "Alice's Adventures in Wonderland", "", "Contents", "",
+    ...chapters.map(({ numeral, title }) => ` CHAPTER ${numeral}.     ${title}`), "", "",
+    ...chapters.flatMap(({ numeral, title }) => [
+      `CHAPTER ${numeral}.`, title, "",
+      ...Array.from({ length: 6 }, (_, index) => `Body ${numeral}, paragraph ${index + 1}: ${"This is the actual story, beyond the contents list. ".repeat(5)}\n`), "",
+    ]),
+  ].join("\n");
+  const simulation = await simulateViewer(page);
+  simulation.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title: saved.title,
+    sizeBytes: Buffer.byteLength(text), modifiedAt, text });
+  await seedTasks(page, [saved]);
+  await page.goto("/#/viewer/local/roman-chapter-reader");
+  const body = page.getByRole("article", { name: "小说正文", exact: true });
+  const contents = page.getByRole("combobox", { name: "小说章节目录", exact: true });
+  await expect(contents.getByRole("option")).toHaveText(labels);
+  await expect(body.getByRole("heading")).toHaveText(labels);
+  await contents.selectOption({ label: labels[1] });
+  const secondHeading = body.getByRole("heading", { name: labels[1], exact: true });
+  await expect(secondHeading).toBeInViewport();
+  expect(await secondHeading.evaluate((heading) => heading.nextElementSibling?.textContent?.trim())).toMatch(/^Body II, paragraph 1:/);
+  await expect(body.locator("p").filter({ hasText: /^Contents/ })).not.toBeInViewport();
+  await contents.selectOption({ label: labels[2] });
+  await expect(body.getByRole("heading", { name: labels[2], exact: true })).toBeInViewport();
+  await contents.selectOption({ label: labels[1] });
+  await expect(secondHeading).toBeInViewport();
+  await expect(contents.locator("option:checked")).toHaveText(labels[1]);
+  await expect.poll(() => page.evaluate(() => {
+    const key = Object.keys(localStorage).find((entry) => entry.startsWith("acgn-hub.viewer-progress.v1:"));
+    return key ? Number(localStorage.getItem(key)) : 0;
+  })).toBeGreaterThan(0);
+  await page.getByRole("link", { name: "← 返回下载", exact: true }).click();
+  await waitDownloadReady(page);
+  await expect.poll(() => simulation.closed).toEqual([novelSessionId]);
+  await page.evaluate(() => { location.hash = "/viewer/local/roman-chapter-reader"; });
+  await expect(contents.getByRole("option")).toHaveText(labels);
+  await expect(contents.locator("option:checked")).toHaveText(labels[1]);
+  await expect(secondHeading).toBeInViewport();
 });
 
 for (const mode of ["native", "webview-fallback"] as const) {

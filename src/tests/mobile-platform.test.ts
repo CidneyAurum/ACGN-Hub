@@ -100,11 +100,35 @@ it("normalizes a native nullable error before persisting task status", async () 
 
 it("retries a failed native transfer with its existing partial-file handle", async () => {
   const row: DownloadTask = { id: "retry", engineId: "mobile_http", engineTaskId: "partial", sourceUrl: "https://files.example.org/archive.zip", protocol: "http", directory: "/data/files", state: "failed", totalBytes: 1000, completedBytes: 500, speedBytesPerSecond: 0, files: [], dedupeKey: "retry", createdAt: "2026-11-01", updatedAt: "2026-11-01" };
-  invoke.mockResolvedValue({ engineTaskId: "partial", state: "downloading" });
+  invoke.mockResolvedValueOnce({ engineTaskId: "partial", state: "failed", totalBytes: 1000, completedBytes: 500, speedBytesPerSecond: 0, files: [] })
+    .mockResolvedValueOnce({ engineTaskId: "partial", state: "downloading" });
   const f = fixture([row]);
   await f.manager.retry("retry");
   expect(f.rows()[0]).toMatchObject({ state: "downloading", engineTaskId: "partial", completedBytes: 500 });
-  expect(invoke).toHaveBeenCalledExactlyOnceWith("mobile_http_resume", { taskId: "partial" });
+  expect(invoke).toHaveBeenNthCalledWith(1, "mobile_http_status", { taskId: "partial" });
+  expect(invoke).toHaveBeenNthCalledWith(2, "mobile_http_resume", { taskId: "partial" });
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+it("adopts a still-active ordinary native task when its stored frontend state says failed", async () => {
+  const row: DownloadTask = { id: "retry", engineId: "mobile_http", engineTaskId: "partial", sourceUrl: "https://files.example.org/archive.zip", protocol: "http", directory: "/data/files", state: "failed", totalBytes: 1000, completedBytes: 500, speedBytesPerSecond: 0, files: [], dedupeKey: "retry", createdAt: "2026-11-01", updatedAt: "2026-11-01" };
+  invoke.mockResolvedValue({ engineTaskId: "partial", state: "downloading", totalBytes: 1000, completedBytes: 550, speedBytesPerSecond: 10, files: [] });
+  const f = fixture([row]);
+  await f.manager.retry("retry");
+  expect(f.rows()[0]).toMatchObject({ state: "downloading", engineTaskId: "partial", completedBytes: 550, speedBytesPerSecond: 10 });
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("mobile_http_status", { taskId: "partial" });
+});
+
+it("creates a new ordinary native task with zero progress only after its old record is explicitly missing", async () => {
+  const row: DownloadTask = { id: "retry", engineId: "mobile_http", engineTaskId: "missing", sourceUrl: "https://files.example.org/archive.zip", protocol: "http", directory: "/data/files", state: "failed", totalBytes: 1000, completedBytes: 500, speedBytesPerSecond: 0, files: [], dedupeKey: "retry", createdAt: "2026-11-01", updatedAt: "2026-11-01" };
+  invoke.mockRejectedValueOnce("没有找到安卓下载记录；请从资源页重新添加")
+    .mockResolvedValueOnce({ engineTaskId: "new-native", state: "downloading" });
+  const f = fixture([row]);
+  await f.manager.retry("retry");
+  expect(f.rows()[0]).toMatchObject({ state: "downloading", engineTaskId: "new-native", totalBytes: 0, completedBytes: 0 });
+  expect(invoke).toHaveBeenNthCalledWith(1, "mobile_http_status", { taskId: "missing" });
+  expect(invoke).toHaveBeenNthCalledWith(2, "mobile_http_start", expect.objectContaining({ url: row.sourceUrl }));
+  expect(invoke).toHaveBeenCalledTimes(2);
 });
 
 it("updates a source URL through the same native handle and never sends a filename or account headers", async () => {

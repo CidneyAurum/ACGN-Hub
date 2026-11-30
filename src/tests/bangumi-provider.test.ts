@@ -101,6 +101,34 @@ describe("BangumiProvider", () => {
     });
   });
 
+  it("keeps the reviewed series name and aliases through search and detail while leaving individual volumes alone", async () => {
+    const series = { id: 573423, type: 1, name: "あそびのかんけい", name_cn: "玩玩的恋爱关系", platform: "小说",
+      infobox: [{ key: "别名", value: [{ v: "玩乐关系" }, { v: "桌游咖" }] }] };
+    const volume = { ...series, id: 661517, name: "あそびのかんけい (4)", name_cn: "玩玩的恋爱关系 (4)" };
+    const request = fetcher(response(200, { data: [volume] }), response(200, series), response(200, { data: [series] }));
+    const provider = new BangumiProvider({ fetcher: request, minIntervalMs: 0 });
+    const entries = await provider.search({ keyword: "玩乐关系", type: "novel" });
+    expect(entries).toMatchObject([
+      { id: "bangumi:573423", title: "玩乐关系", originalTitle: series.name, aliases: expect.arrayContaining([series.name_cn, "玩樂關係", "桌游咖"]) },
+      { id: "bangumi:661517", title: volume.name_cn },
+    ]);
+    expect(JSON.parse(String(request.mock.calls[0][1].body)).keyword).toBe("玩乐关系");
+    expect(request.mock.calls[1][0]).toBe("https://api.bgm.tv/v0/subjects/573423");
+    await expect(provider.search({ keyword: "玩玩的恋爱关系", type: "novel" })).resolves.toEqual([entries[0]]);
+    await expect(provider.getById("573423")).resolves.toEqual(entries[0]);
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("can open a reviewed title by its stable ID when the metadata search endpoint is unavailable", async () => {
+    const subject = { id: 573423, type: 1, name: "あそびのかんけい", name_cn: "玩玩的恋爱关系", platform: "小说" };
+    const request = fetcher(response(503, {}), response(200, subject));
+    const provider = new BangumiProvider({ fetcher: request, minIntervalMs: 0, maxRetries: 0 });
+    await expect(provider.search({ keyword: "玩樂關係", type: "novel" })).resolves.toMatchObject([{ id: "bangumi:573423", title: "玩乐关系" }]);
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      "https://api.bgm.tv/v0/search/subjects?limit=20&offset=0", "https://api.bgm.tv/v0/subjects/573423",
+    ]);
+  });
+
   it("keeps an authoritative novel platform despite manga adaptation tags in search and detail", async () => {
     const novel = { id: 613150, type: 1, name: "Novel with a manga adaptation", platform: "小说", tags: [{ name: "漫画", count: 4 }, { name: "轻小说", count: 50 }], rating: { score: 8.2, total: 120 } };
     const manga = { id: 100, type: 1, name: "Manga adapted from prose", platform: "漫画", tags: [{ name: "小说", count: 100 }] };

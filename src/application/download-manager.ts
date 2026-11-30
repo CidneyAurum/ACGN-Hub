@@ -490,6 +490,7 @@ export class DownloadManager {
       let adoptedStatus: DownloadStatus | undefined;
       let createdRemote = false;
       let restartedSource = false;
+      const freshTarget = this.deps.requiresFreshTarget?.(task) === true;
       const freshAria2File = this.isFreshAria2File(task);
       let isolatedFilename: string | undefined;
       let submittingFreshOutput = false;
@@ -546,7 +547,7 @@ export class DownloadManager {
             recoveredSubmission = { ...status, state: "downloading", stage: "connecting" };
           } else if (status) recoveredSubmission = status;
           else remoteId = await add(await target());
-        } else if (task.engineTaskId && this.deps.requiresFreshTarget?.(task)) {
+        } else if (task.engineTaskId && (freshTarget || task.engineId === "mobile_http")) {
           const status = await engine.status(task.engineTaskId, { protocol: task.protocol });
           if (status.state === "completed") completedStatus = status;
           else if (status.state === "downloading") {
@@ -555,7 +556,7 @@ export class DownloadManager {
             remoteId = task.engineTaskId;
             adoptedStatus = status;
           }
-          else if (engine.resumeWithTarget && ["paused", "failed", "queued"].includes(status.state)
+          else if (freshTarget && engine.resumeWithTarget && ["paused", "failed", "queued"].includes(status.state)
             && status.errorCode !== "ENGINE_TASK_NOT_FOUND") {
             const resolved = await target();
             try { await engine.resumeWithTarget(task.engineTaskId, resolved); remoteId = task.engineTaskId; }
@@ -564,7 +565,7 @@ export class DownloadManager {
               remoteId = await add(resolved); restartedSource = true;
             }
           }
-          else if (["failed", "cancelled"].includes(status.state)) {
+          else if (status.errorCode === "ENGINE_TASK_NOT_FOUND" || (freshTarget && ["failed", "cancelled"].includes(status.state))) {
             // Resolve only when a queue slot is available, before cancel can
             // remove a native partial file. Do not persist the resolved URL.
             const resolved = await target();
@@ -621,7 +622,7 @@ export class DownloadManager {
         ...(current.pendingAria2 ? { pendingAria2: undefined } : {}),
         ...(freshAria2File ? { freshOutputRequired: undefined } : {}),
         ...(isolatedFilename ? { filename: isolatedFilename } : {}),
-        ...(restartedSource ? { totalBytes: 0, completedBytes: 0, files: [], tempPath: undefined } : {}),
+        ...(restartedSource || (createdRemote && task.engineId === "mobile_http") ? { totalBytes: 0, completedBytes: 0, files: [], tempPath: undefined } : {}),
         ...(!adoptedStatus?.stage ? { stage: task.protocol === "torrent" ? "fetching_torrent" : task.protocol === "magnet" ? "fetching_metadata" : "connecting" } : {}),
         error: undefined, errorCode: undefined, updatedAt: nowIso() };
       try { await this.save(started); }

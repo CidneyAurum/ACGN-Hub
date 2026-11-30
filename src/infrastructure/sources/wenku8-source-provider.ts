@@ -7,7 +7,8 @@ import { matchAuthorName } from "@/domain/author";
 import { sanitizeFileName } from "@/domain/organization";
 import { createJsonFetcher, type JsonFetcher } from "@/infrastructure/metadata/json-transport";
 import { MemoryCache } from "@/infrastructure/metadata/memory-cache";
-import { timeoutSignal, disposeAbortSignal } from "@/shared/abort-signals";
+import { anySignal, timeoutSignal, disposeAbortSignal } from "@/shared/abort-signals";
+import { abortableRequest } from "@/infrastructure/metadata/abortable-request";
 import { parseDownloadTarget } from "@/shared/validation";
 import { sourceSearchTerms, sourceTitleMatch } from "./source-matching";
 
@@ -86,7 +87,7 @@ export class Wenku8EpubSourceProvider implements SourceProvider {
     const terms = sourceSearchTerms(query.keyword, query.aliases);
     if (!terms.length) return { items: [], hasMore: false };
     const directId = /^\d+$/.test(query.keyword.trim()) ? query.keyword.trim() : undefined;
-    const books = await this.loadCatalog();
+    const books = await this.loadCatalog(query.signal);
     const matched = books.map((book) => ({ book, score: directId === book.aid ? 110
       : Math.max(sourceTitleMatch(book.title, terms, [], { allowShortCjk: true }).score,
         book.author && terms.some((term) => matchAuthorName({ name: book.author!, aliases: [] }, term) === 100) ? 100 : 0) }))
@@ -168,18 +169,19 @@ export class Wenku8EpubSourceProvider implements SourceProvider {
     }
   }
 
-  private async loadCatalog(): Promise<Book[]> {
-    return this.cache.getOrLoad(this.baseUrl, this.cacheTtlMs, () => this.requestCatalog());
+  private async loadCatalog(signal?: AbortSignal): Promise<Book[]> {
+    return this.cache.getOrLoad(this.baseUrl, this.cacheTtlMs, () => this.requestCatalog(signal), signal);
   }
 
-  private async requestCatalog(): Promise<Book[]> {
-    const signal = timeoutSignal(this.timeoutMs);
+  private async requestCatalog(caller?: AbortSignal): Promise<Book[]> {
+    const timed = timeoutSignal(this.timeoutMs);
+    const signal = caller ? anySignal([caller, timed]) : timed;
     try {
-      const response = await this.fetcher(this.baseUrl + "/out/epub_index.json", {
+      const response = await abortableRequest(() => this.fetcher(this.baseUrl + "/out/epub_index.json", {
         method: "GET", headers: { Accept: "application/json" }, signal, timeoutMs: this.timeoutMs,
-      });
+      }), signal);
       if (response.status < 200 || response.status >= 300) throw new Error(`轻小说 EPUB 目录 HTTP ${response.status}`);
-      const payload = await response.json();
+      const payload = await abortableRequest(() => response.json(), signal);
       if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("轻小说 EPUB 目录响应格式无效");
       const entries = Object.entries(payload);
       if (entries.length > 50_000) throw new Error("轻小说 EPUB 目录过大，请检查来源地址");
@@ -198,7 +200,7 @@ export class Wenku8EpubSourceProvider implements SourceProvider {
       }
       if (!books.length) throw new Error("轻小说 EPUB 目录没有有效作品，请检查来源响应");
       return books;
-    } finally { disposeAbortSignal(signal); }
+    } finally { disposeAbortSignal(signal); disposeAbortSignal(timed); }
   }
 }
 
