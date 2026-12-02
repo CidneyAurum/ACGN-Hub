@@ -21,6 +21,19 @@ export interface DownloadNaming {
   message?: string;
 }
 
+export interface OrganizedOutput {
+  sourcePath: string;
+  destinationPath: string;
+}
+
+export function isOrganizedOutputs(value: unknown): value is OrganizedOutput[] {
+  return Array.isArray(value) && value.length <= 5_000 && value.every((entry: unknown) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry) || Object.keys(entry).length !== 2) return false;
+    const { sourcePath, destinationPath } = entry as Partial<OrganizedOutput>;
+    return [sourcePath, destinationPath].every((path) => typeof path === "string" && !!path.trim() && !/[\u0000-\u001f]/.test(path));
+  });
+}
+
 export interface DownloadDiagnostics {
   stage?: DownloadStage;
   /** Connected peers reported by the BT engine, rather than a public swarm estimate. */
@@ -70,6 +83,8 @@ export interface DownloadTask extends DownloadDiagnostics {
   seeders?: number;
   errorCode?: string;
   files: string[];
+  /** Individual files moved to the library. The engine's registered paths remain in files. */
+  organizedOutputs?: OrganizedOutput[];
   tempPath?: string;
   finalPath?: string;
   error?: string;

@@ -74,7 +74,9 @@ export interface MockNetwork {
 const coverSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="560" viewBox="0 0 400 560"><defs><linearGradient id="g" x2="1" y2="1"><stop stop-color="#adccb9"/><stop offset="1" stop-color="#334f64"/></linearGradient></defs><path fill="url(#g)" d="M0 0h400v560H0z"/><circle cx="292" cy="127" r="55" fill="#e6e9c9" opacity=".8"/><path fill="#557d7a" d="m0 360 110-140 106 110 70-75 114 130v175H0z"/><path fill="#254955" d="m0 442 140-99 150 108 110-54v163H0z"/><path fill="#d7e0d4" d="m175 438 27-151 22 151-15 83h-20z"/><path fill="#e8e7d8" d="m181 290 41-1-11-39-19 1z"/></svg>`;
 
 export const test = base.extend<{ mockNetwork: MockNetwork; browserErrors: string[] }>({
-  mockNetwork: [async ({ page }, use, testInfo) => {
+  mockNetwork: [async ({ page, baseURL }, use, testInfo) => {
+    if (!baseURL) throw new Error("E2E network fixtures require a configured baseURL.");
+    const appOrigin = new URL(baseURL).origin;
     const network: MockNetwork = { aria2Failure: false, searchEmpty: false, completeTransfers: false, calls: [], unexpected: [], taskStates: new Map(), sourceCalls: [],
       seasonCalls: [], seasonNamesByQuarter: false, seasonFailures: new Set(), seasonGates: new Map(),
       aria2Statuses: new Map(), aria2StatusErrors: new Map(), aria2ActionGates: new Map(), loseNextAria2AddReceipt: false, aria2LostAddReceipts: [] };
@@ -82,7 +84,8 @@ export const test = base.extend<{ mockNetwork: MockNetwork; browserErrors: strin
     await page.route("**/*", async (route) => {
       const request = route.request();
       const url = new URL(request.url());
-      if (url.origin === "http://127.0.0.1:1420") return route.continue();
+      const mockedRpc = url.hostname === "127.0.0.1" && url.pathname === "/jsonrpc" && request.method() === "POST";
+      if (url.origin === appOrigin && !mockedRpc) return route.continue();
       const json = (body: unknown) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
       if (url.hostname === "api.bgm.tv") {
         if (url.pathname === "/calendar") return json(Array.from({ length: 7 }, (_, index) => ({ weekday: { id: index + 1, cn: "周" + (index + 1) }, items: [{ ...bangumiDetailsFixture, air_date: "2023-09-29", collection: { doing: 100 } }] })));
@@ -138,7 +141,7 @@ export const test = base.extend<{ mockNetwork: MockNetwork; browserErrors: strin
       if (url.hostname === "image.mangabz.com") {
         return route.fulfill({ status: 200, contentType: "image/svg+xml", body: coverSvg });
       }
-      if (url.hostname === "127.0.0.1" && url.pathname === "/jsonrpc") {
+      if (mockedRpc) {
         const input = request.postDataJSON() as { id: string; method: string; params: unknown[] };
         network.calls.push(input);
         if (network.aria2Failure) return json({ jsonrpc: "2.0", id: input.id, error: { code: -32000, message: "固定测试引擎：RPC Secret 不正确" } });

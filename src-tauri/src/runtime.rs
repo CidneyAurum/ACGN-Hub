@@ -1486,6 +1486,7 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn embedded_aria2_accepts_magnet_and_follows_local_torrent_without_public_peers() {
         struct Engine {
@@ -1529,7 +1530,6 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        #[cfg(windows)]
         command.creation_flags(0x08000000);
         let engine = Engine {
             process: command.spawn().unwrap(),

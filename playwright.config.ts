@@ -1,5 +1,13 @@
 import { defineConfig } from "@playwright/test";
 
+const port = Number(process.env.E2E_PORT ?? 1420);
+if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("E2E_PORT must be an integer from 1 to 65535.");
+const origin = `http://127.0.0.1:${port}`;
+const runDirectory = port === 1420 ? ".work/e2e" : `.work/e2e/port-${port}`;
+const preview = process.env.E2E_PREVIEW === "1";
+const addressOptions = `--host 127.0.0.1 --port ${port} --strictPort`;
+const previewDirectory = `${runDirectory}/preview-dist`;
+
 export default defineConfig({
   testDir: "./tests/e2e",
   testMatch: "**/*.spec.ts",
@@ -8,10 +16,10 @@ export default defineConfig({
   retries: 0,
   timeout: 30_000,
   expect: { timeout: 8_000 },
-  outputDir: ".work/e2e/test-results",
-  reporter: [["list"], ["html", { outputFolder: ".work/e2e/report", open: "never" }]],
+  outputDir: `${runDirectory}/test-results`,
+  reporter: [["list"], ["html", { outputFolder: `${runDirectory}/report`, open: "never" }]],
   use: {
-    baseURL: "http://127.0.0.1:1420",
+    baseURL: origin,
     channel: "chrome",
     headless: true,
     viewport: { width: 1440, height: 1000 },
@@ -20,10 +28,11 @@ export default defineConfig({
     screenshot: "only-on-failure",
   },
   webServer: {
-    command: process.env.E2E_PREVIEW === "1"
-      ? "npm run build && npx vite preview --host 127.0.0.1 --port 1420 --strictPort"
-      : "npm run dev -- --host 127.0.0.1 --port 1420 --strictPort",
-    url: "http://127.0.0.1:1420",
+    command: preview
+      ? `npm run build -- --outDir ${previewDirectory} && npx vite preview ${addressOptions} --outDir ${previewDirectory}`
+      : `npm run dev -- ${addressOptions}`,
+    env: { ACGN_E2E_VITE_CACHE: `${runDirectory}/vite-cache` },
+    url: origin,
     timeout: 60_000,
     reuseExistingServer: false,
     stdout: "pipe",

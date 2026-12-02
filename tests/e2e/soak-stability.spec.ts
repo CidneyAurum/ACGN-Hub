@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
 import { test, expect, seasonAnimeTitle } from "./fixtures";
 import type { SourceConfig } from "../../src/domain/source";
@@ -86,7 +86,6 @@ test.use({ timezoneId: "Asia/Shanghai", trace: "on" });
 
 test("48 rounds preserve category, navigation, refresh boundaries and user state under mixed interactions", async ({ page, mockNetwork, browserErrors }, testInfo) => {
   test.setTimeout(180_000);
-  await mkdir(".work/e2e", { recursive: true });
   const network = await installSoakNetwork(page);
   mockNetwork.seasonNamesByQuarter = true;
   const savedSource: SourceConfig = { id: "soak-source", type: "copymanga", name: "保留的来源", url: "https://mapi.hotmangasg.com", token: "soak-synthetic-token", enabled: false, createdAt: "2026-10-30T00:00:00Z", updatedAt: "2026-10-30T00:00:00Z" };
@@ -222,13 +221,13 @@ test("48 rounds preserve category, navigation, refresh boundaries and user state
     await assertCurrent("anime", "heat");
     expect(mockNetwork.seasonCalls.some((call) => call.key === "2027-Q1")).toBe(true);
     expect(await snapshot()).toEqual(baseline);
-    await page.screenshot({ path: ".work/e2e/soak-stability-final.png", animations: "disabled" });
+    await page.screenshot({ path: testInfo.outputPath("soak-stability-final.png"), animations: "disabled" });
   } finally {
     releases.forEach((release) => release());
     const report = { completedRounds: rounds.length, requestedRounds: 48, operations, bookRequests: network.books.length, seasonRequests: mockNetwork.seasonCalls.length,
       ...network.metrics(), browserErrors, peakCoverDom: Math.max(0, ...rounds.map((round) => Number(round.images))), peakCardDom: Math.max(0, ...rounds.map((round) => Number(round.cards))),
       memoryNote: "Heap samples are observations only; no leak or leak-free claim is inferred from GC-dependent values.", rounds, bookCalls: network.books, seasonCalls: mockNetwork.seasonCalls };
-    await writeFile(".work/e2e/soak-stability-metrics.json", JSON.stringify(report, null, 2) + "\n");
+    await writeFile(testInfo.outputPath("soak-stability-metrics.json"), JSON.stringify(report, null, 2) + "\n");
     await testInfo.attach("soak-stability-metrics", { body: Buffer.from(JSON.stringify(report, null, 2)), contentType: "application/json" });
   }
 });

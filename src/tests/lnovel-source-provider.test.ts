@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LNovelSourceProvider } from "@/infrastructure/sources/lnovel-source-provider";
+import { canonicalLNovelWorkLink, lNovelWorkIdFromInput } from "@/infrastructure/sources/lnovel-links";
 import type { JsonFetcher } from "@/infrastructure/metadata/json-transport";
 import { novelHtmlToText } from "@/infrastructure/sources/novel-text";
 
@@ -49,6 +50,43 @@ function volumeDownloadFixture(host: string, count: number) {
 const output = { incomingRoot: "D:\\Incoming", outputRoot: "D:\\Library", outputPath: "D:\\Library\\第一卷.txt" };
 
 describe("LNovelSourceProvider", () => {
+  it("normalizes official work links and keeps numeric IDs in their source context", () => {
+    const official = "https://lnovel.animes.garden";
+    const work = official + "/bili/novel/4649";
+    expect(canonicalLNovelWorkLink(work + "?ref=tracking#volumes")).toBe(work);
+    expect(canonicalLNovelWorkLink("lnovel.animes.garden/api/bili/novel/004649")).toBe(work);
+    expect(canonicalLNovelWorkLink("4649")).toBeUndefined();
+    expect(canonicalLNovelWorkLink(work + "/vol/1")).toBeUndefined();
+    expect(canonicalLNovelWorkLink("https://lnovel.animes.garden.fake/bili/novel/4649")).toBeUndefined();
+    expect(canonicalLNovelWorkLink("https://user@lnovel.animes.garden/bili/novel/4649")).toBeUndefined();
+    expect(lNovelWorkIdFromInput(work, "https://custom-books.example")).toBeUndefined();
+    expect(lNovelWorkIdFromInput("4649", "https://custom-books.example")).toBe(4649);
+    expect(lNovelWorkIdFromInput("https://custom-books.example/novel/7", "https://custom-books.example")).toBe(7);
+  });
+
+  it("does not send a non-work or foreign link to the title catalogue", async () => {
+    const fetcher = vi.fn<JsonFetcher>();
+    const provider = new LNovelSourceProvider(undefined, { fetcher });
+    for (const keyword of [
+      "https://lnovel.animes.garden/bili/novel/4649/vol/1",
+      "https://lnovel.animes.garden.fake/bili/novel/4649",
+      "https://user@lnovel.animes.garden/bili/novel/4649",
+    ]) {
+      await expect(provider.search({ keyword, aliases: [], mediaType: "novel" })).resolves.toEqual([]);
+    }
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("keeps separately catalogued works when simplified characters have two traditional readings", async () => {
+    const fetcher: JsonFetcher = async (url) => {
+      if (new URL(url).pathname !== "/api/bili/novels") throw new Error("No additional catalogue items");
+      return response({ ok: true, data: [{ nid: 7, name: "發卡風波" }, { nid: 8, name: "髮卡風波" }] });
+    };
+    const provider = new LNovelSourceProvider("https://han-title.example", { fetcher });
+    const result = await provider.search({ keyword: "发卡风波", aliases: [], mediaType: "novel" });
+    expect(result.map(({ sourceItemId, title }) => [sourceItemId, title])).toEqual([["7", "發卡風波"], ["8", "髮卡風波"]]);
+  });
+
   it("exposes more than twelve matching works and pages the cached catalogue without duplicates", async () => {
     const fetcher = vi.fn<JsonFetcher>().mockResolvedValue(response({ ok: true, data: Array.from({ length: 47 }, (_, index) => ({
       nid: index + 1, name: `异世界作品 ${index + 1}`,

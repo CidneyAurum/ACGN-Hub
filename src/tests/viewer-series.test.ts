@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { resourceBookEdition } from "@/domain/book-reading-edition";
 import type { DownloadTask } from "@/domain/download";
 import type { LocalDownloadTask } from "@/domain/local-download";
 import { buildViewerSeries } from "@/domain/viewer-series";
-import type { ResourceItem } from "@/domain/resource";
+import { resourceBookUnitNumber, type ResourceItem } from "@/domain/resource";
 
 const root = "D:\\ACGN-E2E\\Library";
 
@@ -28,19 +29,49 @@ function series(current: { collection: "local" | "engine"; id: string; file?: st
 }
 
 describe("viewer series grouping", () => {
+  it("uses an explicit volume before stored ordering and rejects invalid ordering metadata", () => {
+    expect(resourceBookUnitNumber({ volume: 2, chapter: 5, metadata: { volumeOrder: 7 } })).toBe(2);
+    expect(resourceBookUnitNumber({ chapter: 5, metadata: { volumeOrder: 100_000 } })).toBe(100_000);
+    for (const order of [0, -1, 2.5, 100_001, "2", NaN]) {
+      expect(resourceBookUnitNumber({ volume: NaN, chapter: 0, episode: 3, metadata: { volumeOrder: order } })).toBe(0);
+    }
+    expect(resourceBookUnitNumber({ episode: 0, metadata: {} })).toBe(0);
+  });
+
   it("keeps the selected EPUB quality while continuing past other copies of the current volume", () => {
     const tasks = [engine("one-default", [`${root}\\book-v1-default.epub`], { mediaId: "book", resourceId: "one-default" }),
       engine("one-orig", [`${root}\\book-v1-orig.epub`], { mediaId: "book", resourceId: "one-orig" }),
       engine("two", [`${root}\\book-v2.epub`], { mediaId: "book", resourceId: "two" })];
     const resources: ResourceItem[] = tasks.map((task) => ({ id: task.resourceId!, sourceId: "wenku8", sourceItemId: "1", mediaId: "book", title: "作品", protocol: "http", targetUrl: "https://example.test/" + task.id,
-      volume: task.id === "two" ? 2 : 1, metadata: { seriesTitle: "作品", volumeTitle: task.id === "two" ? "第二卷" : "第一卷", imageQuality: task.id === "one-orig" ? "orig" : "default" }, createdAt: "2026-11-02" }));
+      metadata: { seriesTitle: "作品", volumeTitle: "第1卷", volumeOrder: task.id === "two" ? 2 : 1, imageQuality: task.id === "one-orig" ? "orig" : "default" }, createdAt: "2026-11-02" }));
     const input = { localTasks: [], engineTasks: tasks, resources, configuredRoots: [root], ownedLocalOutput: () => undefined };
     const selected = buildViewerSeries({ ...input, current: { collection: "engine", id: "one-orig" } });
     expect(selected.items.map((item) => item.id)).toEqual(["one-default", "one-orig", "two"]);
+    expect(selected.items.map((item) => item.unitNumber)).toEqual([1, 1, 2]);
     expect(selected.items[selected.currentIndex].id).toBe("one-orig");
     expect(selected.next?.id).toBe("two");
     expect(selected.previous).toBeUndefined();
     expect(buildViewerSeries({ ...input, current: { collection: "engine", id: "one-default" } }).next?.id).toBe("two");
+  });
+
+  it("recovers the order of same-named legacy TXT volumes only from the exact saved work and resource", () => {
+    const mediaId = "source:lnovel-fixture:7";
+    const resources: ResourceItem[] = [
+      { id: "r2", sourceId: "lnovel", sourceItemId: "7", mediaId: "other-work", title: "无关作品", protocol: "http",
+        targetUrl: "https://example.test/r2", metadata: { volumeOrder: 30 }, createdAt: "2026-11-02" },
+      ...[1, 2].map((order): ResourceItem => ({ id: `r${order}`, sourceId: "lnovel", sourceItemId: "7", mediaId, title: "作品", protocol: "http",
+        targetUrl: `https://example.test/r${order}`, metadata: { volumeOrder: order }, createdAt: "2026-11-02" })),
+    ];
+    const localTasks = [
+      local("two", "a.txt", { kind: "novel", reading: { mediaId, resourceId: "r2", seriesTitle: "作品", unitTitle: "第1卷" } }),
+      local("one", "z.txt", { kind: "novel", reading: { mediaId, resourceId: "r1", seriesTitle: "作品", unitTitle: "第1卷", unitNumber: 1 } }),
+    ];
+    const input = { localTasks, engineTasks: [], resources, configuredRoots: [root],
+      ownedLocalOutput: (id: string) => localTasks.find((task) => task.id === id)?.outputPath, current: { collection: "local", id: "one" } };
+    const selected = buildViewerSeries(input);
+    expect(selected.items.map(({ id, unitNumber }) => [id, unitNumber])).toEqual([["one", 1], ["two", 2]]);
+    expect(selected.next?.id).toBe("two");
+    expect(buildViewerSeries({ ...input, resources: resources.slice(0, 1) }).next).toBeUndefined();
   });
 
   it("requires an explicit choice for an ambiguous adjacent volume without skipping it", () => {
@@ -62,16 +93,20 @@ describe("viewer series grouping", () => {
   });
 
   it("continues source EPUB volumes by saved volume identity even after files are renamed", () => {
-    const tasks = [engine("two", [`${root}\\后来改的名字.epub`], { mediaId: "book", resourceId: "r2" }),
-      engine("one", [`${root}\\1-v01.epub`], { mediaId: "book", resourceId: "r1" }),
-      engine("other", [`${root}\\同作品其它译本.epub`], { mediaId: "book", resourceId: "r3" })];
-    const resource = (id: string, volume: number, sourceId = "wenku8"): ResourceItem => ({ id, sourceId, sourceItemId: "1", mediaId: "book", title: "文学少女", protocol: "http", targetUrl: "https://example.test/" + id, volume,
-      metadata: { seriesTitle: "文学少女", volumeTitle: volume === 1 ? "渴望死亡的小丑" : "渴求真爱的幽灵" }, createdAt: "2026-11-02" });
+    const mediaId = "source:catalogue:1";
+    const sourceDisplayName = { type: "wenku8_epub", catalogue: "a".repeat(64), itemId: "1" };
+    const tasks = [engine("two", [`${root}\\后来改的名字.epub`], { mediaId, resourceId: "r2" }),
+      engine("one", [`${root}\\1-v01.epub`], { mediaId, resourceId: "r1" }),
+      engine("other", [`${root}\\同作品其它译本.epub`], { mediaId, resourceId: "r3" })];
+    const resource = (id: string, volume: number, sourceId = "wenku8"): ResourceItem => ({ id, sourceId, sourceItemId: "1", mediaId, title: "文学少女", protocol: "http", targetUrl: "https://example.test/" + id, volume,
+      metadata: { seriesTitle: "文学少女", volumeTitle: volume === 1 ? "渴望死亡的小丑" : "渴求真爱的幽灵", sourceDisplayName }, createdAt: "2026-11-02" });
     const resources = [resource("r1", 1), resource("r2", 2), resource("r3", 3, "other-edition")];
     const input = { localTasks: [], engineTasks: tasks, resources, configuredRoots: [root], current: { collection: "engine", id: "one" }, ownedLocalOutput: () => undefined };
-    expect(buildViewerSeries(input)).toMatchObject({ title: "文学少女", currentIndex: 0, next: { id: "two", unitNumber: 2 } });
+    expect(buildViewerSeries(input)).toMatchObject({ title: "文学少女", sourceDisplayName, currentIndex: 0, next: { id: "two", unitNumber: 2 } });
     expect(buildViewerSeries(input).items.map((item) => item.id)).toEqual(["one", "two"]);
-    expect(buildViewerSeries({ ...input, resources: resources.map((item) => ({ ...item, mediaId: "unrelated" })) }).items.every((item) => item.unitNumber === undefined && item.unitTitle === undefined)).toBe(true);
+    const unassociated = buildViewerSeries({ ...input, resources: resources.map((item) => ({ ...item, mediaId: "unrelated" })) });
+    expect(unassociated.sourceDisplayName).toBeUndefined();
+    expect(unassociated.items.every((item) => item.unitNumber === undefined && item.unitTitle === undefined)).toBe(true);
   });
   it("sorts explicit manga chapters numerically and exposes next/previous routes", () => {
     const tasks = [
@@ -97,6 +132,23 @@ describe("viewer series grouping", () => {
     ];
     const result = series({ collection: "local", id: "one" }, tasks);
     expect(result.items.map((item) => item.id)).toEqual(["one", "two"]);
+  });
+
+  it("keeps downloads from different catalogues separate when their local source and edition IDs match", () => {
+    const sourceDisplayName = { type: "copymanga", catalogue: "a".repeat(64), itemId: "work" } as const;
+    const reading = { mediaId: "source:catalogue:work", editionId: "catalogue-work", seriesTitle: "作品" };
+    const tasks = [
+      local("first", "第1话.cbz", { reading: { ...reading, sourceDisplayName, unitNumber: 1 } }),
+      local("second", "第2话.cbz", { reading: { ...reading, sourceDisplayName, unitNumber: 2 } }),
+      local("other", "第3话.cbz", { reading: { ...reading, sourceDisplayName: { ...sourceDisplayName, catalogue: "b".repeat(64) }, unitNumber: 3 } }),
+      local("legacy1", "第4话.cbz", { reading: { ...reading, unitNumber: 4 } }),
+      local("legacy2", "第5话.cbz", { reading: { ...reading, unitNumber: 5 } }),
+    ];
+    const first = series({ collection: "local", id: "first" }, tasks);
+    expect(first.sourceDisplayName).toEqual(sourceDisplayName);
+    expect(first.items.map(({ id }) => id)).toEqual(["first", "second"]);
+    expect(series({ collection: "local", id: "other" }, tasks).items.map(({ id }) => id)).toEqual(["other"]);
+    expect(series({ collection: "local", id: "legacy1" }, tasks).items.map(({ id }) => id)).toEqual(["legacy1", "legacy2"]);
   });
 
   it("keeps simplified/traditional legacy titles separate when no authoritative association exists", () => {
@@ -180,6 +232,44 @@ describe("viewer series grouping", () => {
     expect(series({ collection: "local", id: "new1" }, tasks).items.map((item) => item.id)).toEqual(["new1", "new2"]);
     expect(series({ collection: "local", id: "old" }, tasks).items.map((item) => item.id)).toEqual(["old"]);
     expect(series({ collection: "local", id: "legacy" }, tasks).items.map((item) => item.id)).toEqual(["legacy"]);
+  });
+
+  it("keeps the captured translation track when the same chapter's resource record changes", () => {
+    const a = "8469dc76-f690-483b-a59f-8e8792dde926";
+    const b = "fe7f7131-be5e-4d74-bf57-32224abce4a6";
+    const make = (id: string, chapter: number, language: string, groups: string[]): ResourceItem => ({
+      id, mediaId: "bangumi:1", sourceId: "mangadex:https://api.mangadex.org", sourceItemId: "book",
+      title: "作品", chapter, protocol: "http", targetUrl: `https://example.test/${id}`, createdAt: "2026-12-02",
+      metadata: { translatedLanguage: language, scanlationGroupIds: groups, seriesTitle: "作品" },
+    });
+    const start = make("one", 1, "zh", [a, b]);
+    const differentGroup = make("two", 2, "zh", [a]);
+    const differentLanguage = make("three", 3, "zh-tw", [a, b]);
+    const next = make("four", 4, "zh", [b, a, b]);
+    const noGroups = make("five", 5, "zh", []);
+    const unknown = make("six", 6, "zh", []);
+    delete unknown.metadata.scanlationGroupIds;
+    expect(resourceBookEdition(unknown)).not.toBe(resourceBookEdition(noGroups));
+    const locals = [start, differentGroup, differentLanguage, next].map((r) => local(r.id, `${r.id}.cbz`, {
+      reading: { mediaId: r.mediaId, resourceId: r.id, unitNumber: r.chapter, seriesTitle: r.title, bookEdition: resourceBookEdition(r) },
+    }));
+    const result = buildViewerSeries({ localTasks: locals, engineTasks: [], configuredRoots: [root],
+      resources: [make("one", 1, "zh-tw", [a, b]), differentGroup, differentLanguage, next],
+      current: { collection: "local", id: "one" }, ownedLocalOutput: (id) => locals.find((task) => task.id === id)?.outputPath });
+    expect(result.items.map(({ id }) => id)).toEqual(["one", "four"]);
+    expect(result.next?.id).toBe("four");
+  });
+
+  it("separates different CopyManga groups and account revisions without tracking credentials", () => {
+    const base = { id: "copy", type: "copymanga" as const, name: "拷贝漫画", url: "https://example.test", enabled: true,
+      token: "fixture-secret", endpointRevision: "first", createdAt: "2026-12-02", updatedAt: "2026-12-02" };
+    const copy = { sourceId: "copymanga:https://example.test", sourceItemId: "work", metadata: { groupWord: "main" } };
+    const edition = resourceBookEdition(copy, base);
+    expect(edition).toBeTruthy();
+    expect(edition).not.toContain(base.token);
+    expect(resourceBookEdition({ ...copy, metadata: { groupWord: "extras" } }, base)).not.toBe(edition);
+    expect(resourceBookEdition(copy, { ...base, endpointRevision: "second" })).not.toBe(edition);
+    expect(resourceBookEdition({ ...copy, metadata: { ...copy.metadata, bookEdition: edition } })).toBe(edition);
   });
 
   it("keeps unknown units in a confirmed association with stable natural filename order", () => {

@@ -1,3 +1,4 @@
+import { bookDownloadUnitSuffix } from "./book-download-output";
 import type { DownloadTask } from "./download";
 import type { Media } from "./media";
 import type { ResourceItem } from "./resource";
@@ -36,7 +37,7 @@ export function buildCompletedDownloadName(input: CompletedDownloadNameInput): C
   const video = VIDEO_EXTENSIONS.has(lowerExtension);
   if (!video && lowerExtension !== ".cbz" && lowerExtension !== ".txt") return keep("此文件类型不自动改名");
   if (media && task.mediaId && task.mediaId !== media.id) return keep("关联作品与下载任务不一致，保留原名");
-  if (resource && task.resourceId && task.resourceId !== resource.id) return keep("关联资源与下载任务不一致，保留原名");
+  if (resource && task.resourceId && (task.resourceId !== resource.id || task.mediaId !== resource.mediaId)) return keep("关联资源与下载任务不一致，保留原名");
   if (media && resource?.mediaId && media.id !== resource.mediaId) return keep("资源属于其它作品，保留原名");
   const title = preferredTitle(media, resource);
   if (!title) return keep("缺少可靠的作品名称，保留原名");
@@ -74,7 +75,7 @@ export function buildCompletedDownloadName(input: CompletedDownloadNameInput): C
   // A chapter/volume label is part of the identity, not disposable title text.
   const cleanLabel = cleanName(label);
   if (!cleanLabel || cleanLabel.length > 120) return keep("章节或卷名称不明确或过长，保留原名");
-  return { filePath, newFileName: compose(title, ` - ${cleanLabel}`, extension) };
+  return { filePath, newFileName: compose(title, ` - ${cleanLabel}${bookDownloadUnitSuffix(stem)}`, extension) };
 }
 
 function preferredTitle(media?: Media, resource?: ResourceItem): string {

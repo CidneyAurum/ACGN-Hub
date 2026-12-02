@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { previewCompletedName } from "@/application/completed-download-naming";
 import { buildCompletedDownloadName } from "@/domain/download-naming";
 import type { DownloadTask } from "@/domain/download";
 import type { Media } from "@/domain/media";
@@ -30,6 +31,18 @@ describe("completed download naming proposals", () => {
     expect(result.newFileName).toBeUndefined();
     const named = buildCompletedDownloadName({ task: task("unknown.MP4"), media, resource: resource({ episode: 1, resolution: "1080p", language: "zh-CN" }) });
     expect(named.newFileName).toBe("学生会也有洞！ - 第01话 [1080p] [简中].MP4");
+  });
+
+  it("uses the matching work's metadata when two resources share an ID", async () => {
+    const otherMedia = { ...media, id: "bangumi:9", title: "另一部动画" };
+    const linked = [resource({ episode: 1 }), resource({ mediaId: otherMedia.id, episode: 3 })];
+    const findResource = vi.fn(async (id: string, mediaId: string | undefined) => linked.find((row) => row.id === id && row.mediaId === mediaId));
+    const sources = { findResource, findMedia: async (id: string) => [media, otherMedia].find((row) => row.id === id) };
+    const original = task("video.mp4", { resourceId: linked[0].id });
+    await expect(previewCompletedName(original, sources)).resolves.toMatchObject({ newFileName: `${media.title} - 第01话.mp4` });
+    await expect(previewCompletedName({ ...original, mediaId: otherMedia.id }, sources)).resolves.toMatchObject({ newFileName: `${otherMedia.title} - 第03话.mp4` });
+    expect(findResource.mock.calls).toEqual([[linked[0].id, media.id], [linked[0].id, otherMedia.id]]);
+    await expect(previewCompletedName(original, { ...sources, findResource: async () => linked[1] })).resolves.toMatchObject({ reason: "关联资源与下载任务不一致，保留原名" });
   });
 
   it("prefers the saved Chinese title and can recover a real raw name_cn without translating", () => {
@@ -101,6 +114,31 @@ describe("completed download naming proposals", () => {
     expect(buildCompletedDownloadName({ task: task("source.cbz"), media: manga, resource: resource({ metadata: { chapterName: "第01话 开始" } }) }).newFileName).toBe("学生会也有洞！ - 第01话 开始.cbz");
     expect(buildCompletedDownloadName({ task: task("source.txt"), media: { ...media, type: "novel" }, resource: resource({ metadata: { volumeTitle: "第一卷 相遇" } }) }).newFileName).toBe("学生会也有洞！ - 第一卷 相遇.txt");
     expect(buildCompletedDownloadName({ task: task("Readable - Chapter 01.cbz"), media: manga }).newFileName).toBeUndefined();
+  });
+
+  it.each([
+    { type: "manga", extension: ".CBZ", label: "第一话", metadataKey: "chapterName" },
+    { type: "novel", extension: ".TXT", label: "第一卷", metadataKey: "volumeTitle" },
+  ] as const)("keeps different output suffixes for same-named $type units", ({ type, extension, label, metadataKey }) => {
+    const book = { ...media, type, title: "新作品名" };
+    for (const suffix of [" [0123456789abcdef01234567]", " [89abcdef0123456789abcdef]"]) {
+      const download = task(`旧作品名 - ${label}${suffix}${extension}`, { resourceId: "resource" });
+      const selected = resource({ metadata: { [metadataKey]: label } });
+      expect(buildCompletedDownloadName({ task: download, media: book, resource: selected }).newFileName)
+        .toBe(`新作品名 - ${label}${suffix}${extension}`);
+    }
+  });
+
+  it("truncates a long title without losing the unit suffix or splitting a surrogate pair", () => {
+    const suffix = " [0123456789abcdef01234567]";
+    const label = "第01卷" + "卷".repeat(115);
+    const novel = { ...media, type: "novel" as const, title: "小说" + "😀".repeat(80) };
+    const download = task(`原标题${suffix}.txt`, { resourceId: "resource" });
+    const named = buildCompletedDownloadName({ task: download, media: novel, resource: resource({ metadata: { volumeTitle: label } }) });
+
+    expect(named.newFileName!.length).toBeLessThanOrEqual(180);
+    expect(named.newFileName).toMatch(/^小说(?:😀)+ - /u);
+    expect(named.newFileName!.endsWith(` - ${label}${suffix}.txt`)).toBe(true);
   });
 
   it("omits a conflicting resolution instead of claiming an unsupported quality and rejects conflicting seasons", () => {

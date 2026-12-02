@@ -5,7 +5,13 @@ use std::io::Write;
 use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
 
-pub(crate) fn validated_media(path: &str, allowed_root: &str) -> Result<PathBuf, String> {
+#[derive(PartialEq, Eq)]
+pub(crate) struct ValidatedMediaPath {
+    pub root: PathBuf,
+    pub path: PathBuf,
+}
+
+pub(crate) fn validated_media_path(path: &str, allowed_root: &str) -> Result<ValidatedMediaPath, String> {
     let root = std::fs::canonicalize(absolute_path(allowed_root, "下载文件根目录")?)
         .map_err(|error| format!("下载文件根目录不可用：{error}"))?;
     if !root.is_dir() {
@@ -29,7 +35,11 @@ pub(crate) fn validated_media(path: &str, allowed_root: &str) -> Result<PathBuf,
     }
     // ShellExecute and some associated applications do not accept the verbatim
     // \\?\ prefix produced by canonicalize. Simplify only after all checks.
-    Ok(dunce::simplified(&path).to_path_buf())
+    Ok(ValidatedMediaPath { root, path: dunce::simplified(&path).to_path_buf() })
+}
+
+pub(crate) fn validated_media(path: &str, allowed_root: &str) -> Result<PathBuf, String> {
+    Ok(validated_media_path(path, allowed_root)?.path)
 }
 
 #[tauri::command]

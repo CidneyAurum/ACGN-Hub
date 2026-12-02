@@ -25,7 +25,9 @@ async function updateSource(page: Page, id: string, changed: Partial<SourceConfi
     const store = useSourceConfigStore();
     const current = store.configs.find((item: SourceConfig) => item.id === id);
     if (!current) throw new Error("Expected saved source absent");
-    await store.save({ ...current, ...changed });
+    const { lastHealth, updatedAt: _updatedAt, ...patch } = changed;
+    const latest = await store.patch(current, patch);
+    if (lastHealth) await store.recordHealth(latest, lastHealth);
   }, { id, changed });
 }
 

@@ -10,6 +10,8 @@ export interface MetadataSearchQuery {
 export type SearchMatchReason =
   | "exact"
   | "alias"
+  | "confirmed_alias"
+  | "author"
   | "prefix"
   | "contains"
   | "pinyin"

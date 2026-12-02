@@ -63,6 +63,7 @@ describe("LocalStorageSourceConfigRepository", () => {
       enabled: false,
       createdAt: "2026-08-17T00:00:00.000Z",
       updatedAt: "2026-08-17T01:00:00.000Z",
+      connectionRevision: "connection-1", endpointRevision: "endpoint-1",
       lastHealth: { ok: false, checkedAt: "2026-08-17T01:00:00.000Z", message: "HTTP 503" },
     };
     await repository.initialize();
@@ -116,5 +117,17 @@ describe("retired sources in existing SQLite records", () => {
     database.execute.mockClear();
     await expect(repository.list()).rejects.toThrow("已损坏");
     expect(database.execute).not.toHaveBeenCalled();
+  });
+
+  it("writes and restores an optional connection revision in the SQLite configuration JSON", async () => {
+    const repository = new SqliteSourceConfigRepository();
+    await repository.initialize();
+    const config = { id: "active", type: "rss" as const, name: "原目录", url: "https://configured.example/feed", enabled: true,
+      connectionRevision: "connection-1", endpointRevision: "endpoint-1", createdAt: "2026-01-01", updatedAt: "2026-01-02" };
+    await repository.upsert(config);
+    const configuration = database.execute.mock.lastCall?.[1][2];
+    expect(JSON.parse(configuration)).toMatchObject({ connectionRevision: config.connectionRevision, endpointRevision: config.endpointRevision });
+    database.select.mockResolvedValue([{ source_id: config.id, enabled: 1, updated_at: config.updatedAt, config_json: configuration }]);
+    await expect(repository.list()).resolves.toEqual([config]);
   });
 });

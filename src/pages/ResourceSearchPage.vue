@@ -15,12 +15,23 @@ import { createSourceProvider } from "@/infrastructure/sources/create-source-pro
 import { isAndroidRuntime, isTauriRuntime } from "@/shared/runtime";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { DEFAULT_RESOURCE_SOURCE_CONFIGS } from "@/infrastructure/sources/default-sources";
+import { isNovelWorkCatalogue } from "@/domain/source-title-evidence";
+import { normalizeSourceTitle } from "@/infrastructure/sources/source-matching";
+import { identifySourceWorkLink, sourceMatchesWorkLink } from "@/infrastructure/sources/source-work-links";
+import { sourceWorkResourceSearchLocation } from "@/router/source-work-link";
+import { canConfirmSourceCandidate, matchesConfirmedSourceWork, supportsConfirmedSourceWork } from "@/domain/confirmed-source-work";
+import { useConfirmedSourceWorksStore } from "@/stores/confirmed-source-works";
+import { useMediaTitlesStore } from "@/stores/media-titles";
+import { sourceDisplayNameIdentity } from "@/domain/source-display-name";
+import { exactSourceMediaId, sourceEndpointRevision } from "@/domain/exact-source-work";
 
 const route = useRoute();
 const router = useRouter();
 const sources = useSourceConfigStore();
 const library = useMediaLibraryStore();
 const session = useSearchSessionStore();
+const confirmedSourceWorks = useConfirmedSourceWorksStore();
+const mediaTitles = useMediaTitlesStore();
 const type = ref<MediaType>("anime");
 const keyword = ref("");
 const selectedSourceId = ref("");
@@ -29,6 +40,18 @@ const selecting = ref("");
 const searched = ref(false);
 const error = ref("");
 const candidates = ref<SourceCandidate[]>([]);
+const homonymousNovels = computed(() => {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  if (type.value !== "novel") return repeated;
+  for (const choice of candidates.value) {
+    if (!isNovelWorkCatalogue(choice.config.type)) continue;
+    const title = normalizeSourceTitle(choice.candidate.title);
+    if (seen.has(title)) repeated.add(title);
+    seen.add(title);
+  }
+  return repeated;
+});
 const failures = ref<SourceFailure[]>([]);
 const nextPages = ref(new Map<string, { config: SourceConfig; page: number; error?: string }>());
 const loadingPageSourceId = ref("");
@@ -56,8 +79,9 @@ const searchProviders = new Map<string, { identity: string; provider: SourceProv
 // must not discard its results, while disable/edit/re-enable cannot revive an
 // in-flight response from the previous configuration.
 const querySources = new Map<string, string>();
+let queryBindings: ReadonlyMap<string, string> | undefined;
 function sourceIdentity(config: SourceConfig): string {
-  return JSON.stringify([config.id, config.type, config.url, config.token ?? "", config.enabled]);
+  return JSON.stringify([config.id, config.type, config.url, config.token ?? "", config.enabled, config.connectionRevision]);
 }
 function searchProvider(config: SourceConfig): SourceProvider {
   const identity = sourceIdentity(config);
@@ -72,21 +96,48 @@ function currentQuerySource(config: SourceConfig): boolean {
   const identity = sourceIdentity(config);
   return querySources.get(config.id) === identity && enabledSources.value.some((source) => source.id === config.id && sourceIdentity(source) === identity);
 }
-interface SearchContext { type: MediaType; keyword: string; sourceId: string }
+interface SearchContext { type: MediaType; keyword: string; sourceId: string; forWork: string }
 const resultContext = ref<SearchContext>();
 const types: Array<{ value: MediaType; label: string }> = [
   { value: "anime", label: "动画" }, { value: "manga", label: "漫画" },
   { value: "novel", label: "小说" }, { value: "visual_novel", label: "Galgame" },
 ];
+const bindingId = computed(() => typeof route.query.forWork === "string" && /^bangumi:[1-9]\d{0,15}$/.test(route.query.forWork) ? route.query.forWork : "");
+const bindingMedia = computed(() => {
+  if (!bindingId.value) return;
+  const media = session.find(bindingId.value)?.media ?? library.items.find((item) => item.id === bindingId.value);
+  return media?.type === type.value ? media : undefined;
+});
+const bindingTitle = computed(() => bindingMedia.value ? mediaTitles.displayTitle(bindingMedia.value) : "");
+const linkedWork = computed(() => identifySourceWorkLink(keyword.value));
 const categorySources = computed(() => [...sources.configs, ...DEFAULT_RESOURCE_SOURCE_CONFIGS.filter((preset) =>
-  (preset.type === "vndb_release" || sourceSupportsType(preset, "visual_novel") && preset.type !== "rss" || ["lnovel", "wenku8_epub", "author_novel"].includes(preset.type)) &&
-  !sources.configs.some((config) => config.id === preset.id || config.type === preset.type && config.url.replace(/\/+$/, "") === preset.url.replace(/\/+$/, "")))].filter((config) => sourceSupportsType(config, type.value))
+  (preset.type === "vndb_release" || sourceSupportsType(preset, "visual_novel") && preset.type !== "rss"
+    || ["lnovel", "wenku8_epub", "author_novel"].includes(preset.type) || preset.type === linkedWork.value?.provider
+    || (bindingMedia.value && supportsConfirmedSourceWork(bindingMedia.value, preset))) &&
+  !sources.configs.some((config) => config.id === preset.id || config.type === preset.type && config.url.replace(/\/+$/, "") === preset.url.replace(/\/+$/, "")))].filter((config) =>
+  sourceSupportsType(config, type.value) && (!bindingId.value || (bindingMedia.value && supportsConfirmedSourceWork(bindingMedia.value, config))))
   .sort((left, right) => Number(right.enabled) - Number(left.enabled) || getSourcePriority(left, type.value) - getSourcePriority(right, type.value)));
 const compatibleSources = computed(() => filterSourcesForPlatform(categorySources.value));
 const unavailableSources = computed(() => categorySources.value.filter((source) => sourcePlatformUnavailableReason(source)));
 const selectedSource = computed(() => compatibleSources.value.find((source) => source.id === selectedSourceId.value));
 const enabledSources = computed(() => compatibleSources.value.filter((source) => source.enabled));
 const searchingAll = computed(() => selectedSourceId.value === "all");
+const currentBindings = computed(() => {
+  if (!bindingMedia.value) return [];
+  const scope = searchingAll.value ? compatibleSources.value : selectedSource.value ? [selectedSource.value] : [];
+  return confirmedSourceWorks.list(bindingMedia.value.id).flatMap((binding) => {
+    const config = scope.find((config) => matchesConfirmedSourceWork(binding, config));
+    return config ? [{ binding, sourceName: config.name }] : [];
+  });
+});
+const linkedWorkDestination = computed(() => {
+  const work = linkedWork.value;
+  if (!work || (type.value === work.type && selectedSource.value && sourceMatchesWorkLink(selectedSource.value, work))) return;
+  return sourceWorkResourceSearchLocation(work.url);
+});
+function canBind(choice: SourceCandidate): boolean {
+  return !!bindingMedia.value && canConfirmSourceCandidate(bindingMedia.value, choice.config, choice.candidate);
+}
 const publicSearchUrl = computed(() => `https://search.bilibili.com/all?keyword=${encodeURIComponent(keyword.value.trim())}`);
 
 async function openPublicSearch(): Promise<void> {
@@ -109,11 +160,13 @@ async function openSourceWebsite(): Promise<void> {
 
 onMounted(async () => {
   applyRoute();
-  await sources.initialize();
+  await Promise.all([sources.initialize(), bindingId.value ? library.initialize() : Promise.resolve()]);
+  if (disposed) return;
   sourceInitializationFinished = true;
   chooseDefaultSource();
+  void runLinkedWorkSearch();
 });
-onUnmounted(() => { disposed = true; requestGeneration += 1; abortRequests(); searchProviders.clear(); querySources.clear(); });
+onUnmounted(() => { disposed = true; requestGeneration += 1; abortRequests(); searchProviders.clear(); querySources.clear(); queryBindings = undefined; });
 function invalidateSearch(): void {
   selectionToken += 1;
   requestGeneration += 1; loading.value = false; searched.value = false;
@@ -123,6 +176,7 @@ function invalidateSearch(): void {
   nextPages.value.clear(); loadingPageSourceId.value = "";
   searchProviders.clear();
   querySources.clear();
+  queryBindings = undefined;
   resultContext.value = undefined;
 }
 function cancelSearch(): void {
@@ -135,7 +189,15 @@ function cancelSearch(): void {
 watch(type, () => { invalidateSearch(); chooseDefaultSource(); });
 watch(selectedSourceId, invalidateSearch);
 watch(keyword, invalidateSearch, { flush: "sync" });
-watch(() => [route.query.q, route.query.type, route.query.provider, route.query.sourceId], applyRoute);
+watch(bindingId, () => {
+  invalidateSearch();
+  if (bindingId.value && !bindingMedia.value) void library.initialize().then(() => { if (!disposed) chooseDefaultSource(); });
+  else if (sourceInitializationFinished) chooseDefaultSource();
+});
+watch(() => [route.query.q, route.query.type, route.query.provider, route.query.sourceId, route.query.lookup], () => {
+  applyRoute();
+  void runLinkedWorkSearch();
+});
 function applyRoute(): void {
   const requestedType = types.find((item) => item.value === route.query.type)?.value ?? "anime";
   const requestedKeyword = typeof route.query.q === "string" ? route.query.q : "";
@@ -145,20 +207,22 @@ function applyRoute(): void {
   if (sourceInitializationFinished) chooseDefaultSource();
 }
 function chooseType(value: MediaType): void {
-  if (value === type.value) return;
+  if (value === type.value || bindingId.value) return;
   type.value = value;
   void router.replace({ query: { ...route.query, type: value, q: keyword.value.trim() || undefined, provider: undefined, sourceId: undefined } });
 }
 
 function candidateDetails(choice: SourceCandidate): string[] {
   const raw = choice.candidate.raw;
-  if (!raw) return [];
-  const authors = Array.isArray(raw.authors) ? raw.authors.filter((value): value is string => typeof value === "string") : [];
+  const authors = Array.isArray(raw?.authors) ? raw.authors.filter((value): value is string => typeof value === "string") : [];
+  const identify = isNovelWorkCatalogue(choice.config.type) && homonymousNovels.value.has(normalizeSourceTitle(choice.candidate.title));
+  const { sourceItemId } = choice.candidate;
   return [authors.length ? `作者：${authors.join(' / ')}` : undefined,
-    typeof raw.editionLabel === "string" ? raw.editionLabel : undefined,
-    typeof raw.status === "string" ? raw.status : undefined,
-    typeof raw.latestChapter === "string" ? `最新：${raw.latestChapter}` : undefined,
-    typeof raw.chapterCount === "number" ? `${raw.chapterCount} 条章节` : undefined]
+    (bindingId.value || identify) && /^[\p{L}\p{N}_.:-]{1,60}$/u.test(sourceItemId) ? `来源作品 ID：${sourceItemId}` : undefined,
+    typeof raw?.editionLabel === "string" ? raw.editionLabel : undefined,
+    typeof raw?.status === "string" ? raw.status : undefined,
+    typeof raw?.latestChapter === "string" ? `最新：${raw.latestChapter}` : undefined,
+    typeof raw?.chapterCount === "number" ? `${raw.chapterCount} 条章节` : undefined]
     .filter((value): value is string => Boolean(value));
 }
 async function rememberRoute(): Promise<void> {
@@ -199,18 +263,60 @@ function chooseDefaultSource(): void {
   // Older URLs identify only the adapter type. Exact IDs take precedence, while
   // removed/incompatible IDs fall back solely within the active media category.
   const requestedProvider = typeof route.query.provider === "string" ? route.query.provider : undefined;
+  const work = linkedWork.value;
+  if (work && requestedProvider === work.provider) {
+    selectedSourceId.value = compatibleSources.value.find((source) => sourceMatchesWorkLink(source, work))?.id ?? "";
+    return;
+  }
   const requestedSource = requestedProvider ? compatibleSources.value.find((source) => source.type === requestedProvider) : undefined;
   if (requestedSource) { selectedSourceId.value = requestedSource.id; return; }
   if (route.query.sourceId !== undefined || route.query.provider !== undefined || !compatibleSources.value.some((source) => source.id === selectedSourceId.value)) selectedSourceId.value = type.value === "visual_novel" ? "all" : compatibleSources.value[0]?.id ?? "";
+}
+
+async function runLinkedWorkSearch(): Promise<void> {
+  const work = linkedWork.value;
+  if (!sourceInitializationFinished || disposed || route.path !== "/resources" || !work || route.query.lookup !== work.provider
+    || route.query.provider !== work.provider || type.value !== work.type || route.query.q !== work.url) return;
+  const source = selectedSource.value;
+  const initialIdentity = source?.enabled && sourceMatchesWorkLink(source, work) ? sourceIdentity(source) : undefined;
+  const destination = router.resolve({ path: route.path, query: { ...route.query, lookup: undefined } });
+  await router.replace(destination);
+  await nextTick();
+  // This navigation can query an enabled source once, but must never enable
+  // a disabled source or run a superseded route.
+  if (disposed || route.fullPath !== destination.fullPath || keyword.value !== work.url) return;
+  if (!compatibleSources.value.some((entry) => sourceMatchesWorkLink(entry, work))) {
+    error.value = `当前没有可用的 ${work.name} 官方来源，请在来源管理中添加。`;
+    return;
+  }
+  if (!initialIdentity || !selectedSource.value || sourceIdentity(selectedSource.value) !== initialIdentity) return;
+  await search();
 }
 
 async function search(): Promise<void> {
   if (loading.value || loadingPageSourceId.value || selecting.value) return;
   error.value = "";
   if (!keyword.value.trim()) { error.value = "输入作品名称，也可以输入此来源支持的作品 ID 或链接。"; return; }
+  const work = linkedWork.value;
+  const linkLocation = linkedWorkDestination.value;
+  if (bindingId.value && (!bindingMedia.value || (work && work.type !== type.value))) {
+    error.value = bindingMedia.value ? "这个来源链接的作品分类与要绑定的作品不同。" : "请从要绑定的作品详情重新打开此页。";
+    return;
+  }
+  if (linkLocation) {
+    if (work && route.query.provider === work.provider && type.value === work.type &&
+      !compatibleSources.value.some((source) => sourceMatchesWorkLink(source, work))) {
+      error.value = `当前没有可用的 ${work.name} 官方来源，请在来源管理中添加。`;
+      return;
+    }
+    await router.push({ ...linkLocation, query: { ...linkLocation.query, forWork: bindingId.value || undefined } });
+    return;
+  }
+  if (work) keyword.value = work.url;
   const source = selectedSource.value;
   const selectedId = selectedSourceId.value;
-  const submitted: SearchContext = { type: type.value, keyword: keyword.value.trim(), sourceId: selectedId };
+  const sourceWasSaved = source && sources.configs.some(({ id }) => id === source.id);
+  const submitted: SearchContext = { type: type.value, keyword: keyword.value.trim(), sourceId: selectedId, forWork: bindingId.value };
   const allSources = searchingAll.value;
   if (!allSources && !source) { error.value = "先选择一个适用来源，或到来源管理添加来源。"; return; }
   if (allSources && !enabledSources.value.length) { error.value = "还没有已启用的适用来源。请先选择一个来源，点击“启用此来源并搜索”。"; return; }
@@ -218,7 +324,7 @@ async function search(): Promise<void> {
   // Persist the selection before capturing the generation: navigation can reuse
   // this component and must not let a previous provider populate the new view.
   await rememberRoute();
-  if (disposed || loading.value || loadingPageSourceId.value || selecting.value || !matchesSearchContext(submitted)) return;
+  if (disposed || route.path !== "/resources" || loading.value || loadingPageSourceId.value || selecting.value || !matchesSearchContext(submitted)) return;
   const requestedType = submitted.type;
   const requestedKeyword = submitted.keyword;
   const generation = ++requestGeneration;
@@ -227,16 +333,27 @@ async function search(): Promise<void> {
   nextPages.value.clear();
   searchProviders.clear();
   querySources.clear();
+  queryBindings = undefined;
   resultContext.value = submitted;
   completedSourceCount.value = 0; searchCancelled.value = false;
   try {
-    let enabled = source;
-    if (!allSources && source && !source.enabled) {
-      enabled = { ...source, enabled: true, updatedAt: new Date().toISOString() };
-      await sources.save(enabled);
+    let searchSources = [...enabledSources.value];
+    if (!allSources && source) {
+      let enabled = selectedSource.value;
+      if (!source.enabled) {
+        enabled = sourceWasSaved
+          ? await sources.patch(source, { enabled: true })
+          : await sources.save({ ...source, enabled: true, updatedAt: new Date().toISOString() });
+      }
+      if (generation !== requestGeneration || !matchesSearchContext(submitted)) return;
+      if (!enabled?.enabled || enabled.type !== source.type || !enabledSources.value.some((item) => sourceIdentity(item) === sourceIdentity(enabled)) ||
+        (work && !sourceMatchesWorkLink(enabled, work))) {
+        throw new Error("来源配置已更改，请重新选择来源后搜索。");
+      }
+      searchSources = [enabled];
     }
     if (generation !== requestGeneration) return;
-    const searchSources = allSources ? [...enabledSources.value] : enabled ? [enabled] : [];
+    if (submitted.forWork) queryBindings = confirmedSourceWorks.bindingSearchSnapshot(submitted.forWork);
     for (const config of searchSources) querySources.set(config.id, sourceIdentity(config));
     searchedSourceNames.value = searchSources.map((config) => config.name);
     const result = await searchSourceCandidates({ keyword: requestedKeyword, mediaType: requestedType, sources: searchSources,
@@ -320,13 +437,35 @@ async function selectWork(choice: SourceCandidate): Promise<void> {
   const selectedType = context.type;
   const selectedKeyword = context.keyword;
   const ownedSelection = ++selectionToken;
-  selecting.value = candidateKey(choice);
+  const selectedKey = candidateKey(choice);
+  const selectionIsCurrent = () => !disposed && route.path === "/resources" && ownedSelection === selectionToken &&
+    generation === requestGeneration && matchesSearchContext(context);
+  selecting.value = selectedKey;
   try {
+    if (bindingId.value) {
+      const target = bindingMedia.value;
+      if (!target || !queryBindings || !canBind(choice)) { error.value = "这个来源不能绑定到当前作品。"; return; }
+      const bindingIsCurrent = () => selectionIsCurrent() && bindingMedia.value?.id === target.id &&
+        bindingMedia.value.type === target.type && currentQuerySource(config) &&
+        candidates.value.some((item) => candidateKey(item) === selectedKey && item.candidate.title === candidate.title);
+      try { await confirmedSourceWorks.confirm(target, config, candidate, bindingIsCurrent, queryBindings.get(config.id) ?? null); }
+      catch (cause) {
+        if (selectionIsCurrent()) error.value = cause instanceof Error ? cause.message : "无法保存来源绑定";
+        return;
+      }
+      if (!bindingIsCurrent()) return;
+      await router.push({ path: "/media/" + encodeURIComponent(target.id), query: { resources: "linked" } });
+      return;
+    }
+    const sourceDisplayName = await sourceDisplayNameIdentity(config, candidate.sourceId, candidate.sourceItemId).catch(() => undefined);
+    if (!selectionIsCurrent() || !currentQuerySource(config)) return;
     const rawDescription = candidate.raw?.description;
     const media: Media = {
-      id: `source:${config.id}:${candidate.sourceItemId}`, type: selectedType, title: candidate.title,
+      id: exactSourceMediaId(config, candidate.sourceItemId, sourceDisplayName), type: selectedType, title: candidate.title,
       aliases: [...new Set([candidate.title, ...(candidate.aliases ?? [])].filter(Boolean))],
       externalIds: [], metadata: { sourceConfigId: config.id, sourceItemId: candidate.sourceItemId,
+        sourceEndpointRevision: sourceEndpointRevision(config),
+        ...(sourceDisplayName ? { sourceDisplayName } : {}),
         ...(candidate.raw?.authors ? { sourceAuthors: candidate.raw.authors } : {}),
         ...(candidate.raw?.editionLabel ? { sourceEdition: candidate.raw.editionLabel } : {}),
         ...(candidate.raw?.chapterCount ? { sourceChapterCount: candidate.raw.chapterCount } : {}),
@@ -335,20 +474,33 @@ async function selectWork(choice: SourceCandidate): Promise<void> {
       ...(candidate.releaseYear ? { releaseYear: candidate.releaseYear } : {}),
       ...(typeof rawDescription === "string" ? { description: rawDescription } : {}),
     };
-    session.remember([{ media, score: choice.score, reason: "exact" }]);
-    try { await library.save(media); }
-    catch (cause) {
-      media.metadata.sourceSaveError = cause instanceof Error ? cause.message : "作品尚未保存，当前会话仍可查看来源章节";
-      session.remember([{ media, score: choice.score, reason: "exact" }]);
+    let selected: Media | undefined;
+    try {
+      selected = await sources.withCurrentConfigs(async (configs) => {
+        const latest = configs.find(({ id }) => id === config.id);
+        if (!selectionIsCurrent() || !latest?.enabled || sourceIdentity(latest) !== sourceIdentity(config)) return;
+        try { return await library.saveSourceSelection(media); }
+        catch (cause) {
+          return { ...media, metadata: { ...media.metadata,
+            sourceSaveError: cause instanceof Error ? cause.message : "作品尚未保存，当前会话仍可查看来源章节" } };
+        }
+      });
     }
-    if (generation !== requestGeneration || !matchesSearchContext(context) || !currentQuerySource(config)) return;
-    await router.push("/media/" + encodeURIComponent(media.id));
+    catch (cause) {
+      if (selectionIsCurrent()) error.value = cause instanceof Error ? cause.message : "无法核对当前来源配置";
+      return;
+    }
+    if (!selectionIsCurrent() || !currentQuerySource(config)) return;
+    if (!selected) { error.value = "来源配置已更改，请重新搜索。"; return; }
+    session.remember([{ media: selected, score: choice.score, reason: "exact" }]);
+    await router.push("/media/" + encodeURIComponent(selected.id));
   } finally {
     if (ownedSelection === selectionToken) selecting.value = "";
   }
 }
 function matchesSearchContext(context: SearchContext): boolean {
-  return context.type === type.value && context.keyword === keyword.value.trim() && context.sourceId === selectedSourceId.value;
+  return context.type === type.value && context.keyword === keyword.value.trim() &&
+    context.sourceId === selectedSourceId.value && context.forWork === bindingId.value;
 }
 function candidateKey(choice: SourceCandidate): string { return `${choice.config.id}:${choice.candidate.sourceItemId}`; }
 </script>
@@ -359,11 +511,16 @@ function candidateKey(choice: SourceCandidate): string { return `${choice.config
     <RouterLink class="ghost-button" to="/sources">管理我的来源</RouterLink>
   </section>
   <section class="resource-search-panel">
-    <div class="resource-type-tabs" aria-label="资源类型"><button v-for="item in types" :key="item.value" :class="{ active: type === item.value }" type="button" @click="chooseType(item.value)">{{ item.label }}</button></div>
+    <p v-if="bindingTitle" class="resource-source-note">为《{{ bindingTitle }}》选择来源作品。确认后，此来源会按所选作品的 ID 查找资源。</p>
+    <p v-else-if="bindingId" class="error-message" role="status">请从要绑定的作品详情重新打开此页。</p>
+    <p v-for="{ binding, sourceName } in currentBindings" :key="binding.configId" class="resource-source-note">
+      当前绑定为 {{ sourceName }} · {{ binding.title }}（来源作品 ID {{ binding.sourceItemId }}）
+    </p>
+    <div class="resource-type-tabs" aria-label="资源类型"><button v-for="item in types" :key="item.value" :class="{ active: type === item.value }" :disabled="!!bindingId && type !== item.value" type="button" @click="chooseType(item.value)">{{ item.label }}</button></div>
     <form @submit.prevent="search">
       <label class="resource-keyword"><span>作品名称 / 来源作品 ID</span><input v-model="keyword" type="search" placeholder="例如：葬送的芙莉莲、我想成为影之强者" autocomplete="off" /></label>
       <label class="resource-source"><span>检索来源</span><select v-model="selectedSourceId"><option value="all">全部已启用来源（{{ enabledSources.length }}）</option><option v-if="!compatibleSources.length" value="">暂无适用来源</option><option v-for="source in compatibleSources" :key="source.id" :value="source.id">{{ source.name }}{{ source.enabled ? '' : ' · 未启用' }}</option></select></label>
-      <button class="primary-button" :disabled="loading || !!loadingPageSourceId || sources.loading" type="submit">{{ loading ? '正在检索…' : selectedSource && !selectedSource.enabled ? '启用此来源并搜索' : '搜索来源' }}</button>
+      <button class="primary-button" :disabled="loading || !!loadingPageSourceId || sources.loading" type="submit">{{ loading ? '正在检索…' : linkedWorkDestination && linkedWork ? `转到 ${linkedWork.name}` : selectedSource && !selectedSource.enabled ? '启用此来源并搜索' : '搜索来源' }}</button>
       <button v-if="loading || loadingPageSourceId" class="ghost-button" type="button" @click="cancelSearch">停止等待</button>
     </form>
     <SourceGuide v-if="selectedSource" :config="selectedSource" compact />
@@ -379,11 +536,11 @@ function candidateKey(choice: SourceCandidate): string { return `${choice.config
   <section v-else-if="searched && !searchCancelled && !candidates.length && !nextPages.size && !failures.length && !error" class="resource-state"><h2>{{ searchingAll ? '已启用来源中没有找到对应作品' : '这个来源没有找到对应作品' }}</h2><p>试试中文系列名、原名或更短的关键词，也可以换一个来源。</p></section>
   <section v-else-if="!searched" class="resource-state"><span class="resource-state-symbol">✦</span><h2>不必先找到元数据条目</h2><p>小说、漫画和动画都可以直接查来源。选择原作，避免把同人、番外或另一季当成目标作品。</p></section>
   <section v-if="candidates.length" aria-label="来源作品候选">
-    <div class="resource-result-heading"><h2>确认你要的作品</h2><span>{{ candidates.length }} 个候选 · 选择后加入作品库并查看资源</span></div>
+    <div class="resource-result-heading"><h2>确认你要的作品</h2><span>{{ candidates.length }} 个候选 · {{ bindingId ? '绑定到当前作品' : '选择后加入作品库并查看资源' }}</span></div>
     <div class="resource-work-grid">
       <article v-for="choice in candidates" :key="candidateKey(choice)" class="resource-work-card">
-        <div class="resource-work-cover" role="button" tabindex="0" :aria-label="'选择 ' + choice.candidate.title + ' 并查看资源'" @click="!selecting && selectWork(choice)" @keydown.enter.prevent="!selecting && selectWork(choice)" @keydown.space.prevent="!selecting && selectWork(choice)"><MediaPoster :src="choice.candidate.coverUrl" :alt="choice.candidate.title + ' 封面'" /></div>
-        <div class="resource-work-content"><span class="resource-work-source">{{ choice.config.name }}</span><h3><button class="resource-title-button" type="button" :disabled="!!selecting" @click="selectWork(choice)">{{ choice.candidate.title }}</button></h3><p v-for="detail in candidateDetails(choice)" :key="detail" class="resource-work-year">{{ detail }}</p><p v-if="choice.candidate.raw?.durationLabel || choice.candidate.raw?.uploader" class="resource-work-year">{{ choice.candidate.raw?.durationLabel }}<span v-if="choice.candidate.raw?.uploader"> · {{ choice.candidate.raw.uploader }}</span></p><p v-if="choice.candidate.releaseYear" class="resource-work-year">{{ choice.candidate.releaseYear }}</p><p v-for="warning in choice.warnings" :key="warning" class="resource-match-warning">{{ warning }}</p><button class="small-button" :disabled="!!selecting" type="button" @click="selectWork(choice)">{{ selecting === candidateKey(choice) ? '正在打开…' : '选择作品并查看资源' }}</button></div>
+        <div class="resource-work-cover" :role="bindingId ? undefined : 'button'" :tabindex="bindingId ? undefined : 0" :aria-label="bindingId ? undefined : '选择 ' + choice.candidate.title + ' 并查看资源'" @click="!bindingId && !selecting && selectWork(choice)" @keydown.enter.prevent="!bindingId && !selecting && selectWork(choice)" @keydown.space.prevent="!bindingId && !selecting && selectWork(choice)"><MediaPoster :src="choice.candidate.coverUrl" :alt="choice.candidate.title + ' 封面'" /></div>
+        <div class="resource-work-content"><span class="resource-work-source">{{ choice.config.name }}</span><h3><span v-if="bindingId">{{ choice.candidate.title }}</span><button v-else class="resource-title-button" type="button" :disabled="!!selecting" @click="selectWork(choice)">{{ choice.candidate.title }}</button></h3><p v-for="detail in candidateDetails(choice)" :key="detail" class="resource-work-year">{{ detail }}</p><p v-if="choice.candidate.raw?.durationLabel || choice.candidate.raw?.uploader" class="resource-work-year">{{ choice.candidate.raw?.durationLabel }}<span v-if="choice.candidate.raw?.uploader"> · {{ choice.candidate.raw.uploader }}</span></p><p v-if="choice.candidate.releaseYear" class="resource-work-year">{{ choice.candidate.releaseYear }}</p><p v-for="warning in choice.warnings" :key="warning" class="resource-match-warning">{{ warning }}</p><button class="small-button" :disabled="!!selecting || (!!bindingId && !canBind(choice))" type="button" @click="selectWork(choice)">{{ selecting === candidateKey(choice) ? '正在打开…' : bindingId ? '绑定并查看资源' : '选择作品并查看资源' }}</button></div>
       </article>
     </div>
   </section>

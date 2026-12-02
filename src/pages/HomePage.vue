@@ -8,6 +8,7 @@ import AppIcon from "@/components/AppIcon.vue";
 import BookDiscovery from "@/components/BookDiscovery.vue";
 import GalgameDiscovery from "@/components/GalgameDiscovery.vue";
 import GalgameResourceGuide from "@/components/GalgameResourceGuide.vue";
+import ContinueReading from "@/components/ContinueReading.vue";
 import { getDiscoveryCalendar, type DiscoveryResult } from "@/infrastructure/metadata/discovery-provider";
 import { useMediaLibraryStore } from "@/stores/media-library";
 import { useSearchSessionStore } from "@/stores/search-session";
@@ -186,6 +187,7 @@ function remember(media: Media): void { session.remember([{ media, score: 100, r
   <div class="discovery-page">
     <header class="discover-heading"><div><p>DISCOVER YOUR NEXT STORY</p><h1>发现好故事<span>✧</span></h1></div><nav class="discover-kind-switch" aria-label="发现作品分类"><button v-for="(label, key) in typeNames" :key="key" type="button" :class="{ active: mode === key }" :aria-pressed="mode === key" @click="chooseMode(key)">{{ label }}</button></nav></header>
     <p v-if="saveError" class="error-message" role="alert">{{ saveError }}</p>
+    <ContinueReading />
 
     <template v-if="mode === 'anime'">
       <section class="season-toolbar" aria-label="季度新番设置">

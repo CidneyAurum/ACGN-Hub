@@ -10,6 +10,8 @@ import { InternetArchiveSourceProvider } from "@/infrastructure/sources/internet
 import type { SourceProvider, SourceSearchResult } from "@/application/source-ports";
 import type { SourceConfig } from "@/domain/source";
 import type { ResourceItem } from "@/domain/resource";
+import type { Media } from "@/domain/media";
+import type { ConfirmedSourceWork } from "@/domain/confirmed-source-work";
 
 // Titles/IDs observed in the public read-only audit; no chapter bodies or credentials.
 const source: SourceConfig = { id: "copy", type: "copymanga", name: "漫画来源", url: "https://api.example", enabled: true, createdAt: "2026-01-01", updatedAt: "2026-01-01" };
@@ -24,6 +26,101 @@ function providerFixture() {
     listResources: vi.fn(async () => [resource]), resolve: vi.fn(), healthCheck: vi.fn() };
   return provider;
 }
+
+function confirmedResourceFixture() {
+  const media: Media = { id: "bangumi:900001", type: "novel", title: "河畔书信", aliases: [], externalIds: [], metadata: {} };
+  const config = { ...source, id: "epub", type: "wenku8_epub" as const };
+  const provider: SourceProvider = { ...providerFixture(), id: "wenku8_epub:https://api.example", supportedTypes: ["novel"] };
+  const binding: ConfirmedSourceWork = {
+    mediaId: media.id, configId: config.id, configType: config.type, endpoint: config.url, sourceItemId: "902", title: "风过信笺",
+  };
+  const resource: ResourceItem = {
+    id: "confirmed-volume-1", sourceId: provider.id, sourceItemId: binding.sourceItemId, title: "风过信笺 · 第1卷",
+    protocol: "http", targetUrl: "https://api.example/vol/902/1", metadata: {}, createdAt: "2026-01-01",
+  };
+  const input = { media, keyword: media.title, mediaType: media.type, sources: [config], confirmedSourceWorks: [binding] };
+  return { input, provider, config, binding, resource };
+}
+
+it("loads a confirmed novel ID independently while other sources still search titles and list their resources", async () => {
+  const { input, provider, config, binding, resource } = confirmedResourceFixture();
+  const otherConfig = { ...source, id: "txt", type: "lnovel" as const };
+  const other = { ...providerFixture(), id: "lnovel:https://api.example", supportedTypes: ["novel" as const] };
+  const candidate = { sourceId: other.id, sourceItemId: "912", title: input.media.title };
+  vi.mocked(other.search).mockResolvedValue([candidate]);
+  vi.mocked(other.listResources).mockResolvedValue([{
+    ...resource, id: "other-txt", sourceId: other.id, sourceItemId: candidate.sourceItemId, targetUrl: "https://api.example/txt/912/1",
+  }]);
+  let finishConfirmed!: (value: ResourceItem[]) => void;
+  vi.mocked(provider.listResources).mockReturnValue(new Promise((resolve) => { finishConfirmed = resolve; }));
+
+  const pending = discoverResources({ ...input, sources: [config, otherConfig] }, (current) => current.id === config.id ? provider : other);
+  try {
+    await vi.waitFor(() => expect(other.listResources).toHaveBeenCalledExactlyOnceWith(candidate.sourceItemId));
+    expect(provider.listResources).toHaveBeenCalledExactlyOnceWith(binding.sourceItemId);
+    expect(provider.search).not.toHaveBeenCalled();
+  } finally {
+    finishConfirmed([resource]);
+  }
+  const result = await pending;
+  expect(result.items).toMatchObject([
+    { resource: { id: resource.id }, config: { id: config.id }, sourceItemTitle: binding.title },
+    { resource: { id: "other-txt" }, config: { id: otherConfig.id } },
+  ]);
+  expect(result.candidates).toMatchObject([{ candidate }]);
+  expect(result.failures).toEqual([]);
+});
+
+it.each([
+  ["sourceItemId", "903"],
+  ["sourceId", "other-provider"],
+] as const)("withholds an entire confirmed source response containing the wrong %s", async (field, value) => {
+  const { input, provider, binding, resource } = confirmedResourceFixture();
+  vi.mocked(provider.listResources).mockResolvedValue([resource, { ...resource, id: "unexpected-volume", [field]: value }]);
+  const result = await discoverResources(input, () => provider);
+  expect(result.items).toEqual([]);
+  expect(result.failures).toMatchObject([{ message: expect.stringContaining("与已确认的作品 ID 不匹配") }]);
+  expect(result.searchFailures).toEqual([]);
+  expect(provider.listResources).toHaveBeenCalledExactlyOnceWith(binding.sourceItemId);
+  expect(provider.search).not.toHaveBeenCalled();
+});
+
+it("does not fall back to a title search when the confirmed work has no volumes", async () => {
+  const { input, provider } = confirmedResourceFixture();
+  vi.mocked(provider.listResources).mockResolvedValue([]);
+  const result = await discoverResources(input, () => provider);
+  expect(result.items).toEqual([]);
+  expect(result.failures).toMatchObject([{ message: expect.stringContaining("没有可用资源") }]);
+  expect(provider.search).not.toHaveBeenCalled();
+});
+
+it("does not publish a cancelled confirmed lookup or start a replacement search", async () => {
+  const { input, provider, binding, resource } = confirmedResourceFixture();
+  const controller = new AbortController();
+  let finish!: (value: ResourceItem[]) => void;
+  vi.mocked(provider.listResources).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+  const pending = discoverResources({ ...input, signalForSource: () => controller.signal }, () => provider);
+  await vi.waitFor(() => expect(provider.listResources).toHaveBeenCalledExactlyOnceWith(binding.sourceItemId, controller.signal));
+  controller.abort();
+  const result = await pending;
+  finish([resource]);
+  expect(result.items).toEqual([]);
+  expect(result.failures).toEqual([]);
+  expect(provider.search).not.toHaveBeenCalled();
+});
+
+it("does not consult an old confirmed work ID when the endpoint changes or is disabled", async () => {
+  const { input, provider, config } = confirmedResourceFixture();
+  vi.mocked(provider.search).mockResolvedValue([]);
+  const factory = vi.fn(() => provider);
+  await discoverResources({ ...input, sources: [{ ...config, url: "https://elsewhere.example" }] }, factory);
+  expect(provider.listResources).not.toHaveBeenCalled();
+  expect(provider.search).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ keyword: input.keyword }));
+
+  factory.mockClear();
+  await discoverResources({ ...input, sources: [{ ...config, enabled: false }] }, factory);
+  expect(factory).not.toHaveBeenCalled();
+});
 
 it("keeps an explicit source page intact instead of hiding results after twelve candidates", async () => {
   const provider = providerFixture();
@@ -114,6 +211,139 @@ it("settles a cancelled source even when its provider ignores the signal, keepin
   expect(result.candidates.every((item) => item.config.id === source.id)).toBe(true);
   expect(result.failures).toEqual([]);
   expect(progress).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a custom resource query separate from the book's verified identities", async () => {
+  const provider = providerFixture();
+  const config = { ...source, type: "lnovel" as const };
+  const media: Media = {
+    id: "bangumi:900001", type: "novel", title: "河畔书信", originalTitle: "川辺の手紙",
+    aliases: ["河邊手記"], externalIds: [], metadata: { authors: ["葵关南"] },
+  };
+  vi.mocked(provider.search).mockResolvedValue([
+    { sourceId: "lnovel", sourceItemId: "wrong", title: "另一部作品", raw: { authors: ["葵关南"] } },
+    { sourceId: "lnovel", sourceItemId: "homonym", title: "河畔书信", raw: { authors: ["其他作者"] } },
+    { sourceId: "lnovel", sourceItemId: "right", title: "河邊手記" },
+  ]);
+  vi.mocked(provider.listResources).mockResolvedValue([]);
+  const result = await discoverResources({ media, keyword: "另一部作品", mediaType: "novel", sources: [config] }, () => provider);
+  expect(provider.search).toHaveBeenCalledWith(expect.objectContaining({ keyword: "另一部作品" }));
+  expect(vi.mocked(provider.listResources).mock.calls).toEqual([["right"]]);
+  expect(result.skippedUnverified).toBe(2);
+});
+
+it.each(["苍穹来客", "蒼穹來客"])("checks author evidence before using a script variant of %s on the work detail", async (keyword) => {
+  const provider = providerFixture();
+  const config = { ...source, type: "lnovel" as const };
+  const media: Media = {
+    id: "bangumi:900001", type: "novel", title: "苍穹来客", aliases: [], externalIds: [], metadata: { authors: ["青空"] },
+  };
+  vi.mocked(provider.search).mockResolvedValue([
+    { sourceId: "lnovel", sourceItemId: "right", title: "蒼穹來客", raw: { authors: ["青空"] } },
+    { sourceId: "lnovel", sourceItemId: "unverified", title: "蒼穹來客" },
+    { sourceId: "lnovel", sourceItemId: "homonym", title: "蒼穹來客", raw: { authors: ["赤月"] } },
+    { sourceId: "lnovel", sourceItemId: "other-edition", title: "蒼穹・來客", raw: { authors: ["青空"] } },
+  ]);
+  vi.mocked(provider.listResources).mockResolvedValue([]);
+  await discoverResources({ media, keyword, mediaType: "novel", sources: [config] }, () => provider);
+  expect(vi.mocked(provider.listResources).mock.calls).toEqual([["right"]]);
+});
+
+it("does not use an ambiguous legacy glyph substitution as the default novel identity", async () => {
+  const provider = providerFixture();
+  const config = { ...source, type: "lnovel" as const };
+  const media: Media = {
+    id: "bangumi:900001", type: "novel", title: "解说者的书", originalTitle: "語り手の本",
+    aliases: [], externalIds: [], metadata: { authors: ["青空"] },
+  };
+  const ambiguous = { sourceId: "lnovel", sourceItemId: "ambiguous", title: "解説者的書", raw: { authors: ["青空"] } };
+  const input = { media, keyword: media.title, mediaType: "novel" as const, sources: [config] };
+  vi.mocked(provider.search).mockResolvedValue([ambiguous]);
+  vi.mocked(provider.listResources).mockResolvedValue([]);
+  expect((await discoverResources(input, () => provider)).skippedUnverified).toBe(1);
+  expect(provider.listResources).not.toHaveBeenCalled();
+
+  vi.mocked(provider.search).mockResolvedValue([{ ...ambiguous, raw: { ...ambiguous.raw, originalTitle: media.originalTitle } }]);
+  await discoverResources(input, () => provider);
+  expect(vi.mocked(provider.listResources).mock.calls).toEqual([["ambiguous"]]);
+});
+
+it("withholds two IDs in the same novel catalogue when their titles differ only by one-to-one script variants", async () => {
+  const provider = providerFixture();
+  const config = { ...source, type: "lnovel" as const };
+  const media: Media = {
+    id: "bangumi:900001", type: "novel", title: "苍穹来客", aliases: [], externalIds: [], metadata: { authors: ["青空"] },
+  };
+  vi.mocked(provider.search).mockResolvedValue(["苍穹来客", "蒼穹來客"].map((title, index) => ({
+    sourceId: "lnovel", sourceItemId: String(index + 1), title, raw: { authors: ["青空"] },
+  })));
+  const result = await discoverResources({ media, keyword: media.title, mediaType: "novel", sources: [config] }, () => provider);
+  expect(result.skippedAmbiguous).toBe(2);
+  expect(provider.listResources).not.toHaveBeenCalled();
+});
+
+it("keeps the actual volume in script variant matching even when retrieval also uses a shorter term", async () => {
+  const provider = providerFixture();
+  const config = { ...source, type: "lnovel" as const };
+  const media: Media = {
+    id: "bangumi:900001", type: "novel", title: "苍穹来客 1", aliases: [], externalIds: [], metadata: { authors: ["青空"] },
+  };
+  vi.mocked(provider.search).mockResolvedValue([
+    { sourceId: "lnovel", sourceItemId: "series", title: "蒼穹來客", raw: { authors: ["青空"] } },
+  ]);
+  await discoverResources({ media, keyword: media.title, mediaType: "novel", sources: [config] }, () => provider);
+  expect(provider.search).toHaveBeenCalledWith(expect.objectContaining({ aliases: ["苍穹来客"] }));
+  expect(provider.listResources).not.toHaveBeenCalled();
+});
+
+it.each([
+  { label: "a conflicting author", credits: [["青空"], ["赤月"]], accepted: ["one"], ambiguous: 0 },
+  { label: "a unique matching author", credits: [[], ["青空"]], accepted: ["two"], ambiguous: 1 },
+  { label: "two missing authors", credits: [[], []], accepted: [], ambiguous: 2 },
+  { label: "two entries by the same author", credits: [["青空"], ["青空"]], accepted: [], ambiguous: 2 },
+])("handles a default novel search with $label before reading volumes", async ({ credits, accepted, ambiguous }) => {
+  const provider = providerFixture();
+  const config = { ...source, type: "lnovel" as const };
+  const media: Media = { id: "bangumi:900001", type: "novel", title: "河畔书信", originalTitle: "川辺の手紙",
+    aliases: ["河畔書信"], externalIds: [], metadata: { authors: ["青空"] } };
+  vi.mocked(provider.search).mockResolvedValue([
+    { sourceId: "lnovel", sourceItemId: "one", title: "河畔书信", raw: { authors: credits[0] } },
+    { sourceId: "lnovel", sourceItemId: "two", title: "河畔書信", raw: { authors: credits[1] } },
+  ]);
+  vi.mocked(provider.listResources).mockResolvedValue([]);
+  const result = await discoverResources({ media, keyword: media.title, mediaType: "novel", sources: [config] }, () => provider);
+  expect(vi.mocked(provider.listResources).mock.calls.flat()).toEqual(accepted);
+  expect(result.skippedAmbiguous).toBe(ambiguous);
+});
+
+it("withholds the same title across catalogues when their credited authors disagree without independent evidence", async () => {
+  const left = providerFixture();
+  const right = providerFixture();
+  const first = { ...source, type: "lnovel" as const };
+  const second = { ...source, id: "epub", type: "wenku8_epub" as const };
+  const media: Media = { id: "bangumi:900001", type: "novel", title: "河畔书信", aliases: [], externalIds: [], metadata: {} };
+  vi.mocked(left.search).mockResolvedValue([{ sourceId: "lnovel", sourceItemId: "one", title: media.title, raw: { authors: ["青空"] } }]);
+  vi.mocked(right.search).mockResolvedValue([{ sourceId: "wenku8", sourceItemId: "two", title: media.title, raw: { authors: ["赤月"] } }]);
+  const result = await discoverResources({ media, keyword: media.title, mediaType: "novel", sources: [first, second] }, (config) => config.id === first.id ? left : right);
+  expect(left.listResources).not.toHaveBeenCalled();
+  expect(right.listResources).not.toHaveBeenCalled();
+  expect(result.skippedAmbiguous).toBe(2);
+});
+
+it("uses the reviewed LNovel book despite localized credits, without applying that identity to a mirror", async () => {
+  const media: Media = { id: "bangumi:573423", type: "novel", title: "玩乐关系", originalTitle: "あそびのかんけい",
+    aliases: ["玩玩的恋爱关系"], externalIds: [], metadata: { authors: ["葵せきな"] } };
+  for (const origin of ["https://lnovel.animes.garden", "https://mirror.example.test"]) {
+    const provider = { ...providerFixture(), id: "lnovel:" + origin };
+    const config = { ...source, type: "lnovel" as const, url: origin };
+    vi.mocked(provider.search).mockResolvedValue([
+      { sourceId: provider.id, sourceItemId: "4649", title: media.title, raw: { authors: ["葵关南"] } },
+      { sourceId: provider.id, sourceItemId: "8888", title: media.title, raw: { authors: ["葵せきな"] } },
+    ]);
+    vi.mocked(provider.listResources).mockResolvedValue([]);
+    await discoverResources({ media, keyword: media.title, mediaType: "novel", sources: [config] }, () => provider);
+    expect(provider.listResources).toHaveBeenCalledExactlyOnceWith(origin.includes("animes.garden") ? "4649" : "8888");
+  }
 });
 
 it("never automatically substitutes a cached side story when the original novel was requested", async () => {
@@ -224,13 +454,110 @@ describe("source work discovery", () => {
     expect(JSON.stringify(metadata)).toBe(snapshot);
   });
 
-  it("keeps a provider-confirmed manga identity when its display title differs from the exact ID", async () => {
+  it.each([
+    "A1C7C817-4E59-43B7-9365-09675A149A6F",
+    "https://mangadex.org/title/a1c7c817-4e59-43b7-9365-09675a149a6f/known-slug?tab=chapters",
+  ])("keeps only the provider-confirmed identity for %s", async (keyword) => {
     const mangaId = "a1c7c817-4e59-43b7-9365-09675a149a6f";
     const provider = providerFixture();
-    vi.mocked(provider.search).mockResolvedValue([{ sourceId: "mangadex", sourceItemId: mangaId, title: "Frieren: Beyond Journey's End" }]);
-    const result = await searchSourceCandidates({ keyword: mangaId, mediaType: "manga", sources: [{ ...source, type: "mangadex" }] }, () => provider);
+    const right = { sourceId: provider.id, sourceItemId: mangaId, title: "Frieren: Beyond Journey's End" };
+    const wrong = { sourceId: provider.id, sourceItemId: "11111111-1111-1111-1111-111111111111", title: keyword };
+    vi.mocked(provider.search).mockResolvedValue([wrong, { ...right, sourceId: "other-source" }, right]);
+    const result = await searchSourceCandidates({ keyword, mediaType: "manga", sources: [{ ...source, type: "mangadex" }] }, () => provider);
     expect(result.candidates).toMatchObject([{ score: 100, candidate: { sourceItemId: mangaId } }]);
+    expect(result.candidates[0].candidate.sourceId).toBe(provider.id);
+
+    vi.mocked(provider.search).mockResolvedValue([wrong]);
+    expect((await searchSourceCandidates({ keyword, mediaType: "manga", sources: [{ ...source, type: "mangadex" }] }, () => provider)).candidates).toEqual([]);
   });
+
+  it("searches an official MangaDex work link only with compatible MangaDex sources", async () => {
+    const mangaId = "a1c7c817-4e59-43b7-9365-09675a149a6f";
+    const keyword = `https://mangadex.org/title/${mangaId}/one-piece?tab=chapters`;
+    const mangaDexConfig: SourceConfig = { ...source, id: "builtin:mangadex", type: "mangadex", url: "https://api.mangadex.org" };
+    const mangaDex = { ...providerFixture(), id: "mangadex:https://api.mangadex.org" };
+    vi.mocked(mangaDex.search).mockResolvedValue([{ sourceId: mangaDex.id, sourceItemId: mangaId, title: "One Piece" }]);
+    const otherProvider = providerFixture();
+    const factory = vi.fn((config: SourceConfig) => config.type === "mangadex" ? mangaDex : otherProvider);
+    const onSourceResult = vi.fn();
+
+    const result = await searchSourceCandidates({ keyword, mediaType: "manga", sources: [source, mangaDexConfig], onSourceResult }, factory);
+    expect(result.searchedSources).toBe(1);
+    expect(result.candidates).toMatchObject([{ config: { id: mangaDexConfig.id }, candidate: { sourceItemId: mangaId } }]);
+    expect(factory).toHaveBeenCalledExactlyOnceWith(mangaDexConfig);
+    expect(otherProvider.search).not.toHaveBeenCalled();
+    expect(onSourceResult).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ total: 1, completed: 1 }));
+
+    factory.mockClear();
+    const unavailable = await searchSourceCandidates({ keyword, mediaType: "manga", sources: [source, { ...mangaDexConfig, enabled: false }] }, factory);
+    expect(unavailable).toEqual({ candidates: [], failures: [], searchedSources: 0 });
+    expect(factory).not.toHaveBeenCalled();
+  });
+
+  it("leaves the selected source scope intact for a bare work UUID", async () => {
+    const keyword = "a1c7c817-4e59-43b7-9365-09675a149a6f";
+    const mangaDexConfig: SourceConfig = { ...source, id: "builtin:mangadex", type: "mangadex", url: "https://api.mangadex.org" };
+    const mangaDex = { ...providerFixture(), id: "mangadex:https://api.mangadex.org" };
+    const otherProvider = providerFixture();
+    const factory = vi.fn((config: SourceConfig) => config.type === "mangadex" ? mangaDex : otherProvider);
+
+    const result = await searchSourceCandidates({ keyword, mediaType: "manga", sources: [source, mangaDexConfig] }, factory);
+    expect(result.searchedSources).toBe(2);
+    expect(mangaDex.search).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ keyword }));
+    expect(otherProvider.search).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ keyword }));
+  });
+
+  it("routes an official LNovel link only to LNovel and keeps the matching source work", async () => {
+    const workUrl = "https://lnovel.animes.garden/bili/novel/4649";
+    const keyword = workUrl + "?utm_source=fixture#volumes";
+    const config: SourceConfig = { ...source, id: "builtin:lnovel", type: "lnovel", url: "https://lnovel.animes.garden" };
+    const otherConfig: SourceConfig = { ...source, id: "epub", type: "wenku8_epub", url: "https://books.example" };
+    const customNovel: SourceConfig = { ...config, id: "custom:lnovel", url: "https://custom-books.example" };
+    const lnovel: SourceProvider = { ...providerFixture(), id: "lnovel:" + config.url, supportedTypes: ["novel"] };
+    const otherProvider = providerFixture();
+    const right = { sourceId: lnovel.id, sourceItemId: "4649", title: "玩乐关系" };
+    const wrong = { ...right, sourceItemId: "104", title: keyword };
+    lnovel.searchPage = vi.fn(async () => ({ items: [wrong, { ...right, sourceId: otherProvider.id }, right], hasMore: true }));
+    const factory = vi.fn((entry: SourceConfig) => entry.type === "lnovel" ? lnovel : otherProvider);
+    const onSourceResult = vi.fn();
+    const input = { keyword, mediaType: "novel" as const, sources: [otherConfig, customNovel, config], onSourceResult };
+
+    const result = await searchSourceCandidates(input, factory);
+    expect(result.searchedSources).toBe(1);
+    expect(result.candidates).toMatchObject([{ score: 100, candidate: right }]);
+    expect(factory).toHaveBeenCalledExactlyOnceWith(config);
+    expect(lnovel.searchPage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ keyword: workUrl, aliases: [] }));
+    expect(lnovel.listResources).not.toHaveBeenCalled();
+    expect(otherProvider.search).not.toHaveBeenCalled();
+    expect(onSourceResult).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ total: 1, completed: 1, hasMore: false }));
+
+    vi.mocked(lnovel.searchPage).mockResolvedValue({ items: [wrong, { ...right, sourceId: otherProvider.id }], hasMore: true });
+    onSourceResult.mockClear();
+    expect((await searchSourceCandidates(input, factory)).candidates).toEqual([]);
+    expect(onSourceResult).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ hasMore: false }));
+
+    factory.mockClear();
+    const unavailable = await searchSourceCandidates({ ...input, sources: [otherConfig, customNovel, { ...config, enabled: false }] }, factory);
+    expect(unavailable).toEqual({ candidates: [], failures: [], searchedSources: 0 });
+    expect(factory).not.toHaveBeenCalled();
+  });
+
+  it("keeps a numeric LNovel lookup within its selected source scopes and rejects unrelated works", async () => {
+    const config: SourceConfig = { ...source, id: "builtin:lnovel", type: "lnovel", url: "https://lnovel.animes.garden" };
+    const otherConfig: SourceConfig = { ...source, id: "epub", type: "wenku8_epub", url: "https://books.example" };
+    const lnovel: SourceProvider = { ...providerFixture(), id: "lnovel:" + config.url, supportedTypes: ["novel"] };
+    const otherProvider = providerFixture();
+    vi.mocked(lnovel.search).mockResolvedValue([{ sourceId: lnovel.id, sourceItemId: "8", title: "7" }]);
+    vi.mocked(otherProvider.search).mockResolvedValue([{ sourceId: otherProvider.id, sourceItemId: "7", title: "目录作品" }]);
+    const factory = vi.fn((entry: SourceConfig) => entry.type === "lnovel" ? lnovel : otherProvider);
+
+    const result = await searchSourceCandidates({ keyword: "7", mediaType: "novel", sources: [config, otherConfig] }, factory);
+    expect(result.searchedSources).toBe(2);
+    expect(result.candidates).toMatchObject([{ candidate: { sourceId: otherProvider.id, sourceItemId: "7" } }]);
+    expect(lnovel.search).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ keyword: "7" }));
+    expect(otherProvider.search).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ keyword: "7" }));
+  });
+
   const publicVideoSource: SourceConfig = { ...source, id: "public-video", type: "public_video", name: "B站公开投稿", url: "https://www.bilibili.com" };
 
   it.each([
@@ -270,7 +597,7 @@ describe("source work discovery", () => {
 
   it("preserves provider warnings when an explicit numeric source ID bypasses title matching", async () => {
     const provider = providerFixture();
-    vi.mocked(provider.search).mockResolvedValue([{ sourceId: "lnovel", sourceItemId: "7", title: "与数字ID无关的作品名", raw: { warnings: ["分卷可能不完整", "分卷可能不完整", 7] } }]);
+    vi.mocked(provider.search).mockResolvedValue([{ sourceId: provider.id, sourceItemId: "7", title: "与数字ID无关的作品名", raw: { warnings: ["分卷可能不完整", "分卷可能不完整", 7] } }]);
     const result = await searchSourceCandidates({ keyword: "7", mediaType: "novel", sources: [{ ...source, type: "lnovel" }] }, () => provider);
     expect(result.candidates).toHaveLength(1);
     expect(result.candidates[0].warnings).toEqual(["分卷可能不完整"]);

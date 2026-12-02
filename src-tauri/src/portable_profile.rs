@@ -103,6 +103,37 @@ fn rebase_json(raw: &str, previous: &str, current: &str, array: bool) -> Result<
     }
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OrganizedOutput {
+    source_path: String,
+    destination_path: String,
+}
+
+fn rebase_organized_outputs(raw: &str, previous: &str, current: &str) -> Result<String, String> {
+    let invalid = "便携整理记录格式无效，原始数据保持不变";
+    let mut entries: Vec<OrganizedOutput> = serde_json::from_str(raw).map_err(|_| invalid)?;
+    if entries.len() > 5_000 {
+        return Err(invalid.into());
+    }
+    let mut changed = false;
+    for entry in &mut entries {
+        for path in [&mut entry.source_path, &mut entry.destination_path] {
+            if path.trim().is_empty() || path.chars().any(|character| character < '\u{20}') {
+                return Err(invalid.into());
+            }
+            let rebased = rebase_path(path, previous, current);
+            changed |= rebased != *path;
+            *path = rebased;
+        }
+    }
+    if changed {
+        serde_json::to_string(&entries).map_err(|error| error.to_string())
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
 async fn relocate_database(
     pool: &SqlitePool,
     previous: &str,
@@ -112,6 +143,24 @@ async fn relocate_database(
         .begin()
         .await
         .map_err(|error| format!("开始便携路径事务失败：{error}"))?;
+    // Pending moves bind the selected source and destination to the original
+    // location. Recover them before rebasing task rows to another profile root.
+    let has_intents: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'organized_move_intents')",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| format!("核对便携资料库的整理记录失败：{error}"))?;
+    if has_intents {
+        let pending: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organized_move_intents)")
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(|error| format!("核对便携资料库的整理记录失败：{error}"))?;
+        if pending {
+            return Err("存在待恢复的文件整理记录。请将完整便携目录放回原位置，启动并恢复后再移动；文件和记录均已保留".into());
+        }
+    }
     let mut affected = 0;
     let schemas: &[(&str, &[&str])] = &[
         (
@@ -122,7 +171,12 @@ async fn relocate_database(
                 "final_path",
                 "files_json",
                 "naming_json",
+                "organized_outputs_json",
             ],
+        ),
+        (
+            "organized_reading_handoffs",
+            &["source_path", "destination_path"],
         ),
         ("local_files", &["path", "duplicate_of"]),
         ("organization_history", &["source_path", "destination_path"]),
@@ -164,6 +218,9 @@ async fn relocate_database(
                             rebase_json(&value, previous, current, true)?
                         }
                         "naming_json" => rebase_json(&value, previous, current, false)?,
+                        "organized_outputs_json" => {
+                            rebase_organized_outputs(&value, previous, current)?
+                        }
                         _ => rebase_path(&value, previous, current),
                     };
                     if rebased != value {
@@ -402,6 +459,175 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relocates_each_organized_source_and_destination_on_the_same_sqlite_row() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE download_tasks (id TEXT, organized_outputs_json TEXT NOT NULL DEFAULT '[]')")
+            .execute(&pool).await.unwrap();
+        let paths = serde_json::json!([
+            { "sourcePath": r"D:\Old\Data\Files\Incoming\one.epub", "destinationPath": r"D:\Old\Data\Files\Library\one.epub" },
+            { "sourcePath": r"D:\Old\Data\Files\Incoming\two.epub", "destinationPath": r"F:\External\two.epub" },
+        ]);
+        sqlx::query("INSERT INTO download_tasks VALUES ('book', ?)")
+            .bind(paths.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            relocate_database(&pool, r"D:\Old\Data", r"E:\New\Data")
+                .await
+                .unwrap(),
+            1
+        );
+        let (raw,): (String,) = sqlx::query_as("SELECT organized_outputs_json FROM download_tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap(),
+            serde_json::json!([
+                { "sourcePath": r"E:\New\Data\Files\Incoming\one.epub", "destinationPath": r"E:\New\Data\Files\Library\one.epub" },
+                { "sourcePath": r"E:\New\Data\Files\Incoming\two.epub", "destinationPath": r"F:\External\two.epub" },
+            ])
+        );
+        assert_eq!(
+            relocate_database(&pool, r"D:\Old\Data", r"E:\New\Data")
+                .await
+                .unwrap(),
+            0
+        );
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn rebases_reading_handoff_paths_with_their_task_mappings() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE download_tasks (id TEXT PRIMARY KEY NOT NULL, organized_outputs_json TEXT NOT NULL DEFAULT '[]')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE organized_reading_handoffs (id TEXT PRIMARY KEY NOT NULL, task_id TEXT NOT NULL REFERENCES download_tasks(id) ON DELETE CASCADE, source_path TEXT NOT NULL, destination_path TEXT NOT NULL, fingerprint_json TEXT NOT NULL)")
+            .execute(&pool).await.unwrap();
+        let source = r"D:\Old\Data\Files\Incoming\海边.cbz";
+        let destination = r"D:\Old\Data\Files\Library\海边.cbz";
+        let external = r"F:\External\keep.cbz";
+        let outputs = serde_json::json!([
+            { "sourcePath": source, "destinationPath": destination },
+            { "sourcePath": external, "destinationPath": r"D:\Old\Data\Files\Library\keep.cbz" },
+        ]);
+        sqlx::query("INSERT INTO download_tasks VALUES ('book', ?)")
+            .bind(outputs.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let fingerprint = r#"{ "before": { "sizeBytes": 20, "modifiedAt": "987" }, "after": { "sizeBytes": 20, "modifiedAt": "988" } }"#;
+        sqlx::query("INSERT INTO organized_reading_handoffs VALUES ('receipt-1', 'book', ?, ?, ?), ('receipt-2', 'book', ?, ?, ?)")
+            .bind(source).bind(destination).bind(fingerprint)
+            .bind(external).bind(r"D:\Old\Data\Files\Library\keep.cbz").bind(fingerprint)
+            .execute(&pool).await.unwrap();
+
+        assert_eq!(
+            relocate_database(&pool, r"D:\Old\Data", r"E:\New\Data")
+                .await
+                .unwrap(),
+            3
+        );
+        let outputs: String = sqlx::query_scalar(
+            "SELECT organized_outputs_json FROM download_tasks WHERE id = 'book'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let outputs: Vec<OrganizedOutput> = serde_json::from_str(&outputs).unwrap();
+        let receipts: Vec<(String, String, String, String, String)> = sqlx::query_as("SELECT id, task_id, source_path, destination_path, fingerprint_json FROM organized_reading_handoffs ORDER BY id")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[0].2, r"E:\New\Data\Files\Incoming\海边.cbz");
+        assert_eq!(receipts[0].3, r"E:\New\Data\Files\Library\海边.cbz");
+        assert_eq!(receipts[1].2, external);
+        assert_eq!(receipts[1].3, r"E:\New\Data\Files\Library\keep.cbz");
+        for (index, ((id, task, source, destination, proof), output)) in
+            receipts.iter().zip(&outputs).enumerate()
+        {
+            assert_eq!(*id, format!("receipt-{}", index + 1));
+            assert_eq!(task, "book");
+            assert_eq!(source, &output.source_path);
+            assert_eq!(destination, &output.destination_path);
+            assert_eq!(proof, fingerprint);
+        }
+        assert_eq!(
+            relocate_database(&pool, r"D:\Old\Data", r"E:\New\Data")
+                .await
+                .unwrap(),
+            0
+        );
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn pending_organization_prevents_rebasing_until_recovered_at_the_original_root() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE download_tasks (id TEXT, directory TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE organized_move_intents (task_id TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO download_tasks VALUES ('book', ?)")
+            .bind(r"D:\Old\Data\Files\Incoming")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO organized_move_intents VALUES ('book')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let error = relocate_database(&pool, r"D:\Old\Data", r"E:\New\Data")
+            .await
+            .unwrap_err();
+        assert!(error.contains("放回原位置，启动并恢复后再移动"));
+        let directory: String = sqlx::query_scalar("SELECT directory FROM download_tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(directory, r"D:\Old\Data\Files\Incoming");
+        let intent: String = sqlx::query_scalar("SELECT task_id FROM organized_move_intents")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(intent, "book");
+
+        sqlx::query("DELETE FROM organized_move_intents")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            relocate_database(&pool, r"D:\Old\Data", r"E:\New\Data")
+                .await
+                .unwrap(),
+            1
+        );
+        let directory: String = sqlx::query_scalar("SELECT directory FROM download_tasks")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(directory, r"E:\New\Data\Files\Incoming");
+        pool.close().await;
+    }
+
+    #[tokio::test]
     async fn malformed_records_roll_back_every_prior_path_update() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
@@ -437,6 +663,7 @@ mod tests {
         pool.close().await;
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn closed_profile_can_move_with_its_database_and_media_without_copying_payloads() {
         let root = std::env::temp_dir().join(format!(

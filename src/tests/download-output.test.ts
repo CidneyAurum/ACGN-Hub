@@ -40,6 +40,23 @@ describe("completed download output choices", () => {
     expect(getCompletedDownloadOutputs(task({ finalPath: "D:\\Library\\installer.exe" }), ["D:\\Library"])).toEqual([]);
   });
 
+  it("replaces individual organized outputs without losing untouched siblings or using the library directory as a file", () => {
+    const originalA = "D:\\Incoming\\first.cbz";
+    const originalB = "D:\\Incoming\\second.cbz";
+    const library = "D:\\Library";
+    const movedA = library + "\\Manga\\first.cbz";
+    const movedB = library + "\\Manga\\second.cbz";
+    const partial = task({ files: [originalA, originalB], organizedOutputs: [{ sourcePath: "d:/incoming/FIRST.cbz", destinationPath: movedA }] });
+    expect(getCompletedDownloadOutputs(partial, [library]).map(({ path }) => path)).toEqual([originalB, movedA]);
+    expect(getCompletedDownloadOutputs(partial).map(({ path }) => path)).toEqual([originalB]);
+    const complete = { ...partial, finalPath: library,
+      organizedOutputs: [...partial.organizedOutputs!, { sourcePath: originalB, destinationPath: movedB }] };
+    expect(getCompletedDownloadOutputs(complete, [library]).map(({ path, allowedRoot }) => [path, allowedRoot])).toEqual([
+      [movedA, library], [movedB, library],
+    ]);
+    expect(getCompletedDownloadFiles(complete, ["D:\\Library-Other"])).toEqual([]);
+  });
+
   it("retains absolute POSIX and UNC paths with real child boundaries", () => {
     expect(getCompletedDownloadOutputs(task({ directory: "/home/me/Incoming", files: ["/home/me/Incoming/series/a.mkv", "/home/me/Incoming-other/a.mkv"] }))).toHaveLength(1);
     expect(getCompletedDownloadOutputs(task({ directory: "\\\\server\\share\\Incoming", files: ["\\\\SERVER\\share\\incoming\\a.epub", "\\\\server\\share\\Incoming2\\a.epub"] }))).toHaveLength(1);

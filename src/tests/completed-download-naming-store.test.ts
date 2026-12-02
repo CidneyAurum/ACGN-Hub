@@ -2,6 +2,8 @@ import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { useDownloadStore } from "@/stores/download";
 import type { DownloadTask } from "@/domain/download";
+import { localViewerProgressKey } from "@/domain/local-viewer";
+import { RECENT_READING_KEY } from "@/domain/recent-reading";
 
 const fixture = vi.hoisted(() => ({ rows: [] as DownloadTask[], renameFails: false, pendingRecovery: false,
   invoke: vi.fn(), engine: { id: "aria2", add: vi.fn(), pause: vi.fn(), resume: vi.fn(), cancel: vi.fn(), status: vi.fn() } }));
@@ -36,6 +38,9 @@ beforeEach(() => {
   fixture.rows = [task()]; fixture.renameFails = false; fixture.pendingRecovery = false;
   fixture.invoke.mockReset().mockImplementation(async (command: string, input: { taskId?: string; sourcePath?: string; newFileName?: string }) => {
     if (command === "recover_completed_download_renames") return { recovered: 0, pending: fixture.pendingRecovery ? 1 : 0, messages: fixture.pendingRecovery ? ["请恢复原文件位置"] : [] };
+    if (command === "recover_organized_downloads") return { recovered: [], pending: 0, messages: [] };
+    if (command === "list_organized_reading_handoffs") return [];
+    if (command === "ack_organized_reading_handoff") return;
     if (command !== "rename_completed_download") throw new Error("Unexpected native command: " + command);
     if (fixture.renameFails) throw new Error("目标文件已存在，未覆盖");
     fixture.rows = fixture.rows.map((row) => row.id !== input.taskId ? row : ({ ...row, filename: input.newFileName,
@@ -79,6 +84,127 @@ describe("completed download naming integration", () => {
     const preview = await store.previewName(store.tasks[0]);
     await store.renameCompleted(store.tasks[0], preview.newFileName!, preview.filePath);
     expect(store.tasks[0].naming?.status).toBe("renamed");
+  });
+  it("rebinds the reading position before publishing the renamed book to the download store", async () => {
+    localStorage.setItem("acgn-hub.settings.v1", JSON.stringify({ autoRenameDownloads: false }));
+    const source = "D:\\Incoming\\old.cbz";
+    const destination = "D:\\Incoming\\新名称.cbz";
+    const before = { sizeBytes: 320, modifiedAt: "1750000000000000000" };
+    const after = { ...before, modifiedAt: "1750000001000000000" };
+    const positionKey = localViewerProgressKey(source, { kind: "comic", ...before });
+    localStorage.setItem(positionKey, "2");
+    const entry = { collection: "engine", id: "t", path: source, kind: "comic", readAt: 5, ...before };
+    localStorage.setItem(RECENT_READING_KEY, JSON.stringify([entry]));
+    fixture.rows = [{ ...task(), files: [source] }];
+    const native = fixture.invoke.getMockImplementation()!;
+    fixture.invoke.mockImplementation(async (command, input) => {
+      const result = await native(command, input);
+      return command === "rename_completed_download" ? {
+        status: "renamed", destinationPath: destination, readingFingerprint: { before, after },
+      } : result;
+    });
+
+    const store = useDownloadStore();
+    await store.initialize();
+    await store.renameCompleted(store.tasks[0], "新名称.cbz", source);
+    expect(store.tasks[0].files).toEqual([destination]);
+    expect(localStorage.getItem(positionKey)).toBe("2");
+    expect(localStorage.getItem(localViewerProgressKey(destination, { kind: "comic", ...after }))).toBe("2");
+    expect(JSON.parse(localStorage.getItem(RECENT_READING_KEY)!)).toEqual([{ ...entry, path: destination, ...after }, entry]);
+  });
+
+  it("restores a journaled organized file and its reading position before the first task list", async () => {
+    localStorage.setItem("acgn-hub.settings.v1", JSON.stringify({ autoRenameDownloads: false }));
+    const sourcePath = "D:\\Incoming\\old.cbz";
+    const destinationPath = "D:\\Library\\Manga\\old.cbz";
+    const readingFingerprint = { before: { sizeBytes: 456, modifiedAt: "1750000000000000000" }, after: { sizeBytes: 456, modifiedAt: "1750000001000000000" } };
+    const destinationKey = localViewerProgressKey(destinationPath, { kind: "comic", ...readingFingerprint.after });
+    localStorage.setItem(localViewerProgressKey(sourcePath, { kind: "comic", ...readingFingerprint.before }), "1");
+    fixture.rows = [{ ...task(), files: [sourcePath] }];
+    const native = fixture.invoke.getMockImplementation()!;
+    const receipt = { id: "ab".repeat(16), taskId: "t", sourcePath, destinationPath, readingFingerprint };
+    fixture.invoke.mockImplementation(async (command, input) => {
+      if (command === "list_organized_reading_handoffs") return [receipt];
+      if (command === "ack_organized_reading_handoff") {
+        expect(input).toEqual({ handoffId: receipt.id });
+        expect(localStorage.getItem(destinationKey)).toBe("1");
+        return;
+      }
+      if (command !== "recover_organized_downloads") return native(command, input);
+      fixture.rows[0].organizedOutputs = [{ sourcePath, destinationPath }];
+      return { pending: 0, messages: [], recovered: [{ taskId: "t", sourcePath, destinationPath, readingFingerprint }] };
+    });
+    const store = useDownloadStore();
+    await store.initialize();
+    expect(store.tasks[0].organizedOutputs).toEqual([{ sourcePath, destinationPath }]);
+    expect(localStorage.getItem(destinationKey)).toBe("1");
+  });
+
+  it("replays an already registered organized book across initialization and acknowledges only after a successful local write", async () => {
+    localStorage.setItem("acgn-hub.settings.v1", JSON.stringify({ autoRenameDownloads: false }));
+    const sourcePath = "D:\\Incoming\\old.cbz";
+    const destinationPath = "D:\\Library\\Manga\\old.cbz";
+    const before = { sizeBytes: 456, modifiedAt: "1750000000000000000" };
+    const after = { ...before, modifiedAt: "1750000001000000000" };
+    const targetKey = localViewerProgressKey(destinationPath, { kind: "comic", ...after });
+    localStorage.setItem(localViewerProgressKey(sourcePath, { kind: "comic", ...before }), "1");
+    const originalStorage = localStorage;
+    let writeBlocked = true;
+    vi.stubGlobal("localStorage", { ...originalStorage, setItem(key: string, value: string) {
+      if (key === targetKey && writeBlocked) throw new Error("Progress storage unavailable");
+      originalStorage.setItem(key, value);
+    } });
+    fixture.rows = [{ ...task(), files: [sourcePath], organizedOutputs: [{ sourcePath, destinationPath }] }];
+    const receipt = { id: "cd".repeat(16), taskId: "t", sourcePath, destinationPath, readingFingerprint: { before, after } };
+    const native = fixture.invoke.getMockImplementation()!;
+    let outstanding = true;
+    fixture.invoke.mockImplementation(async (command, input) => {
+      if (command === "list_organized_reading_handoffs") return outstanding ? [receipt] : [];
+      if (command === "ack_organized_reading_handoff") {
+        expect(input).toEqual({ handoffId: receipt.id });
+        expect(localStorage.getItem(targetKey)).toBe("1");
+        outstanding = false;
+        return;
+      }
+      return native(command, input);
+    });
+    const failed = useDownloadStore();
+    await failed.initialize();
+    expect(failed.organizedReadingPending).toBe(true);
+    expect(localStorage.getItem(targetKey)).toBeNull();
+    expect(outstanding).toBe(true);
+    writeBlocked = false;
+    setActivePinia(createPinia());
+    const reopened = useDownloadStore();
+    await reopened.initialize();
+    expect(reopened.organizedReadingPending).toBe(false);
+    expect(reopened.tasks[0].organizedOutputs).toEqual([{ sourcePath, destinationPath }]);
+    expect(localStorage.getItem(targetKey)).toBe("1");
+    await reopened.recoverOrganizedDownloads();
+    expect(fixture.invoke.mock.calls.filter(([command]) => command === "ack_organized_reading_handoff")).toHaveLength(1);
+  });
+
+  it("refreshes the affected task on an explicit recovery retry", async () => {
+    localStorage.setItem("acgn-hub.settings.v1", JSON.stringify({ autoRenameDownloads: false }));
+    const sourcePath = "D:\\Incoming\\old.cbz";
+    const destinationPath = "D:\\Library\\Manga\\old.cbz";
+    fixture.rows = [{ ...task(), files: [sourcePath] }];
+    const native = fixture.invoke.getMockImplementation()!;
+    let pending = true;
+    fixture.invoke.mockImplementation(async (command, input) => {
+      if (command !== "recover_organized_downloads") return native(command, input);
+      if (pending) return { pending: 1, messages: ["目标内容需要确认"], recovered: [] };
+      fixture.rows[0].organizedOutputs = [{ sourcePath, destinationPath }];
+      return { pending: 0, messages: [], recovered: [{ taskId: "t", sourcePath, destinationPath }] };
+    });
+    const store = useDownloadStore();
+    await store.initialize();
+    expect(store.organizationRecoveryMessage).toBe("目标内容需要确认");
+    expect(store.tasks[0].organizedOutputs).toBeUndefined();
+    pending = false;
+    await store.recoverOrganizedDownloads();
+    expect(store.organizationRecoveryMessage).toBe("");
+    expect(store.tasks[0].organizedOutputs).toEqual([{ sourcePath, destinationPath }]);
   });
   it("does not start automatic or explicit renaming over an unresolved recovery", async () => {
     fixture.pendingRecovery = true;

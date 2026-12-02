@@ -25,7 +25,7 @@ const relations = new Map<number, Array<Record<string, unknown>>>([
   [6208, [{ id: 930004, type: 1, name: "Another Story", name_cn: "来自另一作者的故事", staff: "作者", image: "https://lain.bgm.tv/e2e-author/second.jpg" }]],
 ]);
 
-async function authorFixtures(page: Page) {
+async function authorFixtures(page: Page, homonymous = false) {
   const calls = { searches: [] as string[], people: [] as number[], works: [] as number[], details: [] as number[], titleSearches: [] as string[] };
   const gates = new Map<number, Promise<void>>();
   const emptyPeople = new Set<string>();
@@ -43,7 +43,8 @@ async function authorFixtures(page: Page) {
       const body = request.postDataJSON() as { keyword: string };
       calls.searches.push(body.keyword);
       const noise = { id: 9999, name: "刘德华", infobox: [], images: null, short_summary: "与当前检索词无关的人物" };
-      const data = emptyPeople.has(body.keyword) ? [] : body.keyword === secondAuthor.name ? [secondAuthor] : body.keyword === "入间人间" ? [iruma] : [noise];
+      const irumaMatches = homonymous ? [iruma, { ...secondAuthor, name: iruma.name, infobox: iruma.infobox }] : [iruma];
+      const data = emptyPeople.has(body.keyword) ? [] : body.keyword === secondAuthor.name ? [secondAuthor] : body.keyword === "入间人间" ? irumaMatches : [noise];
       return json({ total: data.length, limit: 20, offset: 0, data });
     }
     const work = url.pathname.match(/^\/v0\/persons\/(\d+)\/subjects$/);
@@ -109,6 +110,42 @@ test("switching authors while a relation request is slow discards its delayed re
   await expect(works(page).getByRole("link", { name: "查看安达与岛村", exact: true })).toHaveCount(0);
   expect(query(page).get("q")).toBe(secondAuthor.name);
   expect(query(page).get("mode")).toBeNull();
+});
+
+test("browser history restores the author selected for each homonymous search route", async ({ page }) => {
+  await authorFixtures(page, true);
+  const firstResult = works(page).getByRole("link", { name: "查看安达与岛村", exact: true });
+  const secondResult = works(page).getByRole("link", { name: "查看来自另一作者的故事", exact: true });
+  const picker = page.getByRole("combobox", { name: "同名作者", exact: true });
+  await page.goto("/#/search?q=入间人间&type=novel");
+  await expect(firstResult).toBeVisible();
+  await expect(secondResult).toHaveCount(0);
+  await expect(picker).toHaveValue(String(iruma.id));
+  expect(query(page).get("person")).toBeNull();
+
+  await page.getByRole("searchbox", { name: "小说名称", exact: true }).fill("尚未提交的新搜索");
+  await picker.selectOption(String(secondAuthor.id));
+  await expect(secondResult).toBeVisible();
+  await expect(firstResult).toHaveCount(0);
+  expect(query(page).get("person")).toBe(String(secondAuthor.id));
+  expect(query(page).get("q")).toBe("入间人间");
+  // Let the explicitly selected view finish saving before restoring the
+  // preceding route, which has the same query but no explicit author.
+  await expect.poll(() => page.evaluate(() =>
+    (JSON.parse(sessionStorage.getItem("acgn-hub.search-view.v1") ?? "{}").candidates ?? [])
+      .map((candidate: { media: { id: string } }) => candidate.media.id))).toEqual(["bangumi:930004"]);
+
+  await page.goBack();
+  await expect(firstResult).toBeVisible();
+  await expect(secondResult).toHaveCount(0);
+  await expect(picker).toHaveValue(String(iruma.id));
+  expect(query(page).get("person")).toBeNull();
+
+  await page.goForward();
+  await expect(secondResult).toBeVisible();
+  await expect(firstResult).toHaveCount(0);
+  await expect(picker).toHaveValue(String(secondAuthor.id));
+  expect(query(page).get("person")).toBe(String(secondAuthor.id));
 });
 
 test("unrelated people never load their works and an exact author with no works in this category stays empty", async ({ page }) => {

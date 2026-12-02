@@ -63,7 +63,7 @@ test("Galgame has real paginated recommendations, usable details and collection,
   await expect(page.getByRole("heading", { name: title("rating"), exact: true })).toBeVisible();
   await page.goBack();
   await expect(catalog.getByRole("link", { name: title("rating"), exact: true })).toBeVisible();
-  await page.screenshot({ path: ".work/e2e/galgame-discovery.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("galgame-discovery.png"), fullPage: true, animations: "disabled" });
 });
 
 test("Galgame sort and history restore correctly and abandoned requests cannot overwrite the active wall", async ({ page }) => {

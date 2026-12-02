@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DownloadManager, type DownloadManagerDependencies } from "@/application/download-manager";
+import { DownloadManager, DownloadTaskRegisteredError, type DownloadManagerDependencies } from "@/application/download-manager";
 import type { DownloadEngine, TaskRepository } from "@/application/ports";
 import type { DownloadStatus, DownloadTask } from "@/domain/download";
 import { getCompletedDownloadFiles, getCompletedDownloadOutputs } from "@/domain/download-output";
@@ -49,6 +49,65 @@ describe("download task lifecycle", () => {
     expect(duplicate).not.toHaveBeenCalled();
     expect(owner).toBe("first-work");
     expect(resolveTarget).toHaveBeenCalledTimes(1);
+  });
+  it("does not insert or start a download if its source authorization rejects queue creation", async () => {
+    const f = fixture();
+    const url = "https://official.example/volume.epub";
+    const failure = new Error("来源配置已更改");
+    await expect(f.manager.add(url, "C:\\Downloads", {}, undefined, async () => { throw failure; })).rejects.toBe(failure);
+    expect(f.repository.insert).not.toHaveBeenCalled();
+    expect(f.engine.add).not.toHaveBeenCalled();
+
+    await f.manager.add(url, "C:\\Downloads", {}, undefined, async (insert) => {
+      expect(f.engine.add).not.toHaveBeenCalled();
+      await insert();
+      expect(f.repository.insert).toHaveBeenCalledOnce();
+      expect(f.engine.add).not.toHaveBeenCalled();
+    });
+    expect(f.engine.add).toHaveBeenCalledOnce();
+  });
+  it("distinguishes a persisted download from an add that never saved a record", async () => {
+    const f = fixture();
+    const stable = "https://official.example/book.epub";
+    vi.mocked(f.engine.add).mockRejectedValueOnce(new Error("下载引擎无法连接"));
+
+    await expect(f.manager.add(stable, "C:\\Downloads", { resourceId: "book:1" })).rejects.toBeInstanceOf(DownloadTaskRegisteredError);
+    expect(await f.repository.list()).toEqual([expect.objectContaining({ resourceId: "book:1", state: "failed" })]);
+    await expect(f.manager.add(stable, "C:\\Downloads", { resourceId: "book:1" })).rejects.toBeInstanceOf(DownloadTaskRegisteredError);
+    vi.mocked(f.repository.insert).mockRejectedValueOnce(new Error("无法保存记录"));
+    await expect(f.manager.add("https://official.example/second.epub", "C:\\Downloads")).rejects.toEqual(new Error("无法保存记录"));
+  });
+  it("persists each organized file independently and refuses to move its old path again", async () => {
+    const first = "C:\\Downloads\\first.cbz";
+    const second = "C:\\Downloads\\second.cbz";
+    const library = "C:\\Library";
+    const plan = { taskId: "one", mediaId: "work", incomingRoot: "C:\\Downloads", libraryRoot: library,
+      sourcePath: first, destinationPath: library + "\\first.cbz" };
+    const f = fixture([task({ state: "completed", files: [first, second] })]);
+    const moved = vi.fn(async () => ({ status: "moved" as const, sourcePath: first, destinationPath: plan.destinationPath }));
+    const conflict = vi.fn(async () => ({ status: "conflict" as const, sourcePath: second, destinationPath: library + "\\second.cbz" }));
+
+    await f.manager.organizeCompletedFile(plan, moved);
+    await f.manager.organizeCompletedFile({ ...plan, sourcePath: second, destinationPath: library + "\\second.cbz" }, conflict);
+    await expect(f.manager.organizeCompletedFile(plan, moved)).rejects.toThrow("已整理");
+    expect(moved).toHaveBeenCalledTimes(1);
+    const [saved] = await f.repository.list();
+    expect(saved.files).toEqual([first, second]);
+    expect(saved.organizedOutputs).toEqual([{ sourcePath: first, destinationPath: plan.destinationPath }]);
+    expect(getCompletedDownloadOutputs(saved, [library]).map(({ path }) => path)).toEqual([second, plan.destinationPath]);
+  });
+  it("reads back the native organized mapping without rewriting the task snapshot", async () => {
+    const sourcePath = "C:\\Downloads\\first.cbz";
+    const destinationPath = "C:\\Library\\first.cbz";
+    const initial = task({ state: "completed", files: [sourcePath] });
+    const f = fixture([initial]);
+    await f.manager.organizeCompletedFile({ taskId: "one", mediaId: "work", sourcePath, destinationPath,
+      incomingRoot: "C:\\Downloads", libraryRoot: "C:\\Library" }, async () => {
+      await f.repository.update({ ...initial, organizedOutputs: [{ sourcePath, destinationPath }], updatedAt: "native-committed" });
+      return { status: "moved", sourcePath, destinationPath, registered: true };
+    });
+    expect(f.repository.update).toHaveBeenCalledTimes(1);
+    expect(f.tasks()[0]).toMatchObject({ updatedAt: "native-committed", organizedOutputs: [{ sourcePath, destinationPath }] });
   });
   it("resolves temporary file links only when starting and retains the stable source identity through failed retry", async () => {
     const stable = "https://official.example/free-game?acgn_upload=12";

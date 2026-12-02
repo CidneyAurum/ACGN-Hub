@@ -69,7 +69,7 @@ test("completed names can be previewed and edited without changing extensions or
   expect(mockNetwork.calls.filter((call) => /addUri|tellStatus/.test(call.method))).toEqual([]);
   const unchanged = await page.evaluate(() => JSON.parse(localStorage.getItem("acgn-hub.download-tasks.v1") || "[]"));
   expect(unchanged.map((task: DownloadTask) => task.files)).toEqual([single, unknown, multi, qbit].map((task) => task.files));
-  await page.screenshot({ path: ".work/e2e/completed-naming-preview.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("completed-naming-preview.png"), fullPage: true, animations: "disabled" });
 });
 
 test("renamed originals remain searchable and naming failures stay separate from completed downloads", async ({ page }) => {

@@ -22,6 +22,35 @@ it("offers a strongly matched title from one source and prefers it only when ind
   expect(inferSourceDisplayTitle(novel, [first, hit("wenku8_epub", "https://www.lnovel.example.test/other")])).toBeUndefined();
 });
 
+it("treats one-to-one Chinese spellings as agreement and preserves both catalogue titles", () => {
+  const traditional = hit("lnovel", "https://lnovel.example.test", "寄給星空的信");
+  const simplified = hit("wenku8_epub", "https://wenku.example.test");
+  expect(sourceDisplayTitleOptions(novel, [traditional, simplified])).toEqual(["寄給星空的信", "寄给星空的信"]);
+  expect(inferSourceDisplayTitle(novel, [traditional, simplified])).toBe("寄给星空的信");
+  expect(inferSourceDisplayTitle(novel, [simplified, traditional])).toBe("寄给星空的信");
+  expect(inferSourceDisplayTitle({ ...novel, title: traditional.candidate.title }, [traditional, simplified])).toBeUndefined();
+  const anotherTraditional = hit("wenku8_epub", "https://wenku.example.test", traditional.candidate.title);
+  expect(inferSourceDisplayTitle(novel, [traditional, anotherTraditional])).toBe(traditional.candidate.title);
+});
+
+it("keeps same-catalogue mirrors and same-host wrappers from counting as independent votes", () => {
+  const traditional = hit("lnovel", "https://lnovel.example.test", "寄給星空的信");
+  const mirror = hit("lnovel", "https://mirror.example.test");
+  expect(sourceDisplayTitleOptions(novel, [traditional, mirror])).toEqual(["寄給星空的信", "寄给星空的信"]);
+  expect(inferSourceDisplayTitle(novel, [traditional, mirror])).toBeUndefined();
+  expect(inferSourceDisplayTitle(novel, [traditional, hit("wenku8_epub", "https://www.lnovel.example.test/wrapper")])).toBeUndefined();
+  const sameCatalogueHomonym = hit("lnovel", "https://mirror.example.test", "寄给星空的信", "two");
+  expect(inferSourceDisplayTitle(novel, [traditional, sameCatalogueHomonym, hit("wenku8_epub", "https://wenku.example.test")])).toBeUndefined();
+});
+
+it("does not infer agreement for ambiguous Chinese characters even if both titles are known", () => {
+  const media = { ...novel, aliases: ["發卡風波", "发卡风波"] };
+  const first = hit("lnovel", "https://lnovel.example.test", "發卡風波");
+  const second = hit("wenku8_epub", "https://wenku.example.test", "发卡风波");
+  expect(sourceDisplayTitleOptions(media, [first, second])).toEqual(["發卡風波", "发卡风波"]);
+  expect(inferSourceDisplayTitle(media, [first, second])).toBeUndefined();
+});
+
 it("keeps conflicting titles as choices and ignores multiple exact works within one catalogue", () => {
   const first = hit();
   const other = hit("wenku8_epub", "https://wenku.example.test", "星空通信");

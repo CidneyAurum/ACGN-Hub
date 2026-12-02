@@ -8,7 +8,8 @@ import type { MediaType } from "@/domain/media";
 import type { ResourceItem } from "@/domain/resource";
 import { createJsonFetcher, type JsonFetcher } from "@/infrastructure/metadata/json-transport";
 import { parseDownloadTarget } from "@/shared/validation";
-import { sourceSearchTerms, sourceTitleMatch } from "./source-matching";
+import { sourceCatalogueTitleSearch } from "./source-matching";
+import { isMangaDexLinkInput, mangaDexWorkId, normalizeMangaDexId } from "./mangadex-links";
 
 const mangaSchema = z.object({
   id: z.string().min(1),
@@ -27,6 +28,7 @@ const mangaSearchResponseSchema = z.object({
   result: z.string(),
   data: z.array(mangaSchema).default([]),
 }).passthrough();
+const mangaDetailResponseSchema = z.object({ result: z.literal("ok"), data: mangaSchema });
 
 const chapterSchema = z.object({
   id: z.string().min(1),
@@ -94,50 +96,48 @@ export class MangaDexSourceProvider implements SourceProvider {
 
   async search(query: SourceSearchQuery): Promise<SourceSearchResult[]> {
     if (query.mediaType !== "manga") return [];
-    const queries = sourceSearchTerms(query.keyword, query.aliases, 3);
-    if (!queries.length) return [];
-    const result = new Map<string, Manga>();
+    const directId = mangaDexWorkId(query.keyword, this.baseUrl);
+    if (directId) {
+      const work = await this.loadMangaById(directId, query.signal);
+      this.manga.clear();
+      this.chapters.clear();
+      return [this.rememberWork(work)];
+    }
+    if (isMangaDexLinkInput(query.keyword)) return [];
+    const { terms, match, fallbackTerm } = sourceCatalogueTitleSearch(query.keyword, query.aliases);
+    if (!terms.length) return [];
+    const result = new Map<string, { item: Manga; score: number }>();
     let succeeded = false;
     let failure: unknown;
-    for (const keyword of queries) {
+    for (const keyword of terms) {
+      if (keyword === fallbackTerm && !succeeded) break;
       let items: Manga[];
       try { items = await this.searchManga(keyword, query.signal); succeeded = true; } catch (cause) { throwIfAborted(query.signal); failure = cause; continue; }
       for (const item of items) {
-        if (sourceTitleMatch(preferredTitle(item), queries, titleAliases(item)).score <= 0) continue;
-        result.set(item.id, item);
+        const { score } = match(preferredTitle(item), titleAliases(item));
+        if (score <= 0) continue;
+        result.set(item.id, { item, score });
       }
-      if ([...result.values()].some((item) => sourceTitleMatch(preferredTitle(item), queries, titleAliases(item)).score >= 100)) break;
+      if ([...result.values()].some(({ score }) => score >= 100)) break;
     }
     if (!succeeded && failure) throw failure;
     this.manga.clear();
     this.chapters.clear();
-    return [...result.values()].sort((left, right) => sourceTitleMatch(preferredTitle(right), queries, titleAliases(right)).score - sourceTitleMatch(preferredTitle(left), queries, titleAliases(left)).score).slice(0, 12).map((item) => {
-      this.manga.set(item.id, item);
-      const coverFile = item.relationships.find((relationship) => relationship.type === "cover_art")?.attributes?.fileName;
-      return {
-        sourceId: this.id,
-        sourceItemId: item.id,
-        title: preferredTitle(item),
-        ...(coverFile ? { coverUrl: "https://uploads.mangadex.org/covers/" + item.id + "/" + encodeURIComponent(coverFile) + ".256.jpg" } : {}),
-        ...(typeof item.attributes.year === "number" ? { releaseYear: item.attributes.year } : {}),
-        raw: item as unknown as Record<string, unknown>,
-      };
-    });
+    return [...result.values()].sort((left, right) => right.score - left.score).slice(0, 12).map(({ item }) => this.rememberWork(item));
   }
 
-  async listResources(sourceItemId: string): Promise<ResourceItem[]> {
+  async listResources(sourceItemId: string, signal?: AbortSignal): Promise<ResourceItem[]> {
     let item = this.manga.get(sourceItemId);
     if (!item) {
-      const response = z.object({ result: z.literal("ok"), data: mangaSchema }).safeParse(await this.fetchJson(this.baseUrl + "/manga/" + encodeURIComponent(sourceItemId) + "?includes[]=cover_art"));
-      if (!response.success) throw new Error("MangaDex 作品详情不可用，请检查来源作品 ID");
-      item = response.data.data;
+      item = await this.loadMangaById(sourceItemId, signal);
       this.manga.set(sourceItemId, item);
     }
-    const chapters = await this.loadChapters(sourceItemId);
+    const chapters = await this.loadChapters(sourceItemId, signal);
     const result: ResourceItem[] = [];
     for (const chapter of chapters) {
       if (!chapter.attributes.pages) continue;
       const language = chapter.attributes.translatedLanguage || "";
+      const scanlationGroupIds = chapterScanlationGroups(chapter.relationships);
       const chapterName = formatChapter(chapter);
       const chapterNumber = parseNumber(chapter.attributes.chapter);
       const volumeNumber = parseNumber(chapter.attributes.volume);
@@ -160,6 +160,7 @@ export class MangaDexSourceProvider implements SourceProvider {
           chapterName,
           seriesTitle: preferredTitle(item),
           translatedLanguage: language,
+          ...(scanlationGroupIds ? { scanlationGroupIds } : {}),
           pages: chapter.attributes.pages,
         },
         createdAt: new Date().toISOString(),
@@ -221,13 +222,37 @@ export class MangaDexSourceProvider implements SourceProvider {
     return parsed.data.data;
   }
 
-  private async loadChapters(mangaId: string): Promise<Chapter[]> {
+  private async loadMangaById(sourceItemId: string, signal?: AbortSignal): Promise<Manga> {
+    const url = this.baseUrl + "/manga/" + encodeURIComponent(sourceItemId) + "?includes[]=cover_art";
+    const response = mangaDetailResponseSchema.safeParse(await this.fetchJson(url, signal));
+    if (!response.success) throw new Error("MangaDex 作品详情不可用，请检查来源作品 ID");
+    const item = response.data.data;
+    const expected = normalizeMangaDexId(sourceItemId);
+    const matches = expected ? normalizeMangaDexId(item.id) === expected : item.id === sourceItemId;
+    if (!matches || (item.type !== undefined && item.type !== "manga")) throw new Error("MangaDex 返回的作品 ID 与请求不匹配");
+    return item;
+  }
+
+  private rememberWork(item: Manga): SourceSearchResult {
+    this.manga.set(item.id, item);
+    const coverFile = item.relationships.find((relationship) => relationship.type === "cover_art")?.attributes?.fileName;
+    return {
+      sourceId: this.id,
+      sourceItemId: item.id,
+      title: preferredTitle(item),
+      ...(coverFile ? { coverUrl: "https://uploads.mangadex.org/covers/" + item.id + "/" + encodeURIComponent(coverFile) + ".256.jpg" } : {}),
+      ...(typeof item.attributes.year === "number" ? { releaseYear: item.attributes.year } : {}),
+      raw: item,
+    };
+  }
+
+  private async loadChapters(mangaId: string, signal?: AbortSignal): Promise<Chapter[]> {
     const languages = ["zh", "zh-hk", "zh-tw", "ja", "en"];
     const query = languages.map((language) => "translatedLanguage[]=" + encodeURIComponent(language)).join("&");
     const chapters = new Map<string, Chapter>();
     for (let offset = 0; offset < 2_000; offset += 100) {
       const url = this.baseUrl + "/manga/" + encodeURIComponent(mangaId) + "/feed?limit=100&offset=" + offset + "&order[volume]=asc&order[chapter]=asc&" + query;
-      const parsed = chapterFeedResponseSchema.safeParse(await this.fetchJson(url));
+      const parsed = chapterFeedResponseSchema.safeParse(await this.fetchJson(url, signal));
       if (!parsed.success || parsed.data.result !== "ok") throw new Error("MangaDex 章节列表响应无效");
       const before = chapters.size;
       for (const chapter of parsed.data.data) chapters.set(chapter.id, chapter);
@@ -260,6 +285,19 @@ function titleAliases(item: Manga): string[] {
 function preferredTitle(item: Manga): string {
   const titles = item.attributes.title;
   return titles["zh"] || titles["zh-hk"] || titles["zh-tw"] || titles.en || Object.values(titles)[0] || item.id;
+}
+
+function chapterScanlationGroups(relationships: unknown): string[] | undefined {
+  if (!Array.isArray(relationships)) return;
+  const ids = new Set<string>();
+  for (const relation of relationships) {
+    if (relation?.type !== "scanlation_group") continue;
+    const id = typeof relation.id === "string" ? normalizeMangaDexId(relation.id) : undefined;
+    if (!id) return;
+    ids.add(id);
+    if (ids.size > 32) return;
+  }
+  return [...ids].sort();
 }
 
 function formatChapter(chapter: Chapter): string {

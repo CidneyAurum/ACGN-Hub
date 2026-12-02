@@ -1,5 +1,7 @@
 import { pinyin } from "pinyin-pro";
 import type { Media } from "@/domain/media";
+import { mediaTitleVariants } from "@/domain/media-titles";
+import { isHanTitleVariant } from "@/domain/han-title-variants";
 import type { SearchCandidate, SearchMatchReason } from "@/application/metadata-ports";
 
 const SEARCH_INDEX_KEY = "acgn-hub.search-index.v1";
@@ -22,8 +24,18 @@ function pinyinVariants(value: string): string[] {
   ].filter(Boolean);
 }
 
-function titleVariants(media: Media): string[] {
-  return [...new Set([media.title, media.originalTitle, ...media.aliases].filter((value): value is string => Boolean(value)))];
+function mergeMedia(previous: Media | undefined, item: Media): Media {
+  if (!previous || previous.type !== item.type) return item;
+  const merged = { ...previous, ...item };
+  const aliases = [...new Set([...item.aliases, ...mediaTitleVariants(previous)])]
+    .filter((title) => title !== merged.title && title !== merged.originalTitle);
+  return { ...merged, aliases };
+}
+
+function mergeMediaById(items: Media[]): Media[] {
+  const byId = new Map<string, Media>();
+  for (const item of items) byId.set(item.id, mergeMedia(byId.get(item.id), item));
+  return [...byId.values()];
 }
 
 function editDistance(left: string, right: string): number {
@@ -59,6 +71,7 @@ function scoreVariant(keyword: string, variant: string, isPrimaryTitle: boolean)
   if (normalizedVariant === normalizedKeyword) {
     return { score: (isPrimaryTitle ? 100 : 94) + chineseBonus, reason: isPrimaryTitle ? "exact" : "alias" };
   }
+  if (isHanTitleVariant(keyword, variant)) return { score: 90 + chineseBonus, reason: "alias" };
   if (normalizedVariant.startsWith(normalizedKeyword)) return { score: 84 + chineseBonus, reason: "prefix" };
   if (normalizedVariant.includes(normalizedKeyword)) return { score: 72 + chineseBonus, reason: "contains" };
 
@@ -75,10 +88,10 @@ function scoreVariant(keyword: string, variant: string, isPrimaryTitle: boolean)
 }
 
 export function rankMedia(keyword: string, media: Media[], display: (item: Media) => Media = (item) => item): SearchCandidate[] {
-  return media
+  return mergeMediaById(media)
     .map((item) => {
       let best: SearchCandidate | undefined;
-      for (const [index, variant] of titleVariants(display(item)).entries()) {
+      for (const [index, variant] of mediaTitleVariants(display(item)).entries()) {
         const match = scoreVariant(keyword, variant, index === 0);
         if (!match || (best && best.score >= match.score)) continue;
         best = { media: item, score: match.score, reason: match.reason };
@@ -101,9 +114,7 @@ export class LocalMediaIndex {
   }
 
   remember(media: Media[]): void {
-    const merged = new Map(this.items.map((item) => [item.id, item]));
-    for (const item of media) merged.set(item.id, item);
-    this.items = [...merged.values()].slice(-MAX_INDEX_ITEMS);
+    this.items = mergeMediaById([...this.items, ...readItems(this.storage), ...media]).slice(-MAX_INDEX_ITEMS);
     try {
       this.storage?.setItem(SEARCH_INDEX_KEY, JSON.stringify(this.items));
     } catch {

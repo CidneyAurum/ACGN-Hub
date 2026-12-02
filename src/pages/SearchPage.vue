@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { BangumiProvider, BangumiProviderError } from "@/infrastructure/metadata/bangumi-provider";
 import { BangumiAuthorProvider } from "@/infrastructure/metadata/bangumi-author-provider";
@@ -7,11 +7,17 @@ import { matchAuthorName, type Author } from "@/domain/author";
 import { VndbProvider, VndbProviderError } from "@/infrastructure/metadata/vndb-provider";
 import type { MetadataProvider, SearchCandidate } from "@/application/metadata-ports";
 import type { Media, MediaType } from "@/domain/media";
+import { exactTitleKey, findReviewedMediaTitle } from "@/domain/media-titles";
 import { LocalMediaIndex, rankMedia } from "@/infrastructure/metadata/search-matcher";
+import { knownCatalogueIds, MAX_KNOWN_TITLE_LOOKUPS, recoverKnownTitles } from "@/infrastructure/metadata/known-title-search";
 import { useMediaLibraryStore } from "@/stores/media-library";
 import { useSearchSessionStore } from "@/stores/search-session";
 import MediaCard from "@/components/MediaCard.vue";
 import { useMediaTitlesStore } from "@/stores/media-titles";
+import { useConfirmedSourceWorksStore } from "@/stores/confirmed-source-works";
+import { useSourceConfigStore } from "@/stores/source-config";
+import { anySignal, disposeAbortSignal } from "@/shared/abort-signals";
+import { searchLinkLocation } from "@/router/search-link-location";
 
 const bangumi = new BangumiProvider();
 const bangumiAuthors = new BangumiAuthorProvider();
@@ -20,7 +26,9 @@ const providers: Record<MediaType, readonly MetadataProvider[]> = { anime: [bang
 const keyword = ref("");
 const type = ref<MediaType>("anime");
 const results = ref<SearchCandidate[]>([]);
-const loading = ref(false);
+const searchLoading = ref(false);
+const knownTitleLoading = ref(false);
+const loading = computed(() => searchLoading.value || knownTitleLoading.value);
 const authorLoading = ref(false);
 const localReady = ref(false);
 const error = ref("");
@@ -31,6 +39,8 @@ const library = useMediaLibraryStore();
 const searchSession = useSearchSessionStore();
 const localIndex = new LocalMediaIndex();
 const mediaTitles = useMediaTitlesStore();
+const confirmedSourceWorks = useConfirmedSourceWorksStore();
+const sourceStore = useSourceConfigStore();
 const saveError = ref("");
 const authors = ref<Author[]>([]);
 const selectedAuthor = ref<Author>();
@@ -40,25 +50,82 @@ const route = useRoute();
 const router = useRouter();
 let activeSearch = "";
 let searchAbort: AbortController | undefined;
+let refreshOpenTitles: (() => void) | undefined;
 const typeLabels: Record<MediaType, string> = { anime: "动画", manga: "漫画", novel: "小说", visual_novel: "Galgame" };
+const homonymLabels = computed(() => {
+  const byTitle = new Map<string, Media[]>();
+  for (const { media } of results.value) {
+    const key = exactTitleKey(mediaTitles.displayTitle(media));
+    const matches = byTitle.get(key) ?? [];
+    matches.push(media);
+    byTitle.set(key, matches);
+  }
+  const labels = new Map<string, string>();
+  for (const matches of byTitle.values()) {
+    if (matches.length < 2) continue;
+    for (const media of matches) {
+      const original = exactTitleKey(media.originalTitle ?? "");
+      const distinct = original && !matches.some((other) => other.id !== media.id &&
+        exactTitleKey(other.originalTitle ?? "") === original);
+      const catalogueId = knownCatalogueIds([media.id], providers[media.type])[0];
+      const sourceId = media.metadata.sourceItemId;
+      const plainSourceId = typeof sourceId === "string" && /^[a-z0-9_-]{1,80}$/i.test(sourceId) ? sourceId : undefined;
+      labels.set(media.id, distinct && media.originalTitle ? media.originalTitle : catalogueId ?? plainSourceId ?? "来源作品");
+    }
+  }
+  return labels;
+});
 
 onMounted(() => { applyRouteSearch(true); void library.initialize(); });
 watch(() => [route.path, route.query.q, route.query.type, route.query.mode, route.query.person], () => applyRouteSearch());
-onUnmounted(() => { requestId.value++; searchAbort?.abort(); });
+onUnmounted(cancelSearch);
+
+watch(() => {
+  const query = route.query.q;
+  if (route.path !== "/search" || typeof query !== "string") return "";
+  return JSON.stringify([confirmedSourceWorks.hasTitleMatch(query, type.value), ...verifiedBindingAliases(query, type.value)]);
+}, () => refreshOpenTitles?.());
+watch(() => mediaTitles.titleRevision, () => refreshOpenTitles?.());
 
 function isMediaType(value: unknown): value is MediaType { return value === "anime" || value === "manga" || value === "novel" || value === "visual_novel"; }
 function searchKey(value: string, selectedType: MediaType, person = ""): string { return JSON.stringify([value, selectedType, person]); }
 function searchLocation(value: string, selectedType: MediaType, person?: string) { return { path: "/search", query: { ...(value ? { q: value } : {}), type: selectedType, ...(person ? { person } : {}) } }; }
-function authorViewKey(value: string, selectedType: MediaType): string { return "acgn-hub.author-search-view.v1:" + JSON.stringify([value, selectedType]); }
-function rememberAuthorView(): void {
-  if (!selectedAuthor.value) return;
-  try { sessionStorage.setItem(authorViewKey(keyword.value.trim(), type.value), JSON.stringify({ author: selectedAuthor.value, authors: authors.value, page: authorPage.value, hasMore: authorHasMore.value, storedAt: Date.now() })); } catch { /* Results stay available in the current view. */ }
+function authorViewKey(value: string, selectedType: MediaType, person?: string): string {
+  return "acgn-hub.author-search-view.v1:" + JSON.stringify(person ? [value, selectedType, person] : [value, selectedType]);
 }
-function restoreAuthorView(value: string, selectedType: MediaType): void {
-  const linked = results.value.find((candidate) => typeof candidate.media.metadata.authorId === "string" && typeof candidate.media.metadata.authorName === "string")?.media.metadata;
+function knownTitleIds(value: string, selectedType: MediaType, confirmedIds: Iterable<string> = []): string[] {
+  const localIds = mediaTitles.findMatchingMediaIds(value);
+  const reviewed = findReviewedMediaTitle(value, selectedType);
+  const ids = [...new Set([...(reviewed ? [reviewed] : []), ...localIds, ...confirmedIds])];
+  return knownCatalogueIds(ids, providers[selectedType]);
+}
+function verifiedBindingAliases(value: string, selectedType: MediaType): Map<string, string[]> {
+  return sourceStore.error ? new Map() : confirmedSourceWorks.matchingTitleAliases(value, selectedType, sourceStore.configs);
+}
+function cancelSearch(): void {
+  requestId.value++;
+  searchAbort?.abort();
+  refreshOpenTitles = undefined;
+  searchLoading.value = false;
+  knownTitleLoading.value = false;
+}
+function committedKeyword(): string {
+  return route.path === "/search" && typeof route.query.q === "string" ? route.query.q.trim() : "";
+}
+function committedPerson(): string | undefined {
+  const person = route.query.person;
+  return typeof person === "string" && /^\d+$/.test(person) ? person : undefined;
+}
+function rememberAuthorView(): void {
+  const value = committedKeyword();
+  if (!value || !selectedAuthor.value) return;
+  try { sessionStorage.setItem(authorViewKey(value, type.value, committedPerson()), JSON.stringify({ author: selectedAuthor.value, authors: authors.value, page: authorPage.value, hasMore: authorHasMore.value, storedAt: Date.now() })); } catch { /* Results stay available in the current view. */ }
+}
+function restoreAuthorView(value: string, selectedType: MediaType, person?: string): void {
+  const linked = results.value.find((candidate) => candidate.reason === "author")?.media.metadata;
   if (linked) selectedAuthor.value = { id: linked.authorId as string, name: linked.authorName as string, aliases: [] };
   try {
-    const saved: unknown = JSON.parse(sessionStorage.getItem(authorViewKey(value, selectedType)) ?? "null");
+    const saved: unknown = JSON.parse(sessionStorage.getItem(authorViewKey(value, selectedType, person)) ?? "null");
     if (!saved || typeof saved !== "object") return;
     const item = saved as Record<string, unknown>;
     const author = item.author as Partial<Author> | undefined;
@@ -73,28 +140,39 @@ function restoreAuthorView(value: string, selectedType: MediaType): void {
 }
 
 function applyRouteSearch(restoreLast = false): void {
-  if (route.path !== "/search") { requestId.value++; searchAbort?.abort(); return; }
+  if (route.path !== "/search") { cancelSearch(); return; }
   const query = typeof route.query.q === "string" ? route.query.q.trim() : "";
+  const link = searchLinkLocation(query);
+  if (link) {
+    cancelSearch();
+    void router.replace(link);
+    return;
+  }
   const selectedType = isMediaType(route.query.type) ? route.query.type : "anime";
-  const person = typeof route.query.person === "string" && /^\d+$/.test(route.query.person) ? route.query.person : "";
+  const person = committedPerson();
   const hasRouteSearch = route.query.q !== undefined || route.query.type !== undefined || route.query.mode !== undefined || route.query.person !== undefined;
   const restored = searchSession.restoreSearch();
-  if (!hasRouteSearch && restoreLast && restored) { void router.replace(searchLocation(restored.keyword.trim(), restored.type)); return; }
-  if (hasRouteSearch && (route.query.type !== selectedType || route.query.q !== (query || undefined) || route.query.mode !== undefined || route.query.person !== (person || undefined))) {
-    void router.replace(searchLocation(query, selectedType, person || undefined)); return;
+  if (!hasRouteSearch && restoreLast && restored) { void router.replace(searchLocation(restored.keyword.trim(), restored.type, restored.person)); return; }
+  if (hasRouteSearch && (route.query.type !== selectedType || route.query.q !== (query || undefined) || route.query.mode !== undefined || route.query.person !== person)) {
+    void router.replace(searchLocation(query, selectedType, person)); return;
   }
   const key = searchKey(query, selectedType, person);
   if (activeSearch === key) return;
-  requestId.value++; searchAbort?.abort(); activeSearch = key;
+  cancelSearch(); activeSearch = key;
   type.value = selectedType; keyword.value = query; results.value = [];
-  loading.value = false; authorLoading.value = false; error.value = ""; notice.value = ""; saveError.value = "";
+  authorLoading.value = false; error.value = ""; notice.value = ""; saveError.value = "";
   searched.value = false; localReady.value = false; authors.value = []; selectedAuthor.value = undefined;
   authorPage.value = 0; authorHasMore.value = false;
   if (!query) return;
-  if (!person && restored?.keyword.trim() === query && restored.type === selectedType && restored.candidates.length > 0) {
-    results.value = restored.candidates; searched.value = true; localReady.value = true;
-    restoreAuthorView(query, selectedType);
-    return;
+  if (restored?.keyword.trim() === query && restored.type === selectedType && restored.person === person && restored.candidates.length > 0) {
+    // A saved search can outlive a personal name or a withdrawn catalogue suggestion.
+    const titleMatches = new Set(rankMedia(query, restored.candidates.map(({ media }) => media), mediaTitles.apply)
+      .map(({ media }) => media.id));
+    results.value = restored.candidates.filter(({ media, reason }) => reason === "author" || titleMatches.has(media.id));
+    if (results.value.length) {
+      searched.value = true; localReady.value = true;
+      restoreAuthorView(query, selectedType, person);
+    }
   }
   void runSearch(query, selectedType, person, results.value);
 }
@@ -103,6 +181,8 @@ async function submit(): Promise<void> {
   const value = keyword.value.trim();
   if (!value) { error.value = "请输入作品名或作者名"; return; }
   keyword.value = value;
+  const link = searchLinkLocation(value);
+  if (link) { await router.push(link); return; }
   if (route.query.q === value && route.query.type === type.value && !route.query.person) { await runSearch(value, type.value); return; }
   await router.push(searchLocation(value, type.value));
 }
@@ -122,42 +202,152 @@ function mergeResults(titleCandidates: SearchCandidate[], works: Media[]): Searc
   for (const media of works) {
     if (media.type !== type.value) continue;
     const previous = merged.get(media.id);
-    merged.set(media.id, { media: previous ? { ...previous.media, ...media, metadata: { ...previous.media.metadata, ...media.metadata } } : media, score: previous?.score ?? 100, reason: previous?.reason ?? "exact" });
+    merged.set(media.id, { media: previous ? { ...previous.media, ...media, metadata: { ...previous.media.metadata, ...media.metadata } } : media, score: previous?.score ?? 100, reason: "author" });
   }
   return [...merged.values()];
 }
 
-async function runSearch(value: string, selectedType: MediaType, person = "", restored: SearchCandidate[] = []): Promise<void> {
-  const request = ++requestId.value;
-  searchAbort?.abort(); searchAbort = new AbortController();
+async function runSearch(value: string, selectedType: MediaType, person?: string, restored: SearchCandidate[] = []): Promise<void> {
+  cancelSearch();
+  const request = requestId.value;
+  searchAbort = new AbortController();
   const signal = searchAbort.signal;
   searched.value = true; error.value = ""; notice.value = "";
-  authors.value = []; selectedAuthor.value = undefined; authorPage.value = 0; authorHasMore.value = false;
-  const indexed = localIndex.search(value, selectedType, mediaTitles.apply).map((item) => item.media);
-  const local = new Map([...indexed, ...library.items.filter((item) => item.type === selectedType)].map((item) => [item.id, item]));
-  const localCandidates = rankMedia(value, [...local.values()], mediaTitles.apply);
-  results.value = restored.length ? restored : localCandidates;
-  localReady.value = true; loading.value = true; authorLoading.value = selectedType !== "visual_novel";
-  const titleTask = (async () => {
-    const remote = await Promise.allSettled(providers[selectedType].map((provider) => provider.search({ keyword: value, type: selectedType, pageSize: 30 })));
-    if (request !== requestId.value || signal.aborted) return;
-    const media = remote.flatMap((result) => result.status === "fulfilled" ? result.value : []);
-    const titles = rankMedia(value, [...localCandidates.map((item) => item.media), ...media], mediaTitles.apply);
-    results.value = mergeResults(titles, results.value.filter((candidate) => typeof candidate.media.metadata.authorId === "string").map((candidate) => candidate.media));
-    localIndex.remember(media);
-    const failures = remote.filter((result): result is PromiseRejectedResult => result.status === "rejected");
-    if (!results.value.length && failures.length) error.value = providerError(failures[0].reason);
-    loading.value = false;
-    if (results.value.length) searchSession.rememberSearch(value, selectedType, results.value);
+  const supplementingRestored = restored.length > 0;
+  if (!supplementingRestored) {
+    authors.value = []; selectedAuthor.value = undefined; authorPage.value = 0; authorHasMore.value = false;
+  }
+  let bindingAliases = new Map<string, string[]>();
+  const searchTitles = (item: Media): Media => {
+    const display = mediaTitles.apply(item);
+    const names = bindingAliases.get(item.id);
+    return names ? { ...display, aliases: [...display.aliases, ...names] } : display;
+  };
+  let indexed = localIndex.search(value, selectedType, searchTitles).map((item) => item.media);
+  const selectedProviders = providers[selectedType];
+  let titleInputsReady = false;
+  const isCurrent = () => request === requestId.value && !signal.aborted && committedKeyword() === value &&
+    route.query.type === selectedType && route.query.person === person;
+  const rememberSearch = () => searchSession.rememberSearch(value, selectedType, results.value, person);
+  let remoteMedia: Media[] = [];
+  const recoveredMedia: Media[] = [];
+  const previous = restored.map((item) => item.media);
+  const availableMedia = () => [...previous, ...indexed, ...library.items.filter((item) => item.type === selectedType), ...remoteMedia, ...recoveredMedia];
+  const publishTitles = () => {
+    if (titleInputsReady) {
+      bindingAliases = verifiedBindingAliases(value, selectedType);
+    }
+    const titles = rankMedia(value, availableMedia(), searchTitles).map((candidate): SearchCandidate => {
+      if (!bindingAliases.has(candidate.media.id)) return candidate;
+      return rankMedia(value, [candidate.media], mediaTitles.apply).length ? candidate : { ...candidate, reason: "confirmed_alias" };
+    });
+    results.value = mergeResults(titles, results.value.filter((candidate) => candidate.reason === "author").map((candidate) => candidate.media));
+    if (results.value.length) error.value = "";
+  };
+  const hasResult = (id: string) => results.value.some((item) => item.media.id === id);
+  const eligibleTitleIds = () => knownTitleIds(value, selectedType, verifiedBindingAliases(value, selectedType).keys());
+  const lookedUp = new Set<string>();
+  let previousEligibility = new Set<string>();
+  let scopedLookups: string[] = [];
+  let activeLookup: { ids: string[]; controller: AbortController; done: Promise<void> } | undefined;
+
+  function syncTitleLookup(): Promise<void> | undefined {
+    if (!titleInputsReady || !isCurrent()) return;
+    const eligible = new Set(eligibleTitleIds());
+    if (eligible.size !== previousEligibility.size || [...eligible].some((id) => !previousEligibility.has(id))) {
+      for (const id of lookedUp) if (!eligible.has(id)) lookedUp.delete(id);
+      const added = [...eligible].filter((id) => !previousEligibility.has(id));
+      const remaining = [...eligible].filter((id) => previousEligibility.has(id));
+      scopedLookups = [...added, ...remaining].filter((id) => !hasResult(id) && !lookedUp.has(id)).slice(0, MAX_KNOWN_TITLE_LOOKUPS);
+      previousEligibility = eligible;
+    }
+    const missing = scopedLookups.filter((id) => !hasResult(id) && !lookedUp.has(id));
+    const pending = activeLookup;
+    if (pending && missing.length && pending.ids.every((id) => eligible.has(id)) && missing.every((id) => pending.ids.includes(id))) return pending.done;
+    activeLookup?.controller.abort();
+    activeLookup = undefined;
+    knownTitleLoading.value = missing.length > 0;
+    if (!missing.length) return;
+    const controller = new AbortController();
+    const lookupSignal = anySignal([signal, controller.signal]);
+    const lookup = { ids: missing, controller, done: Promise.resolve() };
+    activeLookup = lookup;
+    lookup.done = (async () => {
+      try {
+        for await (const item of recoverKnownTitles(missing, selectedType, selectedProviders, lookupSignal, hasResult)) {
+          if (!isCurrent() || lookupSignal.aborted) return;
+          if (!eligibleTitleIds().includes(item.id)) continue;
+          recoveredMedia.push(item);
+          localIndex.remember([item]);
+          publishTitles();
+        }
+      } finally {
+        disposeAbortSignal(lookupSignal);
+        if (isCurrent() && activeLookup === lookup) {
+          missing.forEach((id) => lookedUp.add(id));
+          activeLookup = undefined;
+          knownTitleLoading.value = false;
+          if (!searchLoading.value) rememberSearch();
+        }
+      }
+    })();
+    return lookup.done;
+  }
+
+  async function refreshTitleInputs(): Promise<void> {
+    if (!titleInputsReady || !isCurrent()) return;
+    if (confirmedSourceWorks.hasTitleMatch(value, selectedType)) await sourceStore.initialize();
+    if (!isCurrent()) return;
+    bindingAliases = verifiedBindingAliases(value, selectedType);
+    indexed = localIndex.search(value, selectedType, searchTitles).map(({ media }) => media);
+    publishTitles();
+    if (!searchLoading.value) rememberSearch();
+    await syncTitleLookup();
+  }
+
+  refreshOpenTitles = () => { void refreshTitleInputs(); };
+  results.value = supplementingRestored ? restored : rankMedia(value, availableMedia(), mediaTitles.apply);
+  // Older views stored author credits on the media without marking how the query matched it.
+  const unverifiedAuthor = !!selectedAuthor.value && !restored.some((candidate) => candidate.reason === "author");
+  const searchAuthors = selectedType !== "visual_novel" && (!supplementingRestored || unverifiedAuthor);
+  if (unverifiedAuthor) {
+    selectedAuthor.value = undefined; authors.value = []; authorPage.value = 0; authorHasMore.value = false;
+  }
+  localReady.value = true; searchLoading.value = true; authorLoading.value = searchAuthors;
+  const catalogueTask = (async () => {
+    const remote = supplementingRestored ? [] : await Promise.allSettled(selectedProviders.map((provider) => provider.search({ keyword: value, type: selectedType, pageSize: 30 })));
+    if (isCurrent()) {
+      remoteMedia = remote.flatMap((result) => result.status === "fulfilled" ? result.value : []);
+      if (remoteMedia.length) {
+        localIndex.remember(remoteMedia);
+        publishTitles();
+        void syncTitleLookup();
+      }
+    }
+    return remote.filter((result): result is PromiseRejectedResult => result.status === "rejected");
   })();
-  const authorTask = selectedType === "visual_novel" ? Promise.resolve() : (async () => {
+  const knownTitleTask = (async () => {
+    await library.initialize();
+    if (!isCurrent()) return;
+    titleInputsReady = true;
+    await refreshTitleInputs();
+  })();
+  const titleTask = (async () => {
+    const [failures] = await Promise.all([catalogueTask, knownTitleTask]);
+    if (!isCurrent()) return;
+    if (!results.value.length && failures.length) error.value = providerError(failures[0].reason);
+    searchLoading.value = false;
+    if (results.value.length) rememberSearch();
+  })();
+  const authorTask = !searchAuthors ? Promise.resolve() : (async () => {
     try {
       const people = await bangumiAuthors.searchPeople(value, { signal });
-      if (request !== requestId.value || signal.aborted) return;
+      if (!isCurrent()) return;
       authors.value = confidentAuthors(value, people);
       const author = authors.value.find((item) => item.id === person) ?? authors.value[0];
-      if (!author) return;
       selectedAuthor.value = author;
+      authorPage.value = 0; authorHasMore.value = false;
+      if (!author) return;
       await fetchAuthorWorks(author, selectedType, 1, request, signal, true);
     } catch (cause) {
       if (request === requestId.value && !signal.aborted && !results.value.length) notice.value = cause instanceof Error ? "作者关联检索暂不可用：" + cause.message : "作者关联检索暂不可用";
@@ -165,19 +355,23 @@ async function runSearch(value: string, selectedType: MediaType, person = "", re
   })();
   await Promise.allSettled([titleTask, authorTask]);
   if (request !== requestId.value || signal.aborted) return;
-  loading.value = false; authorLoading.value = false;
+  searchLoading.value = false; authorLoading.value = false;
   if (results.value.length) error.value = "";
-  searchSession.rememberSearch(value, selectedType, results.value);
+  rememberSearch();
   rememberAuthorView();
 }
 
 async function fetchAuthorWorks(author: Author, selectedType: MediaType, startPage: number, request = requestId.value, signal = searchAbort?.signal, initial = false): Promise<void> {
+  const value = committedKeyword();
+  const person = committedPerson();
+  const isCurrent = () => request === requestId.value && !signal?.aborted && committedKeyword() === value &&
+    route.query.type === selectedType && route.query.person === person;
   authorLoading.value = true;
   let page = startPage;
   try {
     for (let batch = 0; batch < (initial ? 2 : 1); batch++) {
       const result = await bangumiAuthors.listWorks(author.id, selectedType, { page, pageSize: 20, signal });
-      if (request !== requestId.value || signal?.aborted) return;
+      if (!isCurrent()) return;
       authorPage.value = page; authorHasMore.value = result.hasMore;
       const works = result.items.map((media) => ({ ...media, metadata: { ...media.metadata, authorName: author.name, authorId: author.id } }));
       results.value = mergeResults(results.value, works);
@@ -185,22 +379,22 @@ async function fetchAuthorWorks(author: Author, selectedType: MediaType, startPa
       if (works.length || !result.hasMore || !initial) break;
       page++;
     }
-    if (request === requestId.value) {
-      const hasWorks = results.value.some((candidate) => candidate.media.metadata.authorId === author.id);
+    if (isCurrent()) {
+      const hasWorks = results.value.some((candidate) => candidate.reason === "author" && candidate.media.metadata.authorId === author.id);
       if (!hasWorks) notice.value = authorHasMore.value ? "当前批次暂无此分类作品，可以继续读取后续关联作品。" : "该作者没有找到此分类的关联作品。";
       if (results.value.length) error.value = "";
-      searchSession.rememberSearch(keyword.value.trim(), selectedType, results.value);
+      if (!loading.value) searchSession.rememberSearch(value, selectedType, results.value, person);
       rememberAuthorView();
     }
   } catch (cause) {
-    if (request === requestId.value && !signal?.aborted) notice.value = cause instanceof Error ? cause.message : "作者作品读取失败";
+    if (isCurrent()) notice.value = cause instanceof Error ? cause.message : "作者作品读取失败";
   } finally { if (request === requestId.value) authorLoading.value = false; }
 }
 
-function chooseAuthor(event: Event): void { void router.push(searchLocation(keyword.value.trim(), type.value, (event.target as HTMLSelectElement).value)); }
+function chooseAuthor(event: Event): void { void router.push(searchLocation(committedKeyword(), type.value, (event.target as HTMLSelectElement).value)); }
 function changeType(selectedType: MediaType): void {
   if (selectedType === type.value) return;
-  requestId.value++; searchAbort?.abort();
+  cancelSearch();
   const person = typeof route.query.person === "string" ? route.query.person : undefined;
   void router.push(searchLocation(keyword.value.trim(), selectedType, person));
 }
@@ -211,8 +405,11 @@ async function toggleSaved(media: Media): Promise<void> {
   catch (cause) { saveError.value = cause instanceof Error ? cause.message : "收藏保存失败，请重试"; }
 }
 function matchLabel(candidate: SearchCandidate): string {
-  if (typeof candidate.media.metadata.authorName === "string") return "作者：" + candidate.media.metadata.authorName + (typeof candidate.media.metadata.authorRole === "string" ? " · " + candidate.media.metadata.authorRole : "");
-  return { exact: "标题匹配", alias: "别名匹配", prefix: "标题接近", contains: "相关标题", pinyin: "拼音匹配", fuzzy: "相似标题" }[candidate.reason];
+  if (candidate.reason === "author") {
+    const { authorName, authorRole } = candidate.media.metadata;
+    return "作者：" + authorName + (typeof authorRole === "string" ? " · " + authorRole : "");
+  }
+  return { exact: "标题匹配", alias: "别名匹配", confirmed_alias: "已绑定译名", prefix: "标题接近", contains: "相关标题", pinyin: "拼音匹配", fuzzy: "相似标题" }[candidate.reason];
 }
 </script>
 
@@ -230,8 +427,8 @@ function matchLabel(candidate: SearchCandidate): string {
     <div v-if="searched && (loading || authorLoading) && !results.length" class="search-skeleton-grid" role="status" aria-label="正在读取搜索结果"><div v-for="index in 12" :key="index"><span></span><i></i><i></i></div></div>
     <section v-else-if="!searched" class="search-resting"><h2>想看什么，就从名字开始。</h2><p>输入作品名或作者名，直接查看动画、漫画、小说的作品结果；Galgame 支持游戏名搜索。</p><RouterLink to="/resources">打开资源搜索 <span>→</span></RouterLink></section>
     <section v-else-if="!loading && !authorLoading && !results.length && !error" class="search-resting"><h2>这次没有找到</h2><p>试试完整的作品名、作者原名或别名，也可以直接从资源来源检索。</p><RouterLink :to="{ path: '/resources', query: { q: keyword, type } }">用这个关键词找资源 →</RouterLink></section>
-    <section v-if="results.length" class="poster-results-grid" aria-label="作品搜索结果"><MediaCard v-for="candidate in results" :key="candidate.media.id" :media="candidate.media" :saved="library.isSaved(candidate.media.id)" @toggle-save="toggleSaved"><template #footer><span>{{ candidate.media.releaseYear || typeLabels[candidate.media.type] }}</span><span :title="matchLabel(candidate)">{{ matchLabel(candidate) }}</span></template></MediaCard></section>
-    <button v-if="selectedAuthor && authorHasMore" class="author-more" type="button" :disabled="authorLoading || loading" @click="fetchAuthorWorks(selectedAuthor, type, authorPage + 1)">{{ authorLoading ? '读取中…' : '加载更多关联作品' }}</button>
+    <section v-if="results.length" class="poster-results-grid" aria-label="作品搜索结果"><MediaCard v-for="candidate in results" :key="candidate.media.id" :media="candidate.media" :saved="library.isSaved(candidate.media.id)" @toggle-save="toggleSaved"><template #footer><span>{{ candidate.media.releaseYear || typeLabels[candidate.media.type] }}</span><span :title="homonymLabels.get(candidate.media.id) ?? matchLabel(candidate)">{{ homonymLabels.get(candidate.media.id) ?? matchLabel(candidate) }}</span></template></MediaCard></section>
+    <button v-if="selectedAuthor && authorHasMore" class="author-more" type="button" :disabled="authorLoading || searchLoading" @click="fetchAuthorWorks(selectedAuthor, type, authorPage + 1)">{{ authorLoading ? '读取中…' : '加载更多关联作品' }}</button>
   </div>
 </template>
 

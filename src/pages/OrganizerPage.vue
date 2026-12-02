@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import type { DownloadTask } from "@/domain/download";
+import { unorganizedDownloadPaths } from "@/domain/download-output";
 import type { OrganizationPlan } from "@/domain/organization";
 import { buildOrganizationPlan } from "@/domain/organization";
 import { createFileOrganizer } from "@/infrastructure/organizer/local-organizer";
@@ -25,6 +26,7 @@ const errors = ref<Record<string, string>>({});
 const episodeOverrides = ref<Record<string, string>>({});
 const busyTaskId = ref("");
 const loadingFiles = ref(false);
+const incompleteScans = ref(new Set<string>());
 const showOrganized = ref(false);
 const organizer = createFileOrganizer();
 let stopCompletedEvents: (() => void) | undefined;
@@ -44,6 +46,7 @@ onMounted(async () => {
 onUnmounted(() => stopCompletedEvents?.());
 
 async function discoverFiles(): Promise<void> {
+  if (loadingFiles.value || busyTaskId.value || downloadStore.organizationRecoveryBusy) return;
   loadingFiles.value = true;
   try {
     for (const task of completedTasks.value) await discoverFilesForTask(task);
@@ -52,12 +55,30 @@ async function discoverFiles(): Promise<void> {
   }
 }
 
+async function recheckOrganizationRecords(): Promise<void> {
+  if (busyTaskId.value || loadingFiles.value || downloadStore.organizationRecoveryBusy) return;
+  delete errors.value.page;
+  try {
+    await downloadStore.recoverOrganizedDownloads();
+    plans.value = {};
+    await discoverFiles();
+  } catch (cause) {
+    errors.value.page = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "无法核对整理记录。";
+  }
+}
+
 async function discoverFilesForTask(task: DownloadTask): Promise<void> {
   try {
-    const discovered = isTauriRuntime()
-      ? (await Promise.all(task.files.map((source) => organizer.listFiles(source, settings.value.incomingDirectory || task.directory)))).flat()
-      : task.files;
-    const files = [...new Set(discovered)].sort();
+    const remaining = unorganizedDownloadPaths(task);
+    const scan = isTauriRuntime() ? await Promise.allSettled(remaining.map((source) =>
+      organizer.listFiles(source, settings.value.incomingDirectory || task.directory))) : [];
+    const discovered = isTauriRuntime() ? scan.flatMap((result) => result.status === "fulfilled" ? result.value : []) : remaining;
+    const missed = scan.filter((result) => result.status === "rejected");
+    if (missed.length) {
+      incompleteScans.value.add(task.id);
+      errors.value[task.id] = `有 ${missed.length} 项任务路径未能读取。仍可处理已经找到的文件。`;
+    } else incompleteScans.value.delete(task.id);
+    const files = [...new Set(unorganizedDownloadPaths(task, discovered))].sort();
     filesByTask.value[task.id] = files;
     selectedFilesByTask.value[task.id] = files;
     if (!selectedMediaByTask.value[task.id] && mediaLibrary.items.some((media) => media.id === task.mediaId)) {
@@ -141,7 +162,7 @@ function buildPlan(task: DownloadTask): void {
 }
 
 async function organize(task: DownloadTask): Promise<void> {
-  if (busyTaskId.value) return;
+  if (busyTaskId.value || loadingFiles.value || downloadStore.organizationRecoveryBusy || downloadStore.organizationRecoveryMessage) return;
   clearFeedback(task.id);
   const taskPlans = plans.value[task.id]?.map((plan) => ({ ...plan }));
   if (!taskPlans?.length) {
@@ -156,7 +177,7 @@ async function organize(task: DownloadTask): Promise<void> {
   try {
     for (const plan of taskPlans) {
       try {
-        const result = await organizer.organize(plan);
+        const result = await downloadStore.organizeCompletedFile(plan, () => organizer.organize(plan));
         if (result.status === "conflict") {
           failures.push(`${plan.sourcePath}：目标文件已存在，本次未移动或覆盖`);
         } else if (result.status === "already_present") alreadyPresent += 1;
@@ -172,7 +193,7 @@ async function organize(task: DownloadTask): Promise<void> {
           createdAt: new Date().toISOString(),
         }, task.id);
       } catch (cause) {
-        const message = cause instanceof Error ? cause.message : "整理失败";
+        const message = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "整理失败";
         failures.push(`${plan.sourcePath}：${message}`);
         await appendHistory({
           id: newId(),
@@ -186,13 +207,20 @@ async function organize(task: DownloadTask): Promise<void> {
         }, task.id);
       }
     }
-    const selectedAllFiles = taskPlans.length === taskFiles(task).length;
+    const selectedAllFiles = taskPlans.length === taskFiles(task).length && !incompleteScans.value.has(task.id);
     if (!failures.length && selectedAllFiles) {
-      await downloadStore.markOrganized(task.id, taskPlans.length === 1 ? taskPlans[0].destinationPath : taskPlans[0].libraryRoot);
+      const current = downloadStore.tasks.find(({ id }) => id === task.id);
+      const isSingleOutput = taskPlans.length === 1 && (current?.organizedOutputs?.length ?? 0) <= 1;
+      await downloadStore.markOrganized(task.id, isSingleOutput ? taskPlans[0].destinationPath : taskPlans[0].libraryRoot);
     }
     messages.value[task.id] = `移动 ${moved} 个，已整理 ${alreadyPresent} 个，未完成 ${failures.length} 个。${!selectedAllFiles ? "本次仅处理所选文件，其余文件仍保留在原处。" : ""}`;
     if (failures.length) errors.value[task.id] = failures.join("\n");
-    if (!failures.length) delete plans.value[task.id];
+    const current = downloadStore.tasks.find(({ id }) => id === task.id);
+    if (current) {
+      filesByTask.value[task.id] = unorganizedDownloadPaths(current, taskFiles(task));
+      selectedFilesByTask.value[task.id] = unorganizedDownloadPaths(current, selectedFiles(task));
+    }
+    if (moved || alreadyPresent || !failures.length) delete plans.value[task.id];
   } catch (cause) {
     errors.value[task.id] = cause instanceof Error ? cause.message : "文件整理失败";
   } finally {
@@ -230,6 +258,14 @@ function mediaTypeLabel(type: string): string {
 
   <p v-if="errors.page || downloadStore.error || mediaLibrary.error || history.error" class="error-message" role="alert">{{ errors.page || downloadStore.error || mediaLibrary.error || history.error }}</p>
 
+  <section v-if="downloadStore.organizationRecoveryMessage || downloadStore.organizedReadingPending" class="card">
+    <p v-if="downloadStore.organizationRecoveryMessage" class="error-message" role="alert">{{ downloadStore.organizationRecoveryMessage }}</p>
+    <p v-if="downloadStore.organizedReadingPending" class="hint" role="status">部分已整理文件的续读进度仍待补写。</p>
+    <button class="ghost-button" type="button" :disabled="!!busyTaskId || loadingFiles || downloadStore.organizationRecoveryBusy" @click="recheckOrganizationRecords">
+      {{ downloadStore.organizationRecoveryBusy ? "正在核对整理记录…" : "重新核对整理记录" }}
+    </button>
+  </section>
+
   <section class="card">
     <div class="card-heading">
       <div>
@@ -248,7 +284,7 @@ function mediaTypeLabel(type: string): string {
         <h3>待整理任务</h3>
         <p class="muted">{{ completedTasks.length }} 个可处理任务 · {{ mediaLibrary.items.length }} 个本地作品</p>
       </div>
-      <div class="form-footer"><label class="scan-option"><input v-model="showOrganized" type="checkbox" @change="discoverFiles" />显示已整理任务</label><button class="ghost-button" :disabled="loadingFiles || !!busyTaskId" type="button" @click="discoverFiles">重新扫描</button></div>
+      <div class="form-footer"><label class="scan-option"><input v-model="showOrganized" type="checkbox" :disabled="loadingFiles || !!busyTaskId || downloadStore.organizationRecoveryBusy" @change="discoverFiles" />显示已整理任务</label><button class="ghost-button" :disabled="loadingFiles || !!busyTaskId || downloadStore.organizationRecoveryBusy" type="button" @click="discoverFiles">重新扫描</button></div>
     </div>
 
     <div v-if="!completedTasks.length" class="empty-state">
@@ -296,7 +332,7 @@ function mediaTypeLabel(type: string): string {
           </label>
           <div class="organizer-actions">
             <button class="small-button" :disabled="!!busyTaskId || !selectedFiles(task).length || !selectedMedia(task)" type="button" @click="buildPlan(task)">预览整理路径</button>
-            <button class="primary-button" :disabled="!!busyTaskId || !plans[task.id]?.length || !isTauriRuntime()" type="button" @click="organize(task)">
+            <button class="primary-button" :disabled="!!busyTaskId || loadingFiles || downloadStore.organizationRecoveryBusy || !!downloadStore.organizationRecoveryMessage || !plans[task.id]?.length || !isTauriRuntime()" type="button" @click="organize(task)">
               {{ busyTaskId === task.id ? "整理中…" : "确认并整理" }}
             </button>
           </div>

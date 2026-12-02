@@ -1,5 +1,5 @@
 use serde_json::Value;
-use sqlx::SqlitePool;
+use sqlx::{Sqlite, SqlitePool, Transaction};
 
 fn sqlite_file_url(path: &std::path::Path) -> Result<String, String> {
     let path = path
@@ -132,13 +132,8 @@ async fn execute(pool: &SqlitePool, statements: &[Statement]) -> Result<Vec<u64>
     Ok(affected)
 }
 
-#[tauri::command]
-pub async fn database_transaction(
-    instances: tauri::State<'_, tauri_plugin_sql::DbInstances>,
-    statements: Vec<Statement>,
-) -> Result<Vec<u64>, String> {
-    // Reuse the plugin's exact database pool, but hold one acquired connection for the transaction.
-    let pool = instances
+async fn application_pool(instances: &tauri_plugin_sql::DbInstances) -> Result<SqlitePool, String> {
+    instances
         .0
         .read()
         .await
@@ -146,13 +141,277 @@ pub async fn database_transaction(
         .map(|pool| match pool {
             tauri_plugin_sql::DbPool::Sqlite(pool) => pool.clone(),
         })
-        .ok_or("应用 SQLite 数据库尚未初始化")?;
+        .ok_or_else(|| "应用 SQLite 数据库尚未初始化".into())
+}
+
+#[tauri::command]
+pub async fn database_transaction(
+    instances: tauri::State<'_, tauri_plugin_sql::DbInstances>,
+    statements: Vec<Statement>,
+) -> Result<Vec<u64>, String> {
+    // Reuse the plugin's exact database pool, but hold one acquired connection for the transaction.
+    let pool = application_pool(&instances).await?;
     execute(&pool, &statements).await
+}
+
+const RESOURCE_COLUMNS: &str = "(
+    id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    source_item_id TEXT NOT NULL,
+    media_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    protocol TEXT NOT NULL CHECK (protocol IN ('http', 'magnet', 'torrent')),
+    target_url TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    details_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (media_id, id)
+)";
+
+async fn migrate_resource_ownership(
+    transaction: &mut Transaction<'_, Sqlite>,
+) -> Result<(), sqlx::Error> {
+    let columns: Vec<(String, i64, i64, Option<String>)> = sqlx::query_as(
+        r#"SELECT name, pk, "notnull", dflt_value FROM pragma_table_info('resources')"#,
+    )
+    .fetch_all(&mut **transaction)
+    .await?;
+    if columns.is_empty() {
+        sqlx::query(&format!("CREATE TABLE resources {RESOURCE_COLUMNS}"))
+            .execute(&mut **transaction)
+            .await?;
+        return Ok(());
+    }
+
+    let has_column = |name: &str| columns.iter().any(|column| column.0 == name);
+    let has_owner_key = columns.iter().any(|(name, pk, required, default)| {
+        name == "media_id" && *pk == 1 && *required == 1 && default.as_deref() == Some("''")
+    });
+    let has_resource_key = columns
+        .iter()
+        .any(|(name, pk, required, _)| name == "id" && *pk == 2 && *required == 1);
+    if has_owner_key && has_resource_key && has_column("details_json") {
+        let has_unique_constraint: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pragma_index_list('resources') WHERE origin = 'u')",
+        )
+        .fetch_one(&mut **transaction)
+        .await?;
+        if !has_unique_constraint {
+            return Ok(());
+        }
+    }
+
+    let media_id = if has_column("media_id") {
+        "COALESCE(media_id, '')"
+    } else {
+        "''"
+    };
+    let details = if has_column("details_json") {
+        "details_json"
+    } else {
+        "'{}'"
+    };
+    sqlx::query(&format!(
+        "CREATE TABLE resources_ownership_migration {RESOURCE_COLUMNS}"
+    ))
+    .execute(&mut **transaction)
+    .await?;
+    sqlx::query(&format!(
+        "INSERT INTO resources_ownership_migration
+            (id, source_id, source_item_id, media_id, title, protocol, target_url, metadata_json, details_json, created_at)
+         SELECT id, source_id, source_item_id, {media_id}, title, protocol, target_url, metadata_json, {details}, created_at
+         FROM resources"
+    ))
+    .execute(&mut **transaction)
+    .await?;
+    sqlx::query("DROP TABLE resources")
+        .execute(&mut **transaction)
+        .await?;
+    sqlx::query("ALTER TABLE resources_ownership_migration RENAME TO resources")
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
+async fn ensure_resource_ownership(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    migrate_resource_ownership(&mut transaction).await?;
+    transaction.commit().await
+}
+
+#[tauri::command]
+pub async fn database_ensure_resource_ownership(
+    instances: tauri::State<'_, tauri_plugin_sql::DbInstances>,
+) -> Result<(), String> {
+    let pool = application_pool(&instances).await?;
+    ensure_resource_ownership(&pool)
+        .await
+        .map_err(|error| format!("无法升级资源归属数据库：{error}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn resource_test_pool() -> SqlitePool {
+        sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap()
+    }
+
+    async fn create_legacy_resources(pool: &SqlitePool, owner: bool, details: bool) {
+        let owner = if owner { ", media_id TEXT" } else { "" };
+        let details = if details {
+            ", details_json TEXT NOT NULL DEFAULT '{}'"
+        } else {
+            ""
+        };
+        sqlx::query(&format!(
+            "CREATE TABLE resources (
+             id TEXT PRIMARY KEY, source_id TEXT NOT NULL, source_item_id TEXT NOT NULL,
+             title TEXT NOT NULL, protocol TEXT NOT NULL, target_url TEXT NOT NULL,
+             metadata_json TEXT NOT NULL, created_at TEXT NOT NULL {owner} {details},
+             UNIQUE (source_id, source_item_id, target_url))"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resource_ownership_initializes_once_and_writes_each_owner_independently() {
+        let pool = resource_test_pool().await;
+        ensure_resource_ownership(&pool).await.unwrap();
+        let schema_version: i64 = sqlx::query_scalar("PRAGMA schema_version")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        ensure_resource_ownership(&pool).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("PRAGMA schema_version")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            schema_version
+        );
+
+        sqlx::query("INSERT INTO resources (id, source_id, source_item_id, title, protocol, target_url, created_at)
+            VALUES ('raw', 'fixture', 'work', 'Unlinked', 'http', 'https://example.test/file', 'original')")
+            .execute(&pool).await.unwrap();
+        for (owner, title) in [("a", "A"), ("b", "B"), ("a", "Updated A")] {
+            let statement = Statement {
+                sql: "INSERT INTO resources (id, source_id, source_item_id, media_id, title, protocol, target_url, created_at)
+                      VALUES ('raw', 'fixture', 'work', ?, ?, 'http', 'https://example.test/file', 'today')
+                      ON CONFLICT (media_id, id) DO UPDATE SET title = excluded.title".into(),
+                values: vec![Value::String(owner.into()), Value::String(title.into())],
+            };
+            assert_eq!(execute(&pool, &[statement]).await.unwrap(), vec![1]);
+        }
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT media_id, id, title FROM resources ORDER BY media_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(owner, id, title)| (owner.as_str(), id.as_str(), title.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("", "raw", "Unlinked"),
+                ("a", "raw", "Updated A"),
+                ("b", "raw", "B")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resource_ownership_preserves_legacy_rows_with_or_without_optional_columns() {
+        for (owner, details) in [(false, false), (false, true), (true, false), (true, true)] {
+            let pool = resource_test_pool().await;
+            create_legacy_resources(&pool, owner, details).await;
+            sqlx::raw_sql("CREATE TABLE source_items (id TEXT PRIMARY KEY, title TEXT);
+                INSERT INTO source_items VALUES ('fixture', 'Original catalogue row');
+                INSERT INTO resources (id, source_id, source_item_id, title, protocol, target_url, metadata_json, created_at)
+                VALUES ('raw', 'fixture', 'work', 'Original', 'http', 'https://example.test/file', '{\"keep\":true}', 'original'),
+                       ('legacy', 'fixture', 'work', 'Unlinked', 'http', 'https://example.test/other', '{}', 'original');")
+                .execute(&pool).await.unwrap();
+            if owner {
+                sqlx::query("UPDATE resources SET media_id = 'saved-owner' WHERE id = 'raw'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            if details {
+                sqlx::query(
+                    "UPDATE resources SET details_json = '{\"volume\":2}' WHERE id = 'raw'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            ensure_resource_ownership(&pool).await.unwrap();
+            let (scope, metadata, stored_details, created_at): (String, String, String, String) = sqlx::query_as(
+                "SELECT media_id, metadata_json, details_json, created_at FROM resources WHERE id = 'raw'",
+            ).fetch_one(&pool).await.unwrap();
+            assert_eq!(scope, if owner { "saved-owner" } else { "" });
+            assert_eq!(metadata, r#"{"keep":true}"#);
+            assert_eq!(
+                stored_details,
+                if details { r#"{"volume":2}"# } else { "{}" }
+            );
+            assert_eq!(created_at, "original");
+            assert_eq!(
+                sqlx::query_scalar::<_, String>(
+                    "SELECT media_id FROM resources WHERE id = 'legacy'"
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+                ""
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, String>(
+                    "SELECT title FROM source_items WHERE id = 'fixture'"
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+                "Original catalogue row"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_ownership_rolls_back_a_conflicting_legacy_copy() {
+        let pool = resource_test_pool().await;
+        create_legacy_resources(&pool, true, true).await;
+        // Legacy rowid tables did not enforce NOT NULL on the raw text primary key.
+        sqlx::query("INSERT INTO resources (id, source_id, source_item_id, title, protocol, target_url, metadata_json, created_at)
+            VALUES (NULL, 'fixture', 'work', 'Keep', 'http', 'https://example.test/file', '{}', 'original')")
+            .execute(&pool).await.unwrap();
+        assert!(ensure_resource_ownership(&pool).await.is_err());
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT title FROM resources WHERE id IS NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            "Keep"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'resources_ownership_migration'"
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+            0
+        );
+    }
 
     #[test]
     fn sqlite_file_urls_round_trip_literal_escapes_unicode_and_windows_prefixes() {

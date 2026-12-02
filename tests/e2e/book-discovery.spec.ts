@@ -1,4 +1,3 @@
-import { mkdir } from "node:fs/promises";
 import type { Page } from "@playwright/test";
 import { test, expect } from "./fixtures";
 
@@ -50,8 +49,6 @@ async function installBooks(page: Page) {
 }
 
 test.use({ timezoneId: "Asia/Shanghai" });
-test.beforeAll(async () => { await mkdir(".work/e2e", { recursive: true }); });
-
 test("manga and light novels have genuine recommendation walls, pagination, usable featured details, and restorable URLs", async ({ page }) => {
   const network = await installBooks(page);
   await page.clock.setFixedTime(new Date("2026-10-30T04:00:00Z"));
@@ -62,7 +59,7 @@ test("manga and light novels have genuine recommendation walls, pagination, usab
   await expect(manga.locator(".subject-name")).toHaveCount(24);
   await expect(manga.locator(".media-poster img").first()).toBeVisible();
   await expect(page.getByText("这里还没有收藏。搜索一部喜欢的作品，从第一本开始。", { exact: true })).toHaveCount(0);
-  await page.screenshot({ path: ".work/e2e/book-discovery-manga.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("book-discovery-manga.png"), fullPage: true, animations: "disabled" });
   await page.getByRole("button", { name: "加载更多漫画", exact: true }).click();
   await expect(manga.locator(".subject-name")).toHaveCount(48);
   await page.getByRole("button", { name: "加载更多漫画", exact: true }).click();
@@ -86,7 +83,7 @@ test("manga and light novels have genuine recommendation walls, pagination, usab
   await page.getByRole("button", { name: "轻小说", exact: true }).click();
   await expect(wall(page, "novel").locator(".subject-name")).toHaveCount(24);
   await expect(page.getByRole("region", { name: "轻小说精选", exact: true })).toBeVisible();
-  await page.screenshot({ path: ".work/e2e/book-discovery-novel.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("book-discovery-novel.png"), fullPage: true, animations: "disabled" });
   await page.reload();
   await expect(page.getByRole("button", { name: "轻小说", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("combobox", { name: "轻小说推荐排序", exact: true })).toHaveValue("score");
@@ -185,7 +182,7 @@ test("discovery remains usable on a narrow window and past-quarter history follo
   await expect(page.getByRole("combobox", { name: "漫画推荐排序", exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "漫画精选", exact: true }).getByRole("link", { name: "探索这部作品", exact: true })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-  await page.screenshot({ path: ".work/e2e/book-discovery-narrow.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("book-discovery-narrow.png"), fullPage: true, animations: "disabled" });
 });
 
 test("book recommendations refresh after expiry, recover when online, and advance the recent-release date window", async ({ page }) => {

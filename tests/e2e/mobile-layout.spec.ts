@@ -17,10 +17,15 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 844, height: 390 }
     await more.click();
     const tools = page.getByRole("dialog", { name: "我的工具", exact: true });
     await expect(tools).toBeVisible();
-    await expect(tools.getByRole("link")).toHaveCount(6);
+    await expect(tools.getByRole("link")).toHaveCount(7);
     await page.keyboard.press("Escape");
     await expect(tools).toBeHidden();
     await expect(more).toBeFocused();
+    await more.click();
+    await tools.getByRole("link", { name: "追更中心", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "追更中心", exact: true })).toBeVisible();
+    await expect(tools).toBeHidden();
+    await expectNoHorizontalOverflow(page);
     await more.click();
     await tools.getByRole("link", { name: "来源管理", exact: true }).click();
     await expect(page).toHaveURL(/#\/sources$/);

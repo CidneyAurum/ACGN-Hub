@@ -95,6 +95,40 @@ describe("Wenku8EpubSourceProvider", () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
+  it("shares the catalogue within one refresh even if a work stops waiting", async () => {
+    const refresh = new AbortController();
+    const firstWork = new AbortController();
+    const secondWork = new AbortController();
+    let finish!: (value: ReturnType<typeof response>) => void;
+    const payload = new Promise<ReturnType<typeof response>>((resolve) => { finish = resolve; });
+    const fetcher = vi.fn<JsonFetcher>(() => payload);
+    const options = { fetcher, sharedCatalogSignal: refresh.signal };
+    const first = new Wenku8EpubSourceProvider(undefined, options).listResources("1", firstWork.signal);
+    const second = new Wenku8EpubSourceProvider(undefined, options).listResources("2", secondWork.signal);
+
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    firstWork.abort();
+    await expect(first).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetcher.mock.calls[0][1].signal?.aborted).toBe(false);
+
+    finish(response({ "1": book(1), "2": book(2) }));
+    await expect(second).resolves.toMatchObject([{ sourceItemId: "2", volume: 1 }]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts the underlying catalogue request when a refresh stops", async () => {
+    const refresh = new AbortController();
+    const work = new AbortController();
+    const fetcher = vi.fn<JsonFetcher>(() => new Promise(() => {}));
+    const pending = new Wenku8EpubSourceProvider(undefined, { fetcher, sharedCatalogSignal: refresh.signal }).listResources("1", work.signal);
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    refresh.abort();
+
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetcher.mock.calls[0][1].signal?.aborted).toBe(true);
+    expect(work.signal.aborted).toBe(false);
+  });
+
   it("rejects mismatched books, duplicate volume identities, traversal filenames and malformed entries", async () => {
     const catalog = {
       "1": book(1),

@@ -1,6 +1,7 @@
 import type { SourceSearchResult } from "@/application/source-ports";
 import { matchAuthorName } from "@/domain/author";
-import { exactTitleKey } from "@/domain/source-title-evidence";
+import { exactTitleKey } from "@/domain/media-titles";
+import { alternateHanTitle, isHanTitleVariant, type HanTitleVariantMode } from "@/domain/han-title-variants";
 
 // Common title glyph variants; this is a bounded search aid, not a translation engine.
 const glyphs: Record<string, string> = {
@@ -10,6 +11,10 @@ const glyphs: Record<string, string> = {
   還: "还", 這: "这", 麼: "么", 開: "开", 門: "门", 達: "达", 術: "术", 畫: "画", 見: "见",
   腦: "脑", 學: "学", 選: "选", 動: "动", 誌: "志", 島: "岛",
 };
+
+export function sourceGlyphTitleKey(value: string): string {
+  return exactTitleKey(value).replace(/./gu, (char) => glyphs[char] ?? char);
+}
 
 export function normalizeSourceTitle(value: string): string {
   return value.normalize("NFKC").toLocaleLowerCase().replace(/./gu, (char) => glyphs[char] ?? char)
@@ -41,21 +46,44 @@ export function sourceSearchTerms(keyword: string, aliases: string[] = [], maxim
   return terms.slice(0, maximum);
 }
 
+/** Keep generated request terms separate from the titles used to score responses. */
+export function sourceCatalogueTitleSearch(keyword: string, aliases: string[] = [], maximum = 3) {
+  const knownTerms = sourceSearchTerms(keyword, aliases, maximum);
+  const alternate = knownTerms.length < maximum ? alternateHanTitle(keyword.trim()) : undefined;
+  const fallbackTerm = alternate && !knownTerms.includes(alternate) ? alternate : undefined;
+  const terms = fallbackTerm ? [...knownTerms, fallbackTerm] : knownTerms;
+  const hanVariantTerms = [keyword, ...aliases];
+  return {
+    terms,
+    fallbackTerm,
+    match: (title: string, remoteAliases: string[] = []) => sourceTitleMatch(title, knownTerms, remoteAliases,
+      { hanVariants: "all", hanVariantTerms }),
+  };
+}
+
 export interface SourceMatchOptions {
   /** Short Chinese/Japanese book and game titles are common; keep feeds unchanged. */
   allowShortCjk?: boolean;
   matchAuthors?: boolean;
+  hanVariants?: HanTitleVariantMode;
+  hanVariantTerms?: readonly string[];
 }
 
 export function sourceTitleMatch(title: string, terms: string[], aliases: string[] = [], options: SourceMatchOptions = {}): { score: number; warnings: string[] } {
   const queries = terms.map(normalizeSourceTitle).filter(Boolean);
-  const names = [title, ...aliases.flatMap((alias) => alias.split(/[,，;；\n]/u))].map(normalizeSourceTitle).filter(Boolean);
+  const originalNames = [title, ...aliases.flatMap((alias) => alias.split(/[,，;；\n]/u))];
+  const names = originalNames.map(normalizeSourceTitle).filter(Boolean);
   let score = 0;
   for (const query of queries) for (const name of names) {
     const minimum = options.allowShortCjk && /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]{2,}$/u.test(query) ? 2 : 3;
     if (name === query) score = Math.max(score, 100);
     else if (Math.min(name.length, query.length) >= minimum && (name.startsWith(query) || query.startsWith(name))) score = Math.max(score, 82);
     else if (query.length >= minimum && name.includes(query)) score = Math.max(score, 70);
+  }
+  const hanVariants = options.hanVariants;
+  const variantTerms = options.hanVariantTerms ?? terms;
+  if (score < 92 && hanVariants && variantTerms.some((term) => originalNames.some((name) => isHanTitleVariant(term, name, hanVariants)))) {
+    score = 92;
   }
   const warnings: string[] = [];
   const related = /同人|doujin|合集|anthology|作品集|插画集|插畫集|蛇足篇|番外|外传|外傳|短篇集/iu;
@@ -80,9 +108,12 @@ export function sourceCandidateAliases(candidate: SourceSearchResult): string[] 
   return [...new Set(names)];
 }
 
-export function rankSourceCandidates(candidates: SourceSearchResult[], keyword: string, aliases: string[] = [], limit = 12, options: SourceMatchOptions = {}) {
+type SourceRankOptions = Omit<SourceMatchOptions, "hanVariants" | "hanVariantTerms"> & { hanVariantsFor?: (candidate: SourceSearchResult) => HanTitleVariantMode | undefined };
+
+export function rankSourceCandidates(candidates: SourceSearchResult[], keyword: string, aliases: string[] = [], limit = 12, options: SourceRankOptions = {}) {
   const terms = sourceSearchTerms(keyword, aliases);
-  const exactTitles = new Set([keyword, ...aliases].map(exactTitleKey).filter(Boolean));
+  const hanVariantTerms = [keyword, ...aliases];
+  const exactTitles = new Set(hanVariantTerms.map(exactTitleKey).filter(Boolean));
   const unique = new Map<string, SourceSearchResult>();
   for (const candidate of candidates) unique.set(candidate.sourceItemId, candidate);
   return [...unique.values()].map((candidate) => {
@@ -90,7 +121,8 @@ export function rankSourceCandidates(candidates: SourceSearchResult[], keyword: 
     const exactOriginal = typeof original === "string" && exactTitles.has(exactTitleKey(original)) ? original : undefined;
     const names = sourceCandidateAliases(candidate);
     const match = sourceTitleMatch(candidate.title, exactOriginal ? [...terms, exactOriginal] : terms,
-      exactOriginal ? [...names, exactOriginal] : names, options);
+      exactOriginal ? [...names, exactOriginal] : names,
+      { ...options, hanVariants: options.hanVariantsFor?.(candidate), hanVariantTerms });
     const author = options.matchAuthors && Array.isArray(candidate.raw?.authors)
       && candidate.raw.authors.some((name) => typeof name === "string" && normalizeSourceTitle(name).length >= 2
         && matchAuthorName({ name, aliases: [] }, keyword) === 100);

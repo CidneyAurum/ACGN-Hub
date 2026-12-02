@@ -33,6 +33,33 @@ function savedResource(provider: MangabzSourceProvider): ResourceItem {
 }
 
 describe("MangabzSourceProvider", () => {
+  it("tries the user spelling first and then sends an unambiguous script alternative", async () => {
+    const requestedTitles: string[] = [];
+    const fetcher: TextFetcher = async (url) => {
+      const request = new URL(url);
+      expect(request.pathname).toBe("/search");
+      const title = request.searchParams.get("title") ?? "";
+      requestedTitles.push(title);
+      return response(title === "蒼穹來客"
+        ? '<ul class="mh-list"><li><h2><a href="/7020bz/">蒼穹來客</a></h2></li></ul>'
+        : '<ul class="mh-list"></ul>');
+    };
+    const provider = new MangabzSourceProvider(undefined, { fetcher, minIntervalMs: 0 });
+
+    await expect(provider.search({ keyword: "苍穹来客", aliases: [], mediaType: "manga" }))
+      .resolves.toMatchObject([{ sourceItemId: "7020", title: "蒼穹來客" }]);
+    expect(requestedTitles).toEqual(["苍穹来客", "蒼穹來客"]);
+  });
+
+  it("preserves a failed original request without sending a generated spelling", async () => {
+    const fetcher = vi.fn<TextFetcher>().mockResolvedValue(response("", 503));
+    const provider = new MangabzSourceProvider(undefined, { fetcher, minIntervalMs: 0 });
+
+    await expect(provider.search({ keyword: "苍穹来客", aliases: [], mediaType: "manga" }))
+      .rejects.toThrow("MangaBZ HTTP 503");
+    expect(fetcher.mock.calls.map(([url]) => new URL(url).searchParams.get("title"))).toEqual(["苍穹来客"]);
+  });
+
   it("keeps same-title editions separate and reads authors and true chapter count from their directories", async () => {
     const search = `<ul class="mh-list"><li><h2><a href="/11470bz/">安達與島村</a></h2><p class="chapter"><span>最新</span><a href="/m133933/">第12.5話</a></p></li><li><h2><a href="/11469bz/">安達與島村</a></h2><p class="chapter"><span>完結</span><a href="/m133919/">第18話</a></p></li></ul>`;
     const detail = `<p class="detail-info-title">安達與島村</p><p class="detail-info-tip"><span>作者：<a>入間人間  柚原もけ</a></span><span>狀態：<span>連載中</span></span></p><div id="chapterlistload"><a href="/m133933/">第12.5話 <span>（22P）</span></a><a href="/m514187/">第60話 <span>（22P）</span></a><a href="/m521973/">番外篇2 <span>（17P）</span></a></div>`;

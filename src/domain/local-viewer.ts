@@ -4,6 +4,7 @@ import type { LocalDownloadTask } from "./local-download";
 import type { EpubDocument } from "./novel-reader";
 
 export type LocalViewerKind = "comic" | "video" | "text";
+export interface LocalFileFingerprint { sizeBytes: number; modifiedAt: string }
 
 export interface LocalViewerTarget {
   path: string;
@@ -12,22 +13,51 @@ export interface LocalViewerTarget {
   kind: LocalViewerKind;
 }
 
-export interface LocalViewerSession {
+export interface LocalViewerSession extends LocalFileFingerprint {
   sessionId: string;
   kind: LocalViewerKind;
   title: string;
   pageCount?: number;
-  sizeBytes: number;
-  modifiedAt: string;
   text?: string;
   epub?: EpubDocument;
 }
+
+const MAX_RESUME_PATH_LENGTH = 32_768;
+const MAX_RESUME_TIMESTAMP_LENGTH = 128;
+// JSON string escapes use at most six characters per UTF-16 code unit.
+const MAX_RESUME_QUERY_LENGTH = (MAX_RESUME_PATH_LENGTH + MAX_RESUME_TIMESTAMP_LENGTH) * 6 + 64;
+const RESUME_UNAVAILABLE = "此续读入口已失效，请返回首页重新核对。";
+const RESUME_CONTROL_CHARACTER = /\p{Cc}/u;
 
 export function getLocalViewerKind(path: string): LocalViewerKind | undefined {
   if (/\.cbz$/i.test(path)) return "comic";
   if (/\.(?:txt|epub)$/i.test(path)) return "text";
   if (/\.(?:mp4|mkv|webm|m4v|mov|avi|ts)$/i.test(path)) return "video";
   return undefined;
+}
+
+export function encodeLocalViewerResumeExpectation(
+  path: string, fingerprint: Pick<LocalViewerSession, "kind" | "sizeBytes" | "modifiedAt">,
+): string {
+  return JSON.stringify([path, fingerprint.kind, fingerprint.sizeBytes, fingerprint.modifiedAt]);
+}
+
+/** The query records an expectation. Only the current task can authorize a file. */
+export function parseLocalViewerResumeExpectation(query: unknown): (LocalFileFingerprint & { path: string; kind: "comic" | "text" }) | undefined {
+  if (query === undefined) return undefined;
+  if (typeof query !== "string" || !query || query.length > MAX_RESUME_QUERY_LENGTH) throw new Error(RESUME_UNAVAILABLE);
+  let value: unknown;
+  try { value = JSON.parse(query); }
+  catch { throw new Error(RESUME_UNAVAILABLE); }
+  if (!Array.isArray(value) || value.length !== 4) throw new Error(RESUME_UNAVAILABLE);
+  const [path, kind, sizeBytes, modifiedAt] = value;
+  if (typeof path !== "string" || !path.trim() || path.length > MAX_RESUME_PATH_LENGTH || path.includes("\0") ||
+      (kind !== "comic" && kind !== "text") || getLocalViewerKind(path) !== kind ||
+      typeof sizeBytes !== "number" || !Number.isSafeInteger(sizeBytes) || sizeBytes <= 0 ||
+      typeof modifiedAt !== "string" || !modifiedAt.trim() || modifiedAt.length > MAX_RESUME_TIMESTAMP_LENGTH || RESUME_CONTROL_CHARACTER.test(modifiedAt)) {
+    throw new Error(RESUME_UNAVAILABLE);
+  }
+  return { path, kind, sizeBytes, modifiedAt };
 }
 
 /** Routes identify a task; only its current, registered output can grant a path. */
@@ -71,24 +101,39 @@ export function resolveLocalViewerTarget(input: {
 }
 
 export interface ViewerProgressStorage { getItem(key: string): string | null; setItem(key: string, value: string): void }
+export const LOCAL_VIEWER_PROGRESS_PREFIX = "acgn-hub.viewer-progress.v1:";
+export type NovelReadingAnchor = { edge: "start" | "end" } | { block: number; offset: number };
 
 /** A replaced file must never inherit another file's reading position. */
 export function localViewerProgressKey(path: string, session: Pick<LocalViewerSession, "sizeBytes" | "modifiedAt" | "kind">): string {
-  return "acgn-hub.viewer-progress.v1:" + JSON.stringify([path, session.kind, session.sizeBytes, session.modifiedAt]);
+  return LOCAL_VIEWER_PROGRESS_PREFIX + JSON.stringify([path, session.kind, session.sizeBytes, session.modifiedAt]);
 }
 
-export function readLocalViewerProgress(storage: ViewerProgressStorage, key: string): number | undefined {
+export function parseLocalViewerProgress(raw: string | null): { position: number; anchor?: NovelReadingAnchor } | undefined {
   try {
-    const raw = storage.getItem(key);
     if (raw === null) return undefined;
     const value: unknown = JSON.parse(raw);
-    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+    if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? { position: value } : undefined;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return;
+    const { position, anchor } = value as { position?: unknown; anchor?: unknown };
+    if (typeof position !== "number" || !Number.isFinite(position) || position < 0 || position > 1) return;
+    if (!anchor || typeof anchor !== "object" || Array.isArray(anchor)) return { position };
+    const { edge, block, offset } = anchor as { edge?: unknown; block?: unknown; offset?: unknown };
+    if (edge === "start" || edge === "end") return { position, anchor: { edge } };
+    if (typeof block === "number" && Number.isSafeInteger(block) && block >= 0 &&
+      typeof offset === "number" && Number.isFinite(offset) && offset >= 0 && offset <= 1) return { position, anchor: { block, offset } };
+    return { position };
   } catch { return undefined; }
 }
 
-export function writeLocalViewerProgress(storage: ViewerProgressStorage, key: string, value: number): boolean {
-  if (!key || !Number.isFinite(value) || value < 0) return false;
-  try { storage.setItem(key, JSON.stringify(value)); return true; }
+export function readLocalViewerProgress(storage: ViewerProgressStorage, key: string): number | undefined {
+  try { return parseLocalViewerProgress(storage.getItem(key))?.position; }
+  catch { return undefined; }
+}
+
+export function writeLocalViewerProgress(storage: ViewerProgressStorage, key: string, value: number, anchor?: NovelReadingAnchor): boolean {
+  if (!key || !Number.isFinite(value) || value < 0 || (anchor && value > 1)) return false;
+  try { storage.setItem(key, JSON.stringify(anchor ? { position: value, anchor } : value)); return true; }
   catch { return false; }
 }
 

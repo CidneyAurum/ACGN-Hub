@@ -1,14 +1,16 @@
 import { initializeStoredArray, readStoredArray, updateStoredArray, assertRecord } from "@/infrastructure/database/stored-array";
+import { invoke } from "@tauri-apps/api/core";
 import type Database from "@tauri-apps/plugin-sql";
-import { loadDatabase, initializeRepository, ensureColumns, executeTransaction, serializeDatabaseWrite } from "@/infrastructure/database/repository-runtime";
+import { loadDatabase, initializeRepository, executeTransaction, serializeDatabaseWrite } from "@/infrastructure/database/repository-runtime";
 import type { ResourceRepository } from "@/application/resource-ports";
 import type { ResourceItem } from "@/domain/resource";
+import { repositoryStorageKeys, withRepositoryWriteLock } from "@/shared/repository-changes";
 
 interface ResourceRow {
   id: string;
   source_id: string;
   source_item_id: string;
-  media_id: string | null;
+  media_id: string;
   title: string;
   protocol: ResourceItem["protocol"];
   target_url: string;
@@ -23,34 +25,7 @@ export class SqliteResourceRepository implements ResourceRepository {
   initialize(): Promise<void> {
     return initializeRepository(this, "资源数据库", async () => {
       this.db = await loadDatabase();
-      await this.getDb().execute(`
-        CREATE TABLE IF NOT EXISTS source_items (
-          id TEXT PRIMARY KEY,
-          source_id TEXT NOT NULL,
-          source_item_id TEXT NOT NULL,
-          media_id TEXT,
-          title TEXT NOT NULL,
-          raw_json TEXT NOT NULL DEFAULT '{}',
-          UNIQUE (source_id, source_item_id)
-        )
-      `);
-      await this.getDb().execute(`
-        CREATE TABLE IF NOT EXISTS resources (
-          id TEXT PRIMARY KEY,
-          source_id TEXT NOT NULL,
-          source_item_id TEXT NOT NULL,
-          media_id TEXT,
-          title TEXT NOT NULL,
-          protocol TEXT NOT NULL CHECK (protocol IN ('http', 'magnet', 'torrent')),
-          target_url TEXT NOT NULL,
-          metadata_json TEXT NOT NULL DEFAULT '{}',
-          details_json TEXT NOT NULL DEFAULT '{}',
-          created_at TEXT NOT NULL,
-          UNIQUE (source_id, source_item_id, target_url)
-        )
-      `);
-      await ensureColumns(this.getDb(), "resources", { details_json: "TEXT NOT NULL DEFAULT '{}'", media_id: "TEXT" });
-      await ensureColumns(this.getDb(), "source_items", { media_id: "TEXT", raw_json: "TEXT NOT NULL DEFAULT '{}'" });
+      await invoke<void>("database_ensure_resource_ownership");
     });
   }
 
@@ -58,21 +33,17 @@ export class SqliteResourceRepository implements ResourceRepository {
     assertRecord(resource, isResource, "资源");
     this.getDb();
     await serializeDatabaseWrite(() => executeTransaction([
-      { sql: `INSERT INTO source_items (id, source_id, source_item_id, media_id, title, raw_json)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(source_id, source_item_id) DO UPDATE SET media_id = excluded.media_id, title = excluded.title, raw_json = excluded.raw_json`,
-        values: [`${resource.sourceId}:${resource.sourceItemId}`, resource.sourceId, resource.sourceItemId, resource.mediaId ?? null, resource.title, JSON.stringify(resource.metadata)] },
       { sql: `INSERT INTO resources
         (id, source_id, source_item_id, media_id, title, protocol, target_url, metadata_json, details_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-        media_id = excluded.media_id, title = excluded.title, protocol = excluded.protocol,
+       ON CONFLICT(media_id, id) DO UPDATE SET
+        source_id = excluded.source_id, source_item_id = excluded.source_item_id, title = excluded.title, protocol = excluded.protocol,
         target_url = excluded.target_url, metadata_json = excluded.metadata_json, details_json = excluded.details_json`,
       values: [
         resource.id,
         resource.sourceId,
         resource.sourceItemId,
-        resource.mediaId ?? null,
+        resource.mediaId ?? "",
         resource.title,
         resource.protocol,
         resource.targetUrl,
@@ -83,8 +54,8 @@ export class SqliteResourceRepository implements ResourceRepository {
     ]));
   }
 
-  async remove(id: string): Promise<void> {
-    await this.getDb().execute("DELETE FROM resources WHERE id = ?", [id]);
+  async remove(id: string, mediaId: string | undefined): Promise<void> {
+    await serializeDatabaseWrite(() => this.getDb().execute("DELETE FROM resources WHERE media_id = ? AND id = ?", [mediaId ?? "", id]));
   }
 
   async list(): Promise<ResourceItem[]> {
@@ -92,8 +63,13 @@ export class SqliteResourceRepository implements ResourceRepository {
     return rows.map(fromRow);
   }
 
-  async findById(id: string): Promise<ResourceItem | undefined> {
-    const rows = await this.getDb().select<ResourceRow[]>("SELECT * FROM resources WHERE id = ?", [id]);
+  async listForMedia(mediaId: string): Promise<ResourceItem[]> {
+    const rows = await this.getDb().select<ResourceRow[]>("SELECT * FROM resources WHERE media_id = ? ORDER BY created_at DESC", [mediaId]);
+    return rows.map(fromRow);
+  }
+
+  async findById(id: string, mediaId: string | undefined): Promise<ResourceItem | undefined> {
+    const rows = await this.getDb().select<ResourceRow[]>("SELECT * FROM resources WHERE media_id = ? AND id = ?", [mediaId ?? "", id]);
     return rows[0] ? fromRow(rows[0]) : undefined;
   }
 
@@ -108,7 +84,7 @@ export interface ResourceStorageLike {
   setItem(key: string, value: string): void;
 }
 
-const RESOURCE_KEY = "acgn-hub.resources.v1";
+const RESOURCE_KEY = repositoryStorageKeys.resources;
 
 export class LocalStorageResourceRepository implements ResourceRepository {
   constructor(private readonly storage: ResourceStorageLike = window.localStorage) {}
@@ -118,22 +94,35 @@ export class LocalStorageResourceRepository implements ResourceRepository {
   }
 
   async list(): Promise<ResourceItem[]> {
-    return readStoredArray(this.storage, RESOURCE_KEY, isResource);
+    return readStoredArray(this.storage, RESOURCE_KEY, isResource).map((resource) => {
+      if (resource.mediaId || resource.mediaId === undefined) return resource;
+      const { mediaId: _unowned, ...unowned } = resource;
+      return unowned;
+    });
   }
 
   async upsert(resource: ResourceItem): Promise<void> {
     assertRecord(resource, isResource, "ResourceItem");
-    await updateStoredArray(this.storage, RESOURCE_KEY, isResource, (current) =>
-      [resource, ...current.filter((item) => item.id !== resource.id)]);
+    await withRepositoryWriteLock("resources", () => updateStoredArray(this.storage, RESOURCE_KEY, isResource, (current) =>
+      [resource, ...current.filter((item) => !ownsResource(item, resource.id, resource.mediaId))]));
   }
 
-  async remove(id: string): Promise<void> {
-    await updateStoredArray(this.storage, RESOURCE_KEY, isResource, (current) => current.filter((item) => item.id !== id));
+  async remove(id: string, mediaId: string | undefined): Promise<void> {
+    await withRepositoryWriteLock("resources", () => updateStoredArray(this.storage, RESOURCE_KEY, isResource,
+      (current) => current.filter((item) => !ownsResource(item, id, mediaId))));
   }
 
-  async findById(id: string): Promise<ResourceItem | undefined> {
-    return (await this.list()).find((item) => item.id === id);
+  async listForMedia(mediaId: string): Promise<ResourceItem[]> {
+    return (await this.list()).filter((item) => item.mediaId === mediaId);
   }
+
+  async findById(id: string, mediaId: string | undefined): Promise<ResourceItem | undefined> {
+    return (await this.list()).find((item) => ownsResource(item, id, mediaId));
+  }
+}
+
+function ownsResource(item: ResourceItem, id: string, mediaId: string | undefined): boolean {
+  return item.id === id && (item.mediaId ?? "") === (mediaId ?? "");
 }
 
 function fromRow(row: ResourceRow): ResourceItem {
@@ -144,7 +133,7 @@ function fromRow(row: ResourceRow): ResourceItem {
     id: row.id,
     sourceId: row.source_id,
     sourceItemId: row.source_item_id,
-    ...(row.media_id ? { mediaId: row.media_id } : {}),
+    mediaId: row.media_id || undefined,
     title: row.title,
     protocol: row.protocol,
     targetUrl: row.target_url,
@@ -172,6 +161,7 @@ function isResource(value: unknown): value is ResourceItem {
   if (!value || typeof value !== "object") return false;
   const item = value as Partial<ResourceItem>;
   return typeof item.id === "string" && typeof item.sourceId === "string" && typeof item.sourceItemId === "string" &&
+    (item.mediaId == null || typeof item.mediaId === "string") &&
     typeof item.title === "string" && ["http", "magnet", "torrent"].includes(item.protocol ?? "") &&
     typeof item.targetUrl === "string" && typeof item.createdAt === "string" && typeof item.metadata === "object" && item.metadata !== null && !Array.isArray(item.metadata) &&
     [item.episode, item.chapter, item.volume, item.sizeBytes].every((value) => value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 0)) &&

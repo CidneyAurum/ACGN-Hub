@@ -7,7 +7,7 @@ import { matchAuthorName } from "@/domain/author";
 import { sanitizeFileName } from "@/domain/organization";
 import { createJsonFetcher, type JsonFetcher } from "@/infrastructure/metadata/json-transport";
 import { MemoryCache } from "@/infrastructure/metadata/memory-cache";
-import { anySignal, timeoutSignal, disposeAbortSignal } from "@/shared/abort-signals";
+import { anySignal, timeoutSignal, disposeAbortSignal, throwIfAborted } from "@/shared/abort-signals";
 import { abortableRequest } from "@/infrastructure/metadata/abortable-request";
 import { parseDownloadTarget } from "@/shared/validation";
 import { sourceSearchTerms, sourceTitleMatch } from "./source-matching";
@@ -48,6 +48,7 @@ export interface Wenku8SourceProviderOptions {
   timeoutMs?: number;
   cacheTtlMs?: number;
   pageSize?: number;
+  sharedCatalogSignal?: AbortSignal;
 }
 
 /** Public, prebuilt EPUB files; never invokes the upstream site's login or book builder. */
@@ -61,6 +62,7 @@ export class Wenku8EpubSourceProvider implements SourceProvider {
   private readonly cacheTtlMs: number;
   private readonly pageSize: number;
   private readonly cache: MemoryCache;
+  private readonly sharedCatalogSignal?: AbortSignal;
 
   constructor(baseUrl = WENKU8_EPUB_CATALOG_BASE, options: Wenku8SourceProviderOptions = {}) {
     const parsed = new URL(baseUrl);
@@ -73,6 +75,7 @@ export class Wenku8EpubSourceProvider implements SourceProvider {
     this.timeoutMs = options.timeoutMs ?? 15_000;
     this.cacheTtlMs = options.cacheTtlMs ?? CACHE_TTL_MS;
     this.pageSize = Number.isSafeInteger(options.pageSize) && options.pageSize! > 0 ? Math.min(options.pageSize!, 100) : 40;
+    this.sharedCatalogSignal = options.sharedCatalogSignal;
     let cache = sharedCaches.get(this.fetcher);
     if (!cache) { cache = new MemoryCache(8); sharedCaches.set(this.fetcher, cache); }
     this.cache = cache;
@@ -89,7 +92,7 @@ export class Wenku8EpubSourceProvider implements SourceProvider {
     const directId = /^\d+$/.test(query.keyword.trim()) ? query.keyword.trim() : undefined;
     const books = await this.loadCatalog(query.signal);
     const matched = books.map((book) => ({ book, score: directId === book.aid ? 110
-      : Math.max(sourceTitleMatch(book.title, terms, [], { allowShortCjk: true }).score,
+      : Math.max(sourceTitleMatch(book.title, terms, [], { allowShortCjk: true, hanVariants: "all" }).score,
         book.author && terms.some((term) => matchAuthorName({ name: book.author!, aliases: [] }, term) === 100) ? 100 : 0) }))
       .filter(({ score }) => score > 0)
       .sort((a, b) => b.score - a.score || Number(a.book.aid) - Number(b.book.aid));
@@ -113,9 +116,9 @@ export class Wenku8EpubSourceProvider implements SourceProvider {
     return { items, hasMore: !directId && matched.length > page * this.pageSize };
   }
 
-  async listResources(sourceItemId: string): Promise<ResourceItem[]> {
+  async listResources(sourceItemId: string, signal?: AbortSignal): Promise<ResourceItem[]> {
     if (!validAid(sourceItemId)) return [];
-    const book = (await this.loadCatalog()).find((item) => item.aid === sourceItemId);
+    const book = (await this.loadCatalog(signal)).find((item) => item.aid === sourceItemId);
     if (!book) return [];
     assertAvailable(book);
     return bestVolumes(book).map(({ volume, edition }) => {
@@ -170,6 +173,12 @@ export class Wenku8EpubSourceProvider implements SourceProvider {
   }
 
   private async loadCatalog(signal?: AbortSignal): Promise<Book[]> {
+    const sharedSignal = this.sharedCatalogSignal;
+    if (sharedSignal) {
+      throwIfAborted(sharedSignal);
+      // The refresh owns the full catalogue request. A single work can stop waiting independently.
+      return abortableRequest(() => this.cache.getOrLoad(this.baseUrl, this.cacheTtlMs, () => this.requestCatalog(sharedSignal)), signal);
+    }
     return this.cache.getOrLoad(this.baseUrl, this.cacheTtlMs, () => this.requestCatalog(signal), signal);
   }
 

@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { DownloadTask } from "@/domain/download";
 import type { LocalDownloadTask } from "@/domain/local-download";
 import {
-  clampComicPage, clampVideoPosition, comicPageWindow, getLocalViewerKind, localViewerProgressKey,
-  readLocalViewerProgress, resolveLocalViewerTarget, writeLocalViewerProgress,
+  clampComicPage, clampVideoPosition, comicPageWindow, encodeLocalViewerResumeExpectation, getLocalViewerKind,
+  localViewerProgressKey, parseLocalViewerProgress, parseLocalViewerResumeExpectation, readLocalViewerProgress, resolveLocalViewerTarget, writeLocalViewerProgress,
 } from "@/domain/local-viewer";
 
 const localTask: LocalDownloadTask = { id: "chapter", kind: "manga", title: "作品 · 第01话", sourceName: "漫画来源", directory: "D:\\Books", outputPath: "D:\\Books\\作品 - 第01话.cbz", stage: "completed", completedUnits: 12, totalUnits: 12, createdAt: "2026-10-31", updatedAt: "2026-10-31" };
@@ -46,7 +46,56 @@ describe("current local viewing targets", () => {
   });
 });
 
+describe("local reading resume expectations", () => {
+  const fingerprint = { kind: "comic" as const, sizeBytes: 104_857, modifiedAt: "fixture-file-version-1" };
+  const path = localTask.outputPath;
+  const valid = encodeLocalViewerResumeExpectation(path, fingerprint);
+  const stale = "此续读入口已失效，请返回首页重新核对。";
+
+  it("keeps ordinary routes optional and round-trips a reading file's exact metadata", () => {
+    expect(parseLocalViewerResumeExpectation(undefined)).toBeUndefined();
+    expect(parseLocalViewerResumeExpectation(valid)).toEqual({ path, ...fingerprint });
+    const book = { ...fingerprint, kind: "text" as const, modifiedAt: "1793400000000000001" };
+    const bookPath = "D:\\Books\\远行 第2卷\u007f\u0081.EPUB";
+    expect(parseLocalViewerResumeExpectation(encodeLocalViewerResumeExpectation(bookPath, book))).toEqual({ path: bookPath, ...book });
+  });
+
+  it("rejects duplicate query parameters, absent values and malformed shapes", () => {
+    for (const query of [null, "", [valid], [valid, valid], "{", "null", "[]", JSON.stringify({ path, ...fingerprint }),
+      JSON.stringify([path, fingerprint.kind, fingerprint.sizeBytes, fingerprint.modifiedAt, "extra"])]) {
+      expect(() => parseLocalViewerResumeExpectation(query)).toThrow(stale);
+    }
+  });
+
+  it("rejects unsupported kinds and invalid paths, sizes or modification times", () => {
+    const { kind, sizeBytes, modifiedAt } = fingerprint;
+    for (const values of [
+      ["", kind, sizeBytes, modifiedAt], ["X".repeat(32_769) + ".cbz", kind, sizeBytes, modifiedAt], ["bad\0file.cbz", kind, sizeBytes, modifiedAt],
+      [path, "text", sizeBytes, modifiedAt], ["wrong.zip", kind, sizeBytes, modifiedAt], ["video.mp4", "video", sizeBytes, modifiedAt],
+      [path, kind, 0, modifiedAt], [path, kind, -1, modifiedAt], [path, kind, 1.5, modifiedAt], [path, kind, Number.MAX_SAFE_INTEGER + 1, modifiedAt],
+      [path, kind, sizeBytes, ""], [path, kind, sizeBytes, "t".repeat(129)], [path, kind, sizeBytes, "\u007f"],
+    ]) {
+      expect(() => parseLocalViewerResumeExpectation(JSON.stringify(values))).toThrow(stale);
+    }
+  });
+
+  it("does not grant an output path or allowed root to a forged expectation", () => {
+    const otherFile = "D:\\Secrets\\outside.cbz";
+    const expectation = parseLocalViewerResumeExpectation(encodeLocalViewerResumeExpectation(otherFile, fingerprint));
+    expect(expectation).not.toHaveProperty("allowedRoot");
+    expect(resolveLocalViewerTarget({ ...input, ...expectation })).toMatchObject({ path, allowedRoot: localTask.directory });
+    expect(() => resolveLocalViewerTarget({ ...input, file: expectation?.path })).toThrow("额外");
+  });
+});
+
 describe("local reading position", () => {
+  it("keeps the numeric fallback for old, unknown or damaged paragraph anchors", () => {
+    expect(parseLocalViewerProgress("0.6")).toEqual({ position: 0.6 });
+    expect(parseLocalViewerProgress('{"position":0.6,"anchor":{"block":12,"offset":0.2}}')).toEqual({ position: 0.6, anchor: { block: 12, offset: 0.2 } });
+    expect(parseLocalViewerProgress('{"position":0.6,"anchor":{"block":12,"offset":1.1}}')).toEqual({ position: 0.6 });
+    expect(parseLocalViewerProgress('{"position":1,"anchor":{"edge":"end"}}')).toEqual({ position: 1, anchor: { edge: "end" } });
+  });
+
   it("separates same-path replacement files by size and precise modification time", () => {
     const identity = { kind: "comic" as const, sizeBytes: 100, modifiedAt: "1793400000000000000" };
     const first = localViewerProgressKey(localTask.outputPath, identity);

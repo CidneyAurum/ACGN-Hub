@@ -9,8 +9,11 @@ const resource: ResourceItem = { id: task.resourceId!, mediaId: "work", sourceId
 describe("source-owned expiring downloads", () => {
   it("uses a current matching resource identity to obtain a fresh file link", async () => {
     const resolve = vi.fn(async () => ({ protocol: "http" as const, url: "https://cdn.example/game.zip?expires=new" }));
+    const findResource = vi.fn(async (id: string, mediaId: string | undefined) =>
+      id === resource.id && mediaId === resource.mediaId ? resource : undefined);
     expect(requiresFreshSourceTarget(task)).toBe(true);
-    await expect(resolveSourceDownloadTarget(task, { findResource: async () => resource, resolve })).resolves.toMatchObject({ url: "https://cdn.example/game.zip?expires=new" });
+    await expect(resolveSourceDownloadTarget(task, { findResource, resolve })).resolves.toMatchObject({ url: "https://cdn.example/game.zip?expires=new" });
+    expect(findResource).toHaveBeenCalledExactlyOnceWith(resource.id, task.mediaId);
     expect(resolve).toHaveBeenCalledWith(resource.id);
     expect(task.sourceUrl).toBe(resource.targetUrl);
   });

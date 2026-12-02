@@ -4,14 +4,23 @@
 
 ```powershell
 npm run test:e2e
-npx tsc --noEmit -p tests/e2e/tsconfig.json
+npx vue-tsc --noEmit -p tests/e2e/tsconfig.json
 ```
 
-默认自动启动 `127.0.0.1:1420` 的 Vite 开发服务；端口已占用时拒绝复用其他服务。验证生产构建时使用：
+默认自动启动 `127.0.0.1:1420` 的测试用 Vite 服务。测试期间关闭热更新连接，页面错误仍按原断言报告。端口已占用时拒绝复用其他服务。
+
+要同时运行两套浏览器测试，在另一终端设置 `E2E_PORT`。额外端口使用自己的依赖缓存、报告和测试产物目录，主动保存的截图和长稳测试指标也写入对应目录。
+
+```powershell
+$env:E2E_PORT = '1440'
+npx playwright test tests/e2e/confirmed-source-works.spec.ts
+```
+
+使用 `E2E_PREVIEW=1` 可在对应测试目录构建并预览生产版。请选择通过界面与固定网络响应运行的用例。注入 Vite 开发模块以模拟 Tauri 的用例使用默认开发模式。
 
 ```powershell
 $env:E2E_PREVIEW = '1'
-npm run test:e2e
+npx playwright test tests/e2e/confirmed-source-works.spec.ts
 ```
 
 覆盖工作台搜索与查询参数、Bangumi/VNDB 详情收藏、刷新后的作品库、HTTP 下载生命周期、BT 桌面端提示、目录与引擎错误、来源编辑与停用、RSS 人工关联、空态和未知页面恢复，以及损坏设置重建后后台自动轮询完成下载。
@@ -44,4 +53,4 @@ npx playwright test tests/e2e/download-naming.spec.ts
 
 所有站外请求都由 `page.route` 提供固定响应；未登记的站外请求会被阻断并使测试失败。测试不会下载真实资源，也不修改真实桌面 SQLite、Token 或媒体文件。浏览器流程不替代原生 IPC、文件系统和桌面数据库验收。
 
-结果位于 `.work/e2e/`：页面截图、HTML 报告、每个场景的 console/pageerror 和模拟网络调用附件；失败时额外保存截图和 trace。
+默认端口的 HTML 报告位于 `.work/e2e/report/`，截图、附件和失败 trace 位于 `.work/e2e/test-results/`。额外端口的同类文件位于 `.work/e2e/port-<端口>/`。

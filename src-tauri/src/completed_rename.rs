@@ -11,6 +11,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     OnceLock,
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
 static OPERATIONS: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -25,6 +26,74 @@ pub struct RenameResponse {
     destination_path: String,
     original_file_name: String,
     updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reading_fingerprint: Option<ReadingRenameFingerprint>,
+}
+#[derive(Deserialize, Serialize, Debug)]
+pub(crate) struct ReadingRenameFingerprint {
+    before: ReadingFileFingerprint,
+    after: ReadingFileFingerprint,
+}
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct ReadingFileFingerprint {
+    size_bytes: u64,
+    modified_at: String,
+}
+#[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    size_bytes: u64,
+    sha256: String,
+    reading_fingerprint: Option<ReadingFileFingerprint>,
+}
+impl FileIdentity {
+    fn matches(&self, journal: &Journal) -> bool {
+        self.size_bytes == journal.size_bytes && self.sha256 == journal.sha256
+    }
+
+    pub(crate) fn same_content(&self, other: &Self) -> bool {
+        self.size_bytes == other.size_bytes && self.sha256 == other.sha256
+    }
+
+    pub(crate) fn moved_reading_fingerprint(
+        &self,
+        target: &Self,
+    ) -> Option<ReadingRenameFingerprint> {
+        self.same_content(target).then_some(())?;
+        Some(ReadingRenameFingerprint {
+            before: self.reading_fingerprint.clone()?,
+            after: target.reading_fingerprint.clone()?,
+        })
+    }
+
+    fn reading_move_source(self, extension: String) -> Option<ReadingMoveSource> {
+        Some(ReadingMoveSource {
+            extension,
+            sha256: self.sha256,
+            before: self.reading_fingerprint?,
+        })
+    }
+}
+pub(crate) struct ReadingMoveSource {
+    extension: String,
+    sha256: String,
+    before: ReadingFileFingerprint,
+}
+impl ReadingMoveSource {
+    /// Check content independently of timestamps, which can change when a move uses a copy.
+    pub(crate) fn confirm_at(self, destination: &Path) -> Option<ReadingRenameFingerprint> {
+        if extension(destination).as_deref() != Some(self.extension.as_str()) {
+            return None;
+        }
+        let identity = read_file_identity(destination, true).ok()?;
+        if identity.size_bytes != self.before.size_bytes || identity.sha256 != self.sha256 {
+            return None;
+        }
+        Some(ReadingRenameFingerprint {
+            before: self.before,
+            after: identity.reading_fingerprint?,
+        })
+    }
 }
 #[derive(Serialize, Default)]
 pub struct RecoveryResponse {
@@ -40,10 +109,16 @@ struct Task {
     directory: String,
     filename: Option<String>,
     files_json: String,
+    organized_sources: Vec<OrganizedSource>,
     temp_path: Option<String>,
     final_path: Option<String>,
     updated_at: String,
     naming_json: String,
+}
+#[derive(Clone, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct OrganizedSource {
+    source_path: String,
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -65,7 +140,7 @@ struct Journal {
     updated_at: String,
 }
 
-async fn pool(instances: &tauri_plugin_sql::DbInstances) -> Result<SqlitePool, String> {
+pub(crate) async fn pool(instances: &tauri_plugin_sql::DbInstances) -> Result<SqlitePool, String> {
     instances
         .0
         .read()
@@ -123,15 +198,34 @@ pub async fn recover_completed_download_renames(
     recover(&pool(&instances).await?, journal_directory(&app)?).await
 }
 
-async fn read_task(pool: &SqlitePool, id: &str) -> Result<Task, String> {
+async fn read_task<'a>(
+    connection: impl sqlx::Executor<'a, Database = sqlx::Sqlite>,
+    id: &str,
+) -> Result<Task, String> {
     if id.is_empty() || id.len() > 200 {
         return Err("下载任务编号无效".into());
     }
-    let row = sqlx::query("SELECT id, engine_id, state, directory, filename, files_json, temp_path, final_path, updated_at, naming_json FROM download_tasks WHERE id = ?")
-        .bind(id).fetch_optional(pool).await.map_err(|error| format!("读取改名任务失败（请先完成资料库初始化）：{error}"))?
+    let row = sqlx::query("SELECT * FROM download_tasks WHERE id = ?")
+        .bind(id)
+        .fetch_optional(connection)
+        .await
+        .map_err(|error| format!("读取改名任务失败（请先完成资料库初始化）：{error}"))?
         .ok_or("下载任务不存在")?;
     macro_rules! field {
         ($name:literal) => { row.try_get($name).map_err(|_| format!("下载任务字段 {} 格式无效，未修改文件", $name))? };
+    }
+    let organized_sources = match row.try_get::<String, _>("organized_outputs_json") {
+        Ok(raw) => serde_json::from_str::<Vec<OrganizedSource>>(&raw)
+            .map_err(|_| "任务整理记录无效，未修改文件")?,
+        Err(sqlx::Error::ColumnNotFound(_)) => Vec::new(),
+        Err(_) => return Err("无法读取任务整理记录，未修改文件".into()),
+    };
+    if organized_sources.len() > 5000
+        || organized_sources
+            .iter()
+            .any(|item| item.source_path.trim().is_empty())
+    {
+        return Err("任务整理记录无效，未修改文件".into());
     }
     Ok(Task {
         id: field!("id"),
@@ -140,6 +234,7 @@ async fn read_task(pool: &SqlitePool, id: &str) -> Result<Task, String> {
         directory: field!("directory"),
         filename: field!("filename"),
         files_json: field!("files_json"),
+        organized_sources,
         temp_path: field!("temp_path"),
         final_path: field!("final_path"),
         updated_at: field!("updated_at"),
@@ -155,14 +250,25 @@ fn task_files(task: &Task) -> Result<Vec<String>, String> {
     Ok(files)
 }
 fn path_key(value: &str) -> String {
-    value
-        .replace('/', "\\")
-        .trim_start_matches(r"\\?\")
-        .trim_end_matches('\\')
-        .to_lowercase()
+    let value = value.replace('/', "\\").to_lowercase();
+    let value = value.trim_end_matches('\\');
+    if let Some(tail) = value.strip_prefix(r"\\?\unc\") {
+        return format!(r"\\{tail}");
+    }
+    value.strip_prefix(r"\\?\").unwrap_or(value).to_owned()
 }
 fn same_path(left: &str, right: &str) -> bool {
     path_key(left) == path_key(right)
+}
+fn reject_organized_source(task: &Task, paths: &[&str]) -> Result<(), String> {
+    if task
+        .organized_sources
+        .iter()
+        .any(|item| paths.iter().any(|path| same_path(&item.source_path, path)))
+    {
+        return Err("该源文件已登记为整理入库，未修改原目录中的文件".into());
+    }
+    Ok(())
 }
 fn path_text(path: &Path) -> String {
     dunce::simplified(path).to_string_lossy().into_owned()
@@ -305,12 +411,52 @@ fn checked_paths(task: &Task, source: &str, name: &str) -> Result<(PathBuf, Path
     Ok((source, destination))
 }
 fn identity(path: &Path) -> Result<(u64, String), String> {
+    let identity = read_file_identity(path, false)?;
+    Ok((identity.size_bytes, identity.sha256))
+}
+fn reading_extension(path: &Path) -> Option<String> {
+    extension(path).filter(|ext| matches!(ext.as_str(), "cbz" | "txt" | "epub"))
+}
+/// Optional proof for a caller that has checked its own source and destination boundaries.
+#[cfg(test)]
+pub(crate) fn capture_reading_move_source(path: &Path) -> Option<ReadingMoveSource> {
+    let extension = reading_extension(path)?;
+    read_file_identity(path, true)
+        .ok()?
+        .reading_move_source(extension)
+}
+fn reading_stamp(
+    metadata: &std::fs::Metadata,
+) -> Option<(ReadingFileFingerprint, Option<SystemTime>)> {
+    if !metadata.is_file() || metadata.len() == 0 || is_reparse(metadata) {
+        return None;
+    }
+    let modified_at = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((
+        ReadingFileFingerprint {
+            size_bytes: metadata.len(),
+            modified_at: modified_at.as_nanos().to_string(),
+        },
+        metadata.created().ok(),
+    ))
+}
+pub(crate) fn read_file_identity(
+    path: &Path,
+    capture_reading_fingerprint: bool,
+) -> Result<FileIdentity, String> {
     reject_reparse_path(path)?;
     let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if !metadata.is_file() {
         return Err("改名对象不是普通文件".into());
     }
     let mut input = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let reading_before = capture_reading_fingerprint
+        .then(|| {
+            let stamp = reading_stamp(&metadata)?;
+            let opened = reading_stamp(&input.metadata().ok()?)?;
+            (stamp == opened).then_some(stamp)
+        })
+        .flatten();
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];
     let mut size = 0_u64;
@@ -325,7 +471,18 @@ fn identity(path: &Path) -> Result<(u64, String), String> {
     if size != metadata.len() {
         return Err("文件在校验期间发生变化，已停止改名".into());
     }
-    Ok((size, format!("{:x}", hash.finalize())))
+    let reading_fingerprint = reading_before.and_then(|before| {
+        // Bind the timestamp to the stable file handle used for the journal hash.
+        let handle_after = reading_stamp(&input.metadata().ok()?)?;
+        reject_reparse_path(path).ok()?;
+        let path_after = reading_stamp(&std::fs::symlink_metadata(path).ok()?)?;
+        (before == handle_after && before == path_after).then_some(before.0)
+    });
+    Ok(FileIdentity {
+        size_bytes: size,
+        sha256: format!("{:x}", hash.finalize()),
+        reading_fingerprint,
+    })
 }
 fn identity_matches(path: &Path, journal: &Journal) -> Result<bool, String> {
     if std::fs::symlink_metadata(path).is_err() {
@@ -366,7 +523,10 @@ fn create_journal(directory: &Path, journal: &Journal) -> Result<PathBuf, String
 fn remove_journal(path: &Path) -> Result<(), String> {
     std::fs::remove_file(path).map_err(|error| format!("改名日志仍保留：{error}"))
 }
-fn move_checked(journal: &Journal, forward: bool) -> Result<(), String> {
+fn move_checked(
+    journal: &Journal,
+    forward: bool,
+) -> Result<Option<ReadingRenameFingerprint>, String> {
     let (source, destination) = if forward {
         (&journal.source_path, &journal.destination_path)
     } else {
@@ -379,10 +539,19 @@ fn move_checked(journal: &Journal, forward: bool) -> Result<(), String> {
     if source.parent() != destination.parent() || std::fs::symlink_metadata(destination).is_ok() {
         return Err("恢复或改名目标已存在，未覆盖任何文件".into());
     }
-    if !identity_matches(source, journal)? {
+    let reading_extension = if forward {
+        reading_extension(source)
+    } else {
+        None
+    };
+    let original = read_file_identity(source, reading_extension.is_some())?;
+    if !original.matches(journal) {
         return Err("文件内容与改名日志不一致，未移动或删除".into());
     }
-    crate::safe_fs::move_file_no_replace(source, destination)
+    crate::safe_fs::move_file_no_replace(source, destination)?;
+    Ok(reading_extension
+        .and_then(|extension| original.reading_move_source(extension))
+        .and_then(|original| original.confirm_at(destination)))
 }
 fn mapped(value: &Option<String>, journal: &Journal) -> Option<String> {
     value.as_ref().map(|value| {
@@ -444,11 +613,13 @@ async fn rename(
         .into_iter()
         .find(|value| same_path(value, &source))
         .ok_or("源文件不在该任务登记的文件列表中")?;
+    reject_organized_source(&task, &[&registered_source])?;
     let checked = task.clone();
     let (source_path, destination_path) =
         crate::run_blocking(move || checked_paths(&checked, &source, &name)).await?;
     let source = path_text(&source_path);
     let destination = path_text(&destination_path);
+    reject_organized_source(&task, &[&source])?;
     let old_naming: Value =
         serde_json::from_str(&task.naming_json).map_err(|_| "旧文件命名记录无效，未改名")?;
     if !old_naming.is_object() {
@@ -506,6 +677,7 @@ async fn rename(
             destination_path: source,
             original_file_name: original_name,
             updated_at,
+            reading_fingerprint: None,
         });
     }
     let updated_at: String = sqlx::query_scalar("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')")
@@ -543,6 +715,7 @@ async fn rename(
     let files = new_files(&journal)?;
     let naming = naming(&journal)?;
     let mut move_attempted = false;
+    let mut reading_fingerprint = None;
     let operation = async {
         let mut transaction = pool.begin().await.map_err(|error| error.to_string())?;
         let locked = sqlx::query("UPDATE download_tasks SET id = id WHERE id = ? AND state = 'completed' AND engine_id = 'aria2' AND directory = ? AND files_json = ? AND updated_at = ? AND temp_path IS ? AND final_path IS ? AND naming_json = ? AND filename IS ?")
@@ -550,9 +723,11 @@ async fn rename(
             .bind(&task.filename)
             .execute(&mut *transaction).await.map_err(|error| error.to_string())?;
         if locked.rows_affected() != 1 { return Err("任务记录已改变，已停止改名".to_string()); }
+        let current = read_task(&mut *transaction, &task.id).await?;
+        reject_organized_source(&current, &[&journal.registered_source_path, &source])?;
         let move_journal = journal.clone();
         move_attempted = true;
-        crate::run_blocking(move || move_checked(&move_journal, true)).await?;
+        reading_fingerprint = crate::run_blocking(move || move_checked(&move_journal, true)).await?;
         let filename = if task_files(&task)?.len() == 1 { Path::new(&destination).file_name().map(|value| value.to_string_lossy().into_owned()) } else { task.filename.clone() };
         sqlx::query("UPDATE download_tasks SET filename = ?, files_json = ?, temp_path = ?, final_path = ?, updated_at = ?, naming_json = ? WHERE id = ? AND state = 'completed'")
             .bind(filename).bind(&files).bind(mapped(&task.temp_path, &journal)).bind(mapped(&task.final_path, &journal)).bind(&updated_at).bind(&naming).bind(&task.id)
@@ -629,6 +804,7 @@ async fn rename(
         destination_path: destination,
         original_file_name: original_name,
         updated_at,
+        reading_fingerprint,
     })
 }
 fn rollback_or_clear(journal: &Journal, path: &Path) -> Result<(), String> {
@@ -769,6 +945,10 @@ mod tests {
     }
     impl Fixture {
         async fn new() -> Self {
+            Self::with_source_name("[Group] Original 01.mp4").await
+        }
+
+        async fn with_source_name(name: &str) -> Self {
             let root = std::env::temp_dir().join(format!(
                 "acgn-rename-test-{}-{}",
                 std::process::id(),
@@ -777,7 +957,7 @@ mod tests {
             let incoming = root.join("Incoming");
             let journals = root.join("Recovery");
             std::fs::create_dir_all(&incoming).unwrap();
-            let source = incoming.join("[Group] Original 01.mp4");
+            let source = incoming.join(name);
             std::fs::write(&source, b"completed video content").unwrap();
             let pool = sqlx::sqlite::SqlitePoolOptions::new()
                 .max_connections(1)
@@ -856,6 +1036,7 @@ mod tests {
         let fixture = Fixture::new().await;
         let result = fixture.rename("学生会也有洞！ - 第01话.mp4").await.unwrap();
         assert_eq!(result.status, "renamed");
+        assert!(result.reading_fingerprint.is_none());
         assert_eq!(
             result.source_path,
             path_text(
@@ -927,6 +1108,114 @@ mod tests {
                 .pending,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn reading_fingerprints_match_the_original_and_published_book_metadata() {
+        for extension in ["cbz", "txt", "epub"] {
+            let fixture = Fixture::with_source_name(&format!("Original.{extension}")).await;
+            let name = format!("Clean.{extension}");
+            let modified = UNIX_EPOCH + std::time::Duration::from_secs(80_000);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&fixture.source)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            let before = std::fs::metadata(&fixture.source).unwrap();
+            let result = fixture.rename(&name).await.unwrap();
+            let after = std::fs::metadata(&result.destination_path).unwrap();
+            let expected = |metadata: std::fs::Metadata| {
+                json!({
+                    "sizeBytes": metadata.len(),
+                    "modifiedAt": metadata.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos().to_string()
+                })
+            };
+            assert_eq!(result.status, "renamed");
+            assert_eq!(
+                serde_json::to_value(&result).unwrap()["readingFingerprint"],
+                json!({ "before": expected(before), "after": expected(after) })
+            );
+            let repeated = rename(
+                &fixture.pool,
+                fixture.journals.clone(),
+                "task".into(),
+                result.destination_path,
+                name,
+            )
+            .await
+            .unwrap();
+            assert_eq!(repeated.status, "unchanged");
+            assert!(serde_json::to_value(repeated)
+                .unwrap()
+                .get("readingFingerprint")
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn reading_proof_accepts_a_copy_with_a_new_time_but_rejects_changed_bytes() {
+        let fixture = Fixture::with_source_name("Original.epub").await;
+        let destination = fixture.incoming.join("Copied.epub");
+        std::fs::copy(&fixture.source, &destination).unwrap();
+        let modified = UNIX_EPOCH + std::time::Duration::from_secs(160_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&destination)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let proof = capture_reading_move_source(&fixture.source)
+            .unwrap()
+            .confirm_at(&destination)
+            .unwrap();
+        assert_eq!(proof.after.size_bytes, proof.before.size_bytes);
+        assert_ne!(proof.after.modified_at, proof.before.modified_at);
+
+        std::fs::write(&destination, vec![b'x'; proof.before.size_bytes as usize]).unwrap();
+        assert!(capture_reading_move_source(&fixture.source)
+            .unwrap()
+            .confirm_at(&destination)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn organized_source_cannot_rename_a_replacement_in_the_old_location() {
+        let fixture = Fixture::with_source_name("Original.txt").await;
+        let organized_dir = fixture.root.join("Library");
+        std::fs::create_dir(&organized_dir).unwrap();
+        let organized_path = organized_dir.join("Original.txt");
+        std::fs::rename(&fixture.source, &organized_path).unwrap();
+        std::fs::write(&fixture.source, b"unrelated replacement").unwrap();
+        sqlx::query("ALTER TABLE download_tasks ADD COLUMN organized_outputs_json TEXT NOT NULL DEFAULT '[]'")
+            .execute(&fixture.pool).await.unwrap();
+        let organized_source = path_text(&fixture.source).replace('\\', "/").to_uppercase();
+        let records = json!([{
+            "sourcePath": organized_source,
+            "destinationPath": path_text(&organized_path),
+        }])
+        .to_string();
+        sqlx::query("UPDATE download_tasks SET organized_outputs_json = ? WHERE id = 'task'")
+            .bind(records)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+
+        assert!(fixture
+            .rename("Clean.txt")
+            .await
+            .unwrap_err()
+            .contains("已登记为整理入库"));
+        assert_eq!(
+            std::fs::read(&fixture.source).unwrap(),
+            b"unrelated replacement"
+        );
+        assert_eq!(
+            std::fs::read(&organized_path).unwrap(),
+            b"completed video content"
+        );
+        assert!(!fixture.incoming.join("Clean.txt").exists());
+        assert!(!fixture.journals.exists());
     }
 
     #[tokio::test]

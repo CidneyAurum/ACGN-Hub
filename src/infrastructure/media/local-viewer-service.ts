@@ -1,9 +1,30 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import type { LocalViewerSession, LocalViewerTarget } from "@/domain/local-viewer";
+import type { LocalFileFingerprint, LocalViewerSession, LocalViewerTarget } from "@/domain/local-viewer";
 import type { EpubDocument } from "@/domain/novel-reader";
 import { isTauriRuntime } from "@/shared/runtime";
 
 const SESSION_ID = /^[A-Fa-f0-9]{32}$/;
+
+export type { LocalFileFingerprint } from "@/domain/local-viewer";
+
+/** Read media metadata without decoding a book or starting a reader session. */
+export async function checkLocalMediaFiles(
+  targets: readonly Pick<LocalViewerTarget, "path" | "allowedRoot">[],
+): Promise<Array<LocalFileFingerprint | null> | undefined> {
+  if (!isTauriRuntime()) return;
+  try {
+    const entries: Array<LocalFileFingerprint | null> = [];
+    for (let index = 0; index < targets.length; index += 40) {
+      const chunk = targets.slice(index, index + 40).map(({ path, allowedRoot }) => ({ path, allowedRoot }));
+      const result = await invoke<Array<LocalFileFingerprint | null>>("check_local_media_files", { targets: chunk });
+      if (!Array.isArray(result) || result.length !== chunk.length || result.some((item) =>
+        item !== null && (!item || !Number.isSafeInteger(item.sizeBytes) || item.sizeBytes <= 0 ||
+          typeof item.modifiedAt !== "string" || !item.modifiedAt || item.modifiedAt.length > 128))) return;
+      entries.push(...result);
+    }
+    return entries;
+  } catch { return; }
+}
 
 function sessionId(value: unknown): value is string { return typeof value === "string" && SESSION_ID.test(value); }
 

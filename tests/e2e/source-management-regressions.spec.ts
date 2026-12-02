@@ -69,12 +69,123 @@ test("source category filters preserve custom URLs, credentials and enabled stat
   await expect(index).toContainText("原站登录");
   await expect(index).toContainText("未检测");
   await expect(index).not.toContainText("下载已可用");
-  await page.screenshot({ path: ".work/e2e/source-management-galgame-filter.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("source-management-galgame-filter.png"), fullPage: true, animations: "disabled" });
   await filters.getByRole("button", { name: "全部", exact: true }).click();
   await expect(rows).toHaveCount(5);
   await page.reload();
   await expect(rows).toHaveCount(5);
   expect(await readSources(page)).toEqual(sources);
+});
+
+const sourceKey = "acgn-hub.source-configs.v1";
+const diagnosticsKey = "acgn-hub.source-diagnostics.v1";
+const validRss = '<?xml version="1.0"?><rss version="2.0"><channel><title>Fixed Feed</title><item><title>Fixed episode</title><enclosure url="https://fixture.example.test/episode.mkv" type="video/x-matroska" length="1000"/></item></channel></rss>';
+
+function sourceRow(page: Page, name: string) {
+  return page.locator("article.source-row").filter({ has: page.getByRole("heading", { name, exact: true }) });
+}
+
+async function suppressRepositoryEvents(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const suppress = (event: Event) => event.stopImmediatePropagation();
+    window.addEventListener("storage", suppress, true);
+    window.addEventListener("focus", suppress, true);
+    document.addEventListener("visibilitychange", suppress, true);
+  });
+}
+
+for (const restoreAddress of [false, true]) {
+test(`a delayed failed connection check cannot publish after another tab ${restoreAddress ? "restores the original address" : "changes the address"}`, async ({ page, context }) => {
+  const oldUrl = "https://probe.fixture.example.test/old.xml";
+  const newUrl = "https://probe.fixture.example.test/new.xml";
+  const tested = source("my:probe", "rss", "排队检查订阅", oldUrl);
+  const independent = source("my:keep", "rss", "独立订阅", "https://keep.fixture.example.test/feed.xml");
+  await seedSources(page, [tested, independent]);
+  await suppressRepositoryEvents(page);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let requests = 0;
+  await page.route(oldUrl, async (route) => {
+    if (++requests > 1) return route.fulfill({ contentType: "application/rss+xml", body: validRss });
+    await gate;
+    await route.fulfill({ contentType: "text/html", body: "<html>Old service cannot return RSS</html>" });
+  });
+  await page.route(newUrl, (route) => route.fulfill({ contentType: "application/rss+xml", body: validRss }));
+  await page.goto("/#/sources");
+  const row = sourceRow(page, tested.name);
+  const check = row.getByRole("button", { name: "检查连接", exact: true });
+  const editor = await context.newPage();
+  try {
+    await editor.goto("/#/sources");
+    await check.click();
+    await expect.poll(() => requests).toBe(1);
+    const editingRow = sourceRow(editor, tested.name);
+    for (const url of restoreAddress ? [newUrl, oldUrl] : [newUrl]) {
+      await editingRow.getByRole("button", { name: "编辑", exact: true }).click();
+      await editingRow.getByRole("textbox", { name: "来源地址", exact: true }).fill(url);
+      await editingRow.getByRole("button", { name: "保存配置", exact: true }).click();
+      await expect(editingRow.getByText(url, { exact: true })).toBeVisible();
+    }
+    await expect(row.getByText(oldUrl, { exact: true })).toBeVisible();
+    const afterEdit = await readSources(editor);
+    const currentUrl = restoreAddress ? oldUrl : newUrl;
+    expect(afterEdit).toEqual(expect.arrayContaining([independent, expect.objectContaining({ ...tested, url: currentUrl, updatedAt: expect.any(String) })]));
+
+    release();
+    await expect(check).toBeEnabled();
+    expect(await readSources(page)).toEqual(afterEdit);
+    expect(await page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? "[]"), diagnosticsKey)).toEqual([]);
+
+    await page.reload();
+    await expect(row.getByText(currentUrl, { exact: true })).toBeVisible();
+    await expect(row).toContainText("未检测");
+    await check.click();
+    await expect(row).toContainText("上次通过");
+    expect((await readSources(page)).find(({ id }) => id === tested.id)).toMatchObject({ url: currentUrl, lastHealth: { ok: true } });
+    expect((await readSources(page)).find(({ id }) => id === independent.id)).toEqual(independent);
+  } finally {
+    release();
+    await editor.close();
+  }
+});
+}
+
+test("source edit merges a concurrent toggle and rejects a conflicting address from an old form", async ({ page, context }) => {
+  const prefix = "https://concurrent-edit.fixture.example.test";
+  const config = source("my:concurrent-edit", "rss", "跨窗编辑订阅", prefix + "/old.xml");
+  await seedSources(page, [config]);
+  await suppressRepositoryEvents(page);
+  await page.goto("/#/sources");
+  const other = await context.newPage();
+  const article = page.locator("article.source-row");
+  const otherArticle = other.locator("article.source-row");
+  const edit = (row: typeof article) => row.getByRole("button", { name: "编辑", exact: true }).click();
+  const address = (row: typeof article) => row.getByRole("textbox", { name: "来源地址", exact: true });
+  const save = (row: typeof article) => row.getByRole("button", { name: "保存配置", exact: true }).click();
+  try {
+    await other.goto("/#/sources");
+    await edit(article);
+    await article.getByRole("textbox", { name: "名称", exact: true }).fill("新订阅名称");
+    await otherArticle.getByRole("button", { name: "停用", exact: true }).click();
+    await expect(otherArticle.getByRole("button", { name: "启用", exact: true })).toBeVisible();
+    await save(article);
+    await expect(article.getByRole("heading", { name: "新订阅名称", exact: true })).toBeVisible();
+    expect((await readSources(page))[0]).toMatchObject({ id: config.id, name: "新订阅名称", url: config.url, enabled: false });
+
+    await other.reload();
+    await edit(article);
+    await address(article).fill(prefix + "/superseded.xml");
+    await edit(otherArticle);
+    const committedUrl = prefix + "/committed.xml";
+    await address(otherArticle).fill(committedUrl);
+    await save(otherArticle);
+    await expect(otherArticle.getByText(committedUrl, { exact: true })).toBeVisible();
+    const committed = await readSources(other);
+    await save(article);
+    await expect(page.locator(".error-message")).toContainText(/已更改|已更新|重新/);
+    expect(await readSources(page)).toEqual(committed);
+    await expect(address(article)).toHaveValue(prefix + "/superseded.xml");
+  } finally { await other.close(); }
 });
 
 test("a slow connection check preserves a concurrent disable and cannot overwrite a later address edit", async ({ page }) => {

@@ -4,6 +4,7 @@ import { useMediaLibraryStore } from "@/stores/media-library";
 import { useSourceConfigStore } from "@/stores/source-config";
 import type { Media } from "@/domain/media";
 import type { SourceConfig } from "@/domain/source";
+import { catalogueSourceMediaId, type SourceDisplayNameIdentity } from "@/domain/source-display-name";
 
 const { mediaRepository, sourceRepository, mediaFactory, sourceFactory } = vi.hoisted(() => ({
   mediaRepository: { list: vi.fn(), upsert: vi.fn(), remove: vi.fn() },
@@ -53,6 +54,28 @@ describe("store initialization shared with user actions", () => {
     expect(mediaFactory).toHaveBeenCalledOnce();
   });
 
+  it("keeps a verified legacy route and its latest tracking when selecting the same catalogue under another config", async () => {
+    const catalogue: SourceDisplayNameIdentity = { type: "wenku8_epub", catalogue: "a".repeat(64), itemId: "73" };
+    const legacy: Media = { ...work, id: "source:original:73", metadata: { sourceConfigId: "original", sourceItemId: "73",
+      sourceType: catalogue.type, sourceProviderId: "wenku8_epub:https://books.test/first", sourceDisplayName: catalogue,
+      tracking: { status: "watching", episode: 5 } } };
+    const incoming: Media = { ...work, id: catalogueSourceMediaId(catalogue), title: "更新后的作品名", metadata: {
+      sourceConfigId: "renamed", sourceItemId: "73", sourceType: catalogue.type,
+      sourceProviderId: "wenku8_epub:https://books.test/first", sourceDisplayName: catalogue } };
+    mediaRepository.list.mockResolvedValueOnce([]).mockResolvedValue([legacy]);
+    const store = useMediaLibraryStore();
+    const saved = await store.saveSourceSelection(incoming);
+    expect(saved).toMatchObject({ id: legacy.id, title: incoming.title, metadata: {
+      sourceConfigId: "original", sourceDisplayName: catalogue, tracking: legacy.metadata.tracking } });
+    expect(mediaRepository.upsert).toHaveBeenCalledWith(saved);
+
+    const different = { ...catalogue, catalogue: "b".repeat(64) };
+    const replacement = { ...incoming, id: catalogueSourceMediaId(different), metadata: { ...incoming.metadata,
+      sourceProviderId: "wenku8_epub:https://books.test/replacement", sourceDisplayName: different } };
+    await expect(store.saveSourceSelection(replacement)).resolves.toEqual(replacement);
+    expect(store.items.map(({ id }) => id)).toEqual(expect.arrayContaining([legacy.id, replacement.id]));
+  });
+
   it("waits for the original source read before saving settings instead of restoring stale enablement", async () => {
     const read = deferred<SourceConfig[]>();
     sourceRepository.list.mockReturnValue(read.promise);
@@ -65,7 +88,7 @@ describe("store initialization shared with user actions", () => {
     read.resolve([]);
     await Promise.all([loading, saving]);
     expect(wroteBeforeRead).toBe(0);
-    expect(store.configs).toEqual([source]);
+    expect(store.configs).toEqual([{ ...source, connectionRevision: expect.any(String), endpointRevision: expect.any(String) }]);
     expect(sourceFactory).toHaveBeenCalledOnce();
   });
 

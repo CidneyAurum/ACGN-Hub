@@ -37,7 +37,12 @@ test("two title clicks in one event batch save a source work once", async ({ pag
     const original = Storage.prototype.setItem;
     (window as unknown as { sourceWorkSaveCount: number }).sourceWorkSaveCount = 0;
     Storage.prototype.setItem = function (key, value) {
-      if (key === "acgn-hub.media-library.v1" && value.includes("source:builtin:mangabz:7020")) (window as unknown as { sourceWorkSaveCount: number }).sourceWorkSaveCount += 1;
+      if (key === "acgn-hub.media-library.v1") {
+        const works = JSON.parse(value) as Array<{ metadata: { sourceType?: string; sourceItemId?: string } }>;
+        if (works.some(({ metadata }) => metadata.sourceType === "mangabz" && metadata.sourceItemId === "7020")) {
+          (window as unknown as { sourceWorkSaveCount: number }).sourceWorkSaveCount += 1;
+        }
+      }
       original.call(this, key, value);
     };
     const title = document.querySelector<HTMLButtonElement>(".resource-title-button")!;
@@ -77,11 +82,17 @@ test("stopping a partial source search during a pending work save releases the s
       const modulePath = "/src/stores/media-library.ts";
       const { useMediaLibraryStore } = await import(modulePath);
       const store = useMediaLibraryStore();
-      const original = store.save;
+      const original = store.saveSourceSelection;
       const state = window as unknown as { finishSourceSave(): void; sourceSaveStarted: boolean; sourceSaveReturned: boolean };
       const gate = new Promise<void>((resolve) => { state.finishSourceSave = resolve; });
       state.sourceSaveStarted = false; state.sourceSaveReturned = false;
-      store.save = async (media: unknown) => { state.sourceSaveStarted = true; await gate; await original(media); state.sourceSaveReturned = true; };
+      store.saveSourceSelection = async (media: unknown) => {
+        state.sourceSaveStarted = true;
+        await gate;
+        const selected = await original(media);
+        state.sourceSaveReturned = true;
+        return selected;
+      };
     });
     const title = page.getByRole("button", { name: "待选作品 第一话", exact: true });
     await title.click();

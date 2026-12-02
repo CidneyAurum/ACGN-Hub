@@ -8,8 +8,22 @@ import { isAndroidRuntime, isTauriRuntime } from "@/shared/runtime";
 import { assertDownloadDirectory, assertLocalEndpoint } from "@/shared/validation";
 import thirdPartyNotices from "../../THIRD_PARTY_NOTICES.md?raw";
 import androidComponentLicense from "../../third_party/android/Apache-2.0.txt?raw";
+import LocalBackupPanel from "@/components/LocalBackupPanel.vue";
+import SourceBindingManager from "@/components/SourceBindingManager.vue";
+import { displayNameBackupMaxBytes } from "@/domain/display-name-backup";
+import { confirmedSourceBackupMaxBytes } from "@/domain/confirmed-source-work-backup";
+import { matchesConfirmedSourceWork } from "@/domain/confirmed-source-work";
+import { workUpdateBackupMaxBytes } from "@/domain/work-update-backup";
+import { useMediaTitlesStore } from "@/stores/media-titles";
+import { useConfirmedSourceWorksStore } from "@/stores/confirmed-source-works";
+import { useSourceConfigStore } from "@/stores/source-config";
+import { useWorkUpdatesStore } from "@/stores/work-updates";
 
 const settings = ref(loadSettings());
+const mediaTitles = useMediaTitlesStore();
+const confirmedWorks = useConfirmedSourceWorksStore();
+const sources = useSourceConfigStore();
+const workUpdates = useWorkUpdatesStore();
 const android = isAndroidRuntime();
 const licenseText = thirdPartyNotices + "\n\nAndroid components: Apache License 2.0\n" + androidComponentLicense;
 const secret = ref(loadSessionSecret());
@@ -20,6 +34,40 @@ const error = ref("");
 const testing = ref("");
 const connectionMessages = ref<Record<string, { ok: boolean; message: string }>>({});
 const portableDirectory = ref("");
+
+async function backupSources() {
+  await sources.refresh();
+  if (sources.error) throw new Error(sources.error);
+  return sources.configs;
+}
+
+async function previewConfirmedWorks(text: string) {
+  return confirmedWorks.previewBackup(text, await backupSources());
+}
+
+async function workUpdateBackupBindings() {
+  await sources.refresh();
+  confirmedWorks.refresh();
+  if (sources.error || confirmedWorks.error) throw new Error(sources.error || confirmedWorks.error);
+  const byId = new Map(sources.configs.map((config) => [config.id, config]));
+  return confirmedWorks.listAll().filter((binding) => {
+    const config = byId.get(binding.configId);
+    return config && matchesConfirmedSourceWork(binding, config);
+  });
+}
+
+async function exportWorkUpdates() {
+  return workUpdates.exportBackup(await workUpdateBackupBindings());
+}
+
+async function previewWorkUpdates(text: string) {
+  return workUpdates.previewBackup(text, await workUpdateBackupBindings());
+}
+
+function importWorkUpdates(text: string) {
+  return workUpdates.importBackup(text, workUpdateBackupBindings);
+}
+
 onMounted(async () => {
   if (!isTauriRuntime()) return;
   try { portableDirectory.value = (await invoke<{ dataDirectory: string } | null>("get_portable_profile"))?.dataDirectory ?? ""; }
@@ -29,7 +77,7 @@ type DirectoryKey = "incomingDirectory" | "libraryDirectory" | "obsidianEbookDir
 const directories: Array<{ key: DirectoryKey; title: string; description: string }> = [
   { key: "incomingDirectory", title: "待整理目录", description: "下载的中转位置；整理只会从这个目录内移动文件。" },
   { key: "libraryDirectory", title: "作品库目录", description: "按作品与类型归档，文件索引从这里扫描。" },
-  { key: "obsidianEbookDirectory", title: "电子书输出目录", description: "漫画 CBZ 和小说 TXT 的保存位置，也可选 Obsidian 阅读目录。" },
+  { key: "obsidianEbookDirectory", title: "电子书输出目录", description: "漫画 CBZ 和小说 TXT、EPUB 按作品保存到这里，也可选 Obsidian 阅读目录。" },
   { key: "backupDirectory", title: "游戏存档备份目录", description: "每次备份创建独立目录，保留已有备份。" },
   { key: "downloadDirectory", title: "自定义下载目录（可选）", description: "留空使用待整理目录；放在待整理目录之外的文件需要手动管理。" },
 ];
@@ -153,6 +201,25 @@ function restoreSaved(): void {
       <label v-if="!android" class="auto-rename-option"><input v-model="settings.autoRenameDownloads" type="checkbox" /><span>下载完成后自动命名</span></label>
       <p v-if="!android" class="hint">aria2 单文件完成后，按关联作品、可靠集数和原扩展名在当前目录改名；重名不覆盖。多文件请在下载中心逐项预览；qBittorrent 请在其客户端改名以保留做种。</p>
     </section>
+    <SourceBindingManager />
+    <LocalBackupPanel
+      name="显示名称"
+      description="迁移手动设置的名称。来源作品需在目标设备配置同一目录，备份只记录目录指纹和作品编号。导入时保留本机已有的选择。"
+      file-name="acgn-hub-display-names.json" :max-bytes="displayNameBackupMaxBytes"
+      :export-backup="mediaTitles.exportBackup" :preview-backup="mediaTitles.previewBackup" :import-backup="mediaTitles.importBackup"
+    />
+    <LocalBackupPanel
+      name="来源绑定" qualify-text-labels
+      description="迁移手动确认的来源作品。目标设备需配置同一目录地址，导入时保留本机已有绑定。备份包含目录地址和作品 ID。"
+      file-name="acgn-hub-confirmed-source-works.json" :max-bytes="confirmedSourceBackupMaxBytes"
+      :export-backup="confirmedWorks.exportBackup" :preview-backup="previewConfirmedWorks" :import-backup="confirmedWorks.importBackup"
+    />
+    <LocalBackupPanel
+      name="追更记录" qualify-text-labels merge-existing
+      description="恢复已检查的章节、分卷和未读状态。请先在目标设备配置同一来源并恢复作品绑定。导入时保留本机已有的已读和未读状态。"
+      file-name="acgn-hub-work-updates.json" :max-bytes="workUpdateBackupMaxBytes"
+      :export-backup="exportWorkUpdates" :preview-backup="previewWorkUpdates" :import-backup="importWorkUpdates"
+    />
     <details class="card legal-notices"><summary>关于与第三方组件声明</summary><pre>{{ licenseText }}</pre></details>
     <div class="settings-savebar"><div><p v-if="error" class="error-message" role="alert">{{ error }}</p><p v-if="saved" class="success-message" role="status">{{ saved }}</p></div><div class="task-actions"><button class="ghost-button" type="button" @click="restoreSaved">恢复已保存</button><button class="primary-button" type="submit">保存设置</button></div></div>
   </form>

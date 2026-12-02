@@ -1,4 +1,5 @@
 import type { Media } from "@/domain/media";
+import type { LocalFileFingerprint } from "./local-viewer";
 
 export type OrganizationMediaType = "anime" | "manga" | "novel" | "visual_novel";
 
@@ -27,6 +28,20 @@ export interface OrganizationResult {
   status: OrganizationResultStatus;
   sourcePath: string;
   destinationPath: string;
+  /** The native operation committed the organized output to SQLite. */
+  registered?: boolean;
+  readingFingerprint?: { before: LocalFileFingerprint; after: LocalFileFingerprint };
+  readingHandoffId?: string;
+}
+
+export type RecoveredOrganization = Pick<OrganizationResult, "sourcePath" | "destinationPath" | "readingFingerprint"> & { taskId: string };
+
+export type OrganizedReadingHandoff = RecoveredOrganization & { id: string; readingFingerprint: NonNullable<OrganizationResult["readingFingerprint"]> };
+
+export interface OrganizationRecoveryReport {
+  recovered: RecoveredOrganization[];
+  pending: number;
+  messages: string[];
 }
 
 const RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
@@ -158,7 +173,8 @@ function normalizeForComparison(value: string): string {
 }
 
 function normalizeWindowsSlashes(value: string): string {
-  const slashes = value.replace(/\//g, "\\");
+  const slashes = value.replace(/\//g, "\\")
+    .replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "");
   const collapsed = slashes.replace(/\\+/g, "\\");
   return slashes.startsWith("\\\\") ? "\\" + collapsed : collapsed;
 }

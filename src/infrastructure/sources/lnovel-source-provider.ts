@@ -7,6 +7,7 @@ import type { NovelDownloadDescriptor, NovelDownloadInput, NovelDownloadResult }
 import type { MediaType } from "@/domain/media";
 import type { ResourceItem } from "@/domain/resource";
 import { matchAuthorName } from "@/domain/author";
+import { isLNovelLinkInput, lNovelWorkIdFromInput } from "./lnovel-links";
 import { createJsonFetcher, type JsonFetcher } from "@/infrastructure/metadata/json-transport";
 import { abortableRequest } from "@/infrastructure/metadata/abortable-request";
 import { isTauriRuntime } from "@/shared/runtime";
@@ -130,13 +131,14 @@ export class LNovelSourceProvider implements SourceProvider {
     if (query.mediaType !== "novel") return { items: [], hasMore: false };
     const page = query.page ?? 1;
     if (!Number.isSafeInteger(page) || page < 1) throw new Error("LNovel 搜索页码无效");
-    const directId = novelIdFromQuery(query.keyword, this.baseUrl);
+    const directId = lNovelWorkIdFromInput(query.keyword, this.baseUrl);
     if (directId !== undefined) {
       if (page > 1) return { items: [], hasMore: false };
       const novel = await this.loadNovel(directId, query.signal);
       return { items: [{ sourceId: this.id, sourceItemId: String(directId), title: novel.name,
         ...(novel.cover ? { coverUrl: novel.cover } : {}), raw: novelSearchMetadata(novel) }], hasMore: false };
     }
+    if (isLNovelLinkInput(query.keyword)) return { items: [], hasMore: false };
     const terms = sourceSearchTerms(query.keyword, query.aliases);
     if (!terms.length) return { items: [], hasMore: false };
     let catalog: CatalogNovel[] = [];
@@ -159,7 +161,8 @@ export class LNovelSourceProvider implements SourceProvider {
     }
     const matched = catalog
       .filter((item) => item.isDeleted !== true)
-      .map((item) => ({ item, score: Math.max(sourceTitleMatch(item.name, terms, [], { allowShortCjk: true }).score, authorMatch(item.authors, terms) ? 100 : 0) }))
+      .map((item) => ({ item, score: Math.max(sourceTitleMatch(item.name, terms, [], { allowShortCjk: true, hanVariants: "all" }).score,
+        authorMatch(item.authors, terms) ? 100 : 0) }))
       .filter(({ score }) => score > 0)
       .sort((left, right) => right.score - left.score || left.item.nid - right.item.nid);
     const items = matched.slice((page - 1) * SEARCH_PAGE_SIZE, page * SEARCH_PAGE_SIZE).map(({ item }) => {
@@ -174,10 +177,10 @@ export class LNovelSourceProvider implements SourceProvider {
     return { items, hasMore: matched.length > page * SEARCH_PAGE_SIZE };
   }
 
-  async listResources(sourceItemId: string): Promise<ResourceItem[]> {
+  async listResources(sourceItemId: string, signal?: AbortSignal): Promise<ResourceItem[]> {
     const nid = Number(sourceItemId);
     if (!Number.isInteger(nid) || nid < 1) return [];
-    const novel = await this.loadNovel(nid);
+    const novel = await this.loadNovel(nid, signal);
     const result: ResourceItem[] = [];
     for (const [index, volume] of novel.volumes.entries()) {
       if (volume.nid !== nid || !Number.isSafeInteger(volume.vid) || volume.vid < 1) throw new Error("LNovel 分卷身份不匹配，请刷新来源后重试");
@@ -402,17 +405,6 @@ export class LNovelSourceProvider implements SourceProvider {
       disposeAbortSignal(timed);
     }
   }
-}
-
-function novelIdFromQuery(value: string, baseUrl: string): number | undefined {
-  const text = value.trim();
-  if (/^\d{1,9}$/.test(text) && Number(text) > 0) return Number(text);
-  try {
-    const url = new URL(text);
-    if (url.origin !== baseUrl && !/(?:^|\.)linovelib\.com$/i.test(url.hostname)) return undefined;
-    const match = url.pathname.match(/\/(?:api\/bili\/|bili\/)?novel\/(\d+)(?:\.html|\/|$)/);
-    return match && Number(match[1]) > 0 ? Number(match[1]) : undefined;
-  } catch { return undefined; }
 }
 
 function authorNames(authors: NovelDetail["authors"]): string[] {

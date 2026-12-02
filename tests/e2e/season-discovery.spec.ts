@@ -1,10 +1,7 @@
-import { mkdir } from "node:fs/promises";
 import type { Page } from "@playwright/test";
 import { test, expect, seasonAnimeTitle } from "./fixtures";
 
 test.use({ timezoneId: "Asia/Shanghai" });
-test.beforeAll(async () => { await mkdir(".work/e2e", { recursive: true }); });
-
 const seasonWall = (page: Page) =>
   page.getByRole("region", { name: /^季度新番(?:封面墙)?$/ });
 
@@ -50,7 +47,7 @@ test("season discovery defaults to the current quarter, paginates, and changes i
   await expect(selector).toHaveValue("2027-Q1");
   await expect(wall.getByRole("link", { name: seasonAnimeTitle(2027, 1), exact: true })).toBeVisible();
   expect(new URL(page.url()).hash).not.toContain("season=");
-  await page.screenshot({ path: ".work/e2e/season-selected-and-returned.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("season-selected-and-returned.png"), fullPage: true, animations: "disabled" });
 });
 
 test("following the current quarter updates to the new year on focus without reloading the app", async ({ page, mockNetwork }) => {
@@ -69,7 +66,7 @@ test("following the current quarter updates to the new year on focus without rel
   await expect(wall.getByRole("link", { name: seasonAnimeTitle(2026, 4), exact: true })).toHaveCount(0);
   expect(mockNetwork.seasonCalls.find((request) => request.key === "2027-Q1")).toMatchObject({ startDate: "2027-01-01", endDate: "2027-04-01", offset: 0 });
   await expect(page.getByRole("button", { name: "回到本季", exact: true })).toHaveCount(0);
-  await page.screenshot({ path: ".work/e2e/season-new-year-auto-follow.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("season-new-year-auto-follow.png"), fullPage: true, animations: "disabled" });
 });
 
 test("refresh failure reuses only the selected quarter cache and never presents another quarter as a fallback", async ({ page, mockNetwork }) => {
@@ -93,5 +90,5 @@ test("refresh failure reuses only the selected quarter cache and never presents 
   await expect(page.getByRole("heading", { name: "每周放送", exact: true })).toBeVisible();
   expect(mockNetwork.seasonCalls.filter((request) => request.key === "2026-Q4")).toHaveLength(3);
   expect(mockNetwork.seasonCalls.filter((request) => request.key === "2026-Q3")).toHaveLength(1);
-  await page.screenshot({ path: ".work/e2e/season-cache-quarter-boundary.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("season-cache-quarter-boundary.png"), fullPage: true, animations: "disabled" });
 });

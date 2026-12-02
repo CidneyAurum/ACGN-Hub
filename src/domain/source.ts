@@ -18,11 +18,16 @@ export interface SourceConfig {
   url: string;
   token?: string;
   enabled: boolean;
+  /** Changes when the saved connection changes, including disable and re-enable. */
+  connectionRevision?: string;
+  /** Changes when the address, adapter or credentials change, independently of enablement. */
+  endpointRevision?: string;
   createdAt: string;
   updatedAt: string;
   lastHealth?: {
     ok: boolean;
     checkedAt: string;
+    startedAt?: string;
     message?: string;
   };
 }

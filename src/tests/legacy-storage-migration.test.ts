@@ -25,9 +25,8 @@ describe("legacy storage migration on isolated SQLite", () => {
       CREATE TABLE media (id TEXT PRIMARY KEY, type TEXT NOT NULL, title TEXT NOT NULL, original_title TEXT, aliases_json TEXT, cover_url TEXT, description TEXT, release_year INTEGER, metadata_json TEXT, created_at TEXT, updated_at TEXT);
       CREATE TABLE external_ids (media_id TEXT REFERENCES media(id), provider TEXT, external_id TEXT, PRIMARY KEY(provider, external_id));
       CREATE TABLE source_configs (source_id TEXT PRIMARY KEY, enabled INTEGER, config_json TEXT, updated_at TEXT);
-      CREATE TABLE source_items (id TEXT PRIMARY KEY, source_id TEXT, source_item_id TEXT, media_id TEXT, title TEXT, raw_json TEXT, UNIQUE(source_id, source_item_id));
-      CREATE TABLE resources (id TEXT PRIMARY KEY, source_id TEXT, source_item_id TEXT, media_id TEXT REFERENCES media(id), title TEXT, protocol TEXT, target_url TEXT, metadata_json TEXT, details_json TEXT, created_at TEXT, UNIQUE(source_id, source_item_id, target_url));
-      CREATE TABLE download_tasks (id TEXT PRIMARY KEY, engine_id TEXT, engine_endpoint TEXT, engine_task_id TEXT, media_id TEXT REFERENCES media(id), resource_id TEXT REFERENCES resources(id), source_name TEXT, source_url TEXT, protocol TEXT, directory TEXT, filename TEXT, state TEXT, total_bytes INTEGER, completed_bytes INTEGER, speed_bytes_per_second INTEGER, connections INTEGER, seeders INTEGER, error_code TEXT, files_json TEXT, temp_path TEXT, final_path TEXT, error TEXT, dedupe_key TEXT UNIQUE, created_at TEXT, updated_at TEXT, diagnostics_json TEXT NOT NULL DEFAULT '{}', naming_json TEXT NOT NULL DEFAULT '{}');
+      CREATE TABLE resources (id TEXT NOT NULL, source_id TEXT, source_item_id TEXT, media_id TEXT NOT NULL DEFAULT '', title TEXT, protocol TEXT, target_url TEXT, metadata_json TEXT, details_json TEXT, created_at TEXT, PRIMARY KEY(media_id, id));
+      CREATE TABLE download_tasks (id TEXT PRIMARY KEY, engine_id TEXT, engine_endpoint TEXT, engine_task_id TEXT, media_id TEXT REFERENCES media(id), resource_id TEXT, source_name TEXT, source_url TEXT, protocol TEXT, directory TEXT, filename TEXT, state TEXT, total_bytes INTEGER, completed_bytes INTEGER, speed_bytes_per_second INTEGER, connections INTEGER, seeders INTEGER, error_code TEXT, files_json TEXT, temp_path TEXT, final_path TEXT, error TEXT, dedupe_key TEXT UNIQUE, created_at TEXT, updated_at TEXT, diagnostics_json TEXT NOT NULL DEFAULT '{}', naming_json TEXT NOT NULL DEFAULT '{}', organized_outputs_json TEXT NOT NULL DEFAULT '[]');
       CREATE TABLE local_files (id TEXT PRIMARY KEY, media_id TEXT, path TEXT UNIQUE, size_bytes INTEGER, sha256 TEXT, status TEXT, duplicate_of TEXT, created_at TEXT, scanned_at TEXT);
       CREATE TABLE game_installs (id TEXT PRIMARY KEY, path TEXT UNIQUE, title TEXT, media_id TEXT, cover_url TEXT, engine TEXT, launch_path TEXT, detected_files_json TEXT, created_at TEXT, updated_at TEXT);
       CREATE TABLE organization_history (id TEXT PRIMARY KEY, task_id TEXT, media_id TEXT, source_path TEXT, destination_path TEXT, status TEXT, error TEXT, created_at TEXT);
@@ -41,7 +40,7 @@ describe("legacy storage migration on isolated SQLite", () => {
     driver = {
       initialize: async () => undefined,
       existing: async () => ({
-        media: all("SELECT id FROM media"), externalIds: all("SELECT media_id, provider, external_id FROM external_ids"), sources: all("SELECT source_id FROM source_configs"), resources: all("SELECT id, source_id, source_item_id, target_url FROM resources"), tasks: all("SELECT id, dedupe_key FROM download_tasks"), files: all("SELECT id, path FROM local_files"), games: all("SELECT id, path FROM game_installs"), history: all("SELECT id FROM organization_history"), diagnostics: all("SELECT id FROM source_diagnostics"), plugins: all("SELECT plugin_id FROM plugin_manifests"),
+        media: all("SELECT id FROM media"), externalIds: all("SELECT media_id, provider, external_id FROM external_ids"), sources: all("SELECT source_id FROM source_configs"), resources: all("SELECT id, media_id FROM resources"), tasks: all("SELECT id, dedupe_key FROM download_tasks"), files: all("SELECT id, path FROM local_files"), games: all("SELECT id, path FROM game_installs"), history: all("SELECT id FROM organization_history"), diagnostics: all("SELECT id FROM source_diagnostics"), plugins: all("SELECT plugin_id FROM plugin_manifests"),
       } satisfies LegacyExistingRecords),
       transaction: async (statements) => {
         transactionCalls += 1;
@@ -107,6 +106,23 @@ describe("legacy storage migration on isolated SQLite", () => {
     expect((await migrator.import(preview)).totalImported).toBe(0);
     expect(all("SELECT media_id FROM external_ids")).toEqual([{ media_id: "existing" }]);
     expect(all("SELECT id FROM media")).toEqual([{ id: "existing" }]);
+  });
+
+  it("imports the same raw resource ID and URL for separate owners without replacing prior rows", async () => {
+    db.prepare("INSERT INTO resources (id, media_id, title, target_url) VALUES (?, ?, ?, ?)")
+      .run(resource.id, resource.mediaId, "本机原资源", resource.targetUrl);
+    const other = { ...resource, mediaId: "bangumi:8", title: "另一作品的资源" };
+    const unowned = { ...resource, mediaId: null, title: "未关联资源" };
+    const old = JSON.stringify([resource, other, unowned, { ...other, title: "旧备份中的重复项" }]);
+    storage.setItem(LEGACY_STORAGE_KEYS.resources, old);
+    const migrator = createLegacyStorageMigrator(storage, driver);
+    const preview = await migrator.preview();
+    expect(preview.categories.find(({ kind }) => kind === "resources")).toMatchObject({ importable: 2, conflicts: 2 });
+    expect((await migrator.import(preview)).totalImported).toBe(2);
+    expect(all("SELECT media_id, title FROM resources ORDER BY media_id")).toEqual([
+      { media_id: "", title: unowned.title }, { media_id: resource.mediaId, title: "本机原资源" }, { media_id: other.mediaId, title: other.title },
+    ]);
+    expect(storage.getItem(LEGACY_STORAGE_KEYS.resources)).toBe(old);
   });
 
   it("rechecks external-ID conflicts inside the transaction and reports actual inserted counts", async () => {
@@ -189,5 +205,18 @@ describe("legacy storage migration on isolated SQLite", () => {
     expect(all("SELECT state, files_json FROM download_tasks")).toEqual([{ state: "completed", files_json: JSON.stringify(completed.files) }]);
     expect(all("SELECT path FROM local_files")).toEqual([{ path: "D:\\Library\\existing.cbz" }]);
     for (const [key, raw] of originals) expect(storage.getItem(key)).toBe(raw);
+  });
+
+  it("imports partially organized files without changing the original download paths", async () => {
+    const files = ["D:\\Incoming\\第1卷.epub", "D:\\Incoming\\第2卷.epub"];
+    const organizedOutputs = [{ sourcePath: files[0], destinationPath: "D:\\Library\\第1卷.epub" }];
+    const raw = JSON.stringify([{ ...task, mediaId: undefined, resourceId: undefined, state: "completed", files, organizedOutputs }]);
+    storage.setItem(LEGACY_STORAGE_KEYS.tasks, raw);
+    const migrator = createLegacyStorageMigrator(storage, driver);
+    expect((await migrator.import(await migrator.preview())).totalImported).toBe(1);
+    expect(all("SELECT files_json, organized_outputs_json FROM download_tasks")).toEqual([{
+      files_json: JSON.stringify(files), organized_outputs_json: JSON.stringify(organizedOutputs),
+    }]);
+    expect(storage.getItem(LEGACY_STORAGE_KEYS.tasks)).toBe(raw);
   });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { inferLegacyPortableRoot, planPortableStorageRelocation, PORTABLE_ROOT_KEY, preparePortableProfile, relocatePortablePath, type PortableStorage } from "@/shared/portable-profile";
+import { RECENT_READING_KEY } from "@/domain/recent-reading";
 
 class MemoryStorage implements PortableStorage {
   readonly values = new Map<string, string>();
@@ -62,7 +63,15 @@ describe("portable profile relocation", () => {
     const path = oldRoot + "\\Files\\Library\\小说.txt";
     const progress = "acgn-hub.viewer-progress.v1:" + JSON.stringify([path, "text", 2048, "date"]);
     const relocatedProgress = "acgn-hub.viewer-progress.v1:" + JSON.stringify([newRoot + "\\Files\\Library\\小说.txt", "text", 2048, "date"]);
+    const replacementProgress = "acgn-hub.viewer-progress.v1:" + JSON.stringify([path, "text", 2100, "later"]);
+    const relocatedReplacement = "acgn-hub.viewer-progress.v1:" + JSON.stringify([newRoot + "\\Files\\Library\\小说.txt", "text", 2100, "later"]);
+    const bookmarks = [
+      { path, collection: "local", id: "same-id", kind: "text", sizeBytes: 2048, modifiedAt: "date", readAt: 12345, chapter: "第三章" },
+      { path, collection: "local", id: "same-id", kind: "text", sizeBytes: 2100, modifiedAt: "later", readAt: 23456, chapter: "第五章" },
+    ];
     storage.setItem(progress, "4096");
+    storage.setItem(replacementProgress, "0.32");
+    storage.setItem(RECENT_READING_KEY, JSON.stringify(bookmarks));
     storage.setItem("acgn-hub.source-configs.v1", "public source configuration remains byte-for-byte unchanged");
     const databaseCalls: string[] = [];
     await preparePortableProfile(storage, newRoot, async (previous) => { databaseCalls.push(previous); });
@@ -71,9 +80,25 @@ describe("portable profile relocation", () => {
     expect(JSON.parse(storage.getItem(tasksKey)!)[0]).toMatchObject({ id: "same-id", outputPath: newRoot + "\\Files\\Library\\小说.txt", cleanupPaths: [{ path: newRoot + "\\Files\\Library\\小说.txt", allowedRoot: newRoot + "\\Files\\Library" }], title: oldRoot + " is text, not a path", reading: { seriesId: "same-series" } });
     expect(storage.getItem(progress)).toBe("4096");
     expect(storage.getItem(relocatedProgress)).toBe("4096");
+    expect(storage.getItem(replacementProgress)).toBe("0.32");
+    expect(storage.getItem(relocatedReplacement)).toBe("0.32");
+    expect(JSON.parse(storage.getItem(RECENT_READING_KEY)!)).toEqual(bookmarks.map((record) => ({ ...record, path: newRoot + "\\Files\\Library\\小说.txt" })));
     expect(storage.getItem(PORTABLE_ROOT_KEY)).toBe(newRoot);
     expect(storage.getItem("acgn-hub.source-configs.v1")).toBe("public source configuration remains byte-for-byte unchanged");
     await preparePortableProfile(storage, newRoot, async () => { throw new Error("must not migrate twice"); });
+  });
+
+  it("relocates a task's scoped paragraph anchor without rewriting it or another task's position", () => {
+    const storage = fixture();
+    const key = (root: string, id: string) => "acgn-hub.viewer-progress.v1:" + JSON.stringify([`${root}\\Files\\Library\\小说.txt`, "text", 2048, "date", "local", id]);
+    const anchor = '{"position":0.4,"anchor":{"block":12,"offset":0.2}}';
+    storage.setItem(key(oldRoot, "one"), anchor);
+    storage.setItem(key(oldRoot, "two"), "0.1");
+    storage.setItem(key(newRoot, "two"), "0.8");
+    const changes = planPortableStorageRelocation(storage, oldRoot, newRoot);
+    expect(changes.find((item) => item.key === key(newRoot, "one"))?.next).toBe(anchor);
+    expect(changes.some((item) => item.key === key(newRoot, "two"))).toBe(false);
+    expect(storage.getItem(key(oldRoot, "one"))).toBe(anchor);
   });
 
   it("validates every affected record before touching SQLite", async () => {
@@ -83,6 +108,25 @@ describe("portable profile relocation", () => {
     expect(called).toBe(false);
     expect(storage.getItem(tasksKey)).toBe("broken");
     expect(storage.getItem(PORTABLE_ROOT_KEY)).toBeNull();
+  });
+
+  it("relocates both paths of individually organized files and preserves external paths", () => {
+    const storage = fixture();
+    const key = "acgn-hub.download-tasks.v1";
+    const source = oldRoot + "\\Files\\Incoming\\小说.epub";
+    const destination = oldRoot + "\\Files\\Library\\小说.epub";
+    const external = "F:\\Library\\另一部小说.epub";
+    storage.setItem(key, JSON.stringify([{ id: "book", organizedOutputs: [
+      { sourcePath: source, destinationPath: destination },
+      { sourcePath: "F:\\Incoming\\另一部小说.epub", destinationPath: external },
+    ] }]));
+
+    const change = planPortableStorageRelocation(storage, oldRoot, newRoot).find((entry) => entry.key === key);
+    expect(change).toBeDefined();
+    expect(JSON.parse(change!.next)[0].organizedOutputs).toEqual([
+      { sourcePath: newRoot + "\\Files\\Incoming\\小说.epub", destinationPath: newRoot + "\\Files\\Library\\小说.epub" },
+      { sourcePath: "F:\\Incoming\\另一部小说.epub", destinationPath: external },
+    ]);
   });
 
   it("rolls back Web Storage on quota failure and safely retries an already migrated database", async () => {

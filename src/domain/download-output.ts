@@ -15,7 +15,7 @@ function comparablePath(path: string): ComparablePath | undefined {
   if (!value || /[\u0000-\u001f]/.test(value)) return;
   if (value.split(/[\\/]/).some((part) => part === "." || part === "..")) return;
   // Native canonicalization may yield this DOS spelling; never accept device paths.
-  const dos = value.replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "");
+  const dos = value.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "");
   if (/^[A-Za-z]:[\\/]/.test(dos)) {
     if (/[<>:"|?*]/.test(dos.slice(2))) return;
     return { value: dos.replace(/\\/g, "/").replace(/\/+$/, "").toLocaleLowerCase(), windows: true };
@@ -42,10 +42,29 @@ function output(path: string, roots: readonly string[], mediaOnly = true): Downl
   return { path: path.trim(), allowedRoot: root.trim(), label: path.trim().split(/[\\/]/).pop()! };
 }
 
+export function downloadOutputPathKey(path: string): string | undefined {
+  return comparablePath(path)?.value;
+}
+
+export function unorganizedDownloadPaths(task: DownloadTask, paths: readonly string[] = task.files): string[] {
+  const moved = new Set(task.organizedOutputs?.map(({ sourcePath }) => downloadOutputPathKey(sourcePath)));
+  return paths.filter((path) => !moved.has(downloadOutputPathKey(path)));
+}
+
+/** A directory registered by an older task can contain files expanded in the organizer. */
+export function isUnorganizedTaskFile(task: DownloadTask, path: string): boolean {
+  return task.state === "completed" && isRegisteredTaskFile(task, path) && unorganizedDownloadPaths(task, [path]).length > 0;
+}
+
+function isRegisteredTaskFile(task: DownloadTask, path: string): boolean {
+  const key = downloadOutputPathKey(path);
+  return !!key && task.files.some((registered) => downloadOutputPathKey(registered) === key || Boolean(output(path, [registered], false)));
+}
+
 /**
  * Completed engine tasks may expose only their registered files. Once organized,
- * finalPath replaces old engine paths and must stay within an explicit setting
- * root; an arbitrary parent directory is never promoted to an allowed root.
+ * each stored move replaces its registered source. Legacy finalPath remains
+ * a single choice within an explicit setting root.
  */
 export function getCompletedDownloadOutputs(task: DownloadTask, configuredRoots: readonly string[] = []): DownloadOutput[] {
   return completedFiles(task, configuredRoots, true);
@@ -58,14 +77,19 @@ export function getCompletedDownloadFiles(task: DownloadTask, configuredRoots: r
 
 function completedFiles(task: DownloadTask, configuredRoots: readonly string[], mediaOnly: boolean): DownloadOutput[] {
   if (task.state !== "completed") return [];
-  if (task.finalPath) {
+  if (!task.organizedOutputs?.length && task.finalPath) {
     const final = output(task.finalPath, [task.directory, ...configuredRoots], mediaOnly);
     return final ? [final] : [];
   }
   const seen = new Set<string>();
-  return task.files.flatMap((path) => {
-    const item = output(path, [task.directory], mediaOnly);
-    const key = item ? comparablePath(item.path)!.value : "";
+  const current = [
+    ...unorganizedDownloadPaths(task).map((path) => ({ path, roots: [task.directory] })),
+    ...(task.organizedOutputs ?? []).filter(({ sourcePath }) => isRegisteredTaskFile(task, sourcePath))
+      .map(({ destinationPath }) => ({ path: destinationPath, roots: [task.directory, ...configuredRoots] })),
+  ];
+  return current.flatMap(({ path, roots }) => {
+    const item = output(path, roots, mediaOnly);
+    const key = item ? downloadOutputPathKey(item.path)! : "";
     if (!item || seen.has(key)) return [];
     seen.add(key);
     return [item];

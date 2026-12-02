@@ -16,6 +16,7 @@ interface StoredCandidate extends SearchCandidate {
 interface StoredSearchView {
   keyword: string;
   type: MediaType;
+  person?: string;
   candidates: SearchCandidate[];
   storedAt: number;
 }
@@ -34,16 +35,17 @@ export const useSearchSessionStore = defineStore("search-session", () => {
     persist();
   }
 
-  function rememberSearch(keyword: string, type: MediaType, candidates: SearchCandidate[]): void {
+  function rememberSearch(keyword: string, type: MediaType, candidates: SearchCandidate[], person?: string): void {
     remember(candidates);
-    searchView.value = { keyword: keyword.trim(), type, candidates: candidates.filter((item) => isCandidate(item) && item.media.type === type), storedAt: Date.now() };
+    searchView.value = { keyword: keyword.trim(), type, ...(person ? { person } : {}),
+      candidates: candidates.filter((item) => isRestorableSearchMatch(item, type)), storedAt: Date.now() };
     persistSearchView();
   }
 
-  function restoreSearch(): { keyword: string; type: MediaType; candidates: SearchCandidate[] } | undefined {
+  function restoreSearch(): Omit<StoredSearchView, "storedAt"> | undefined {
     const value = searchView.value;
     if (!value || !isFresh(value.storedAt) || !value.keyword.trim()) return undefined;
-    return { keyword: value.keyword, type: value.type, candidates: value.candidates };
+    return { keyword: value.keyword, type: value.type, candidates: value.candidates, ...(value.person ? { person: value.person } : {}) };
   }
 
   function clearSearch(): void {
@@ -124,17 +126,29 @@ function isFresh(value: unknown): value is number {
 }
 
 function isCandidate(value: unknown): value is SearchCandidate {
-  return isRecord(value) && isMedia(value.media) && typeof value.score === "number" && Number.isFinite(value.score) &&
-    typeof value.reason === "string" && ["exact", "alias", "prefix", "contains", "pinyin", "fuzzy"].includes(value.reason);
+  if (!isRecord(value) || !isMedia(value.media) || typeof value.score !== "number" || !Number.isFinite(value.score)) return false;
+  if (value.reason === "author") {
+    const { authorId, authorName } = value.media.metadata;
+    return typeof authorId === "string" && /^[1-9]\d*$/.test(authorId) && typeof authorName === "string" && Boolean(authorName.trim());
+  }
+  return typeof value.reason === "string" && ["exact", "alias", "confirmed_alias", "prefix", "contains", "pinyin", "fuzzy"].includes(value.reason);
+}
+
+function isRestorableSearchMatch(item: unknown, type: unknown): item is SearchCandidate {
+  // Source bindings may change. A hit that only depends on one is ranked again
+  // against the current source settings when the search is reopened.
+  return isCandidate(item) && item.media.type === type && item.reason !== "confirmed_alias";
 }
 
 function parseSearchView(value: unknown): StoredSearchView | undefined {
   if (!isRecord(value) || typeof value.keyword !== "string" || !value.keyword.trim() || !isMediaType(value.type) ||
-    !Array.isArray(value.candidates) || !isFresh(value.storedAt)) return undefined;
+    !Array.isArray(value.candidates) || !isFresh(value.storedAt) ||
+    (value.person !== undefined && (typeof value.person !== "string" || !/^\d+$/.test(value.person)))) return undefined;
   return {
     keyword: value.keyword,
     type: value.type,
-    candidates: value.candidates.filter((item): item is SearchCandidate => isCandidate(item) && item.media.type === value.type),
+    ...(value.person ? { person: value.person } : {}),
+    candidates: value.candidates.filter((item): item is SearchCandidate => isRestorableSearchMatch(item, value.type)),
     storedAt: value.storedAt,
   };
 }

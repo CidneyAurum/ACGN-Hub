@@ -89,4 +89,28 @@ describe("search session recovery", () => {
     vi.advanceTimersByTime(30 * 60_000 + 1);
     expect(session.find(candidate().media.id)).toBeUndefined();
   });
+
+  it("keeps metadata for opened works but rechecks binding-only hits on search restore", () => {
+    const session = useSearchSessionStore();
+    const ordinary = candidate("bangumi:234");
+    const confirmed: SearchCandidate = { ...candidate(), reason: "confirmed_alias" };
+    session.rememberSearch("來源譯名", "manga", [ordinary, confirmed]);
+    const reloaded = useSearchSessionStore(createPinia());
+    expect(reloaded.find(confirmed.media.id)).toEqual(confirmed);
+    expect(reloaded.restoreSearch()?.candidates).toEqual([ordinary]);
+  });
+
+  it("restores an author match with the selected person and ignores incomplete author matches", () => {
+    const ordinary = candidate("bangumi:234");
+    const authored: SearchCandidate = { ...candidate(), reason: "author", media: {
+      ...candidate().media, metadata: { authorId: "57", authorName: "作者名", authorRole: "原作" },
+    } };
+    const missingAuthor: SearchCandidate = { ...candidate("bangumi:345"), reason: "author" };
+    const session = useSearchSessionStore();
+    session.rememberSearch("作者名", "manga", [ordinary, authored, missingAuthor], "57");
+
+    const reloaded = useSearchSessionStore(createPinia());
+    expect(reloaded.restoreSearch()).toEqual({ keyword: "作者名", type: "manga", person: "57", candidates: [ordinary, authored] });
+    expect(reloaded.find(missingAuthor.media.id)).toBeUndefined();
+  });
 });

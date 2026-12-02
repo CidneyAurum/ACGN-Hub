@@ -42,7 +42,7 @@ export interface SourceProvider {
   search(query: SourceSearchQuery): Promise<SourceSearchResult[]>;
   /** Optional explicit page contract. Legacy sources retain their bounded search result. */
   searchPage?(query: SourceSearchQuery): Promise<SourceSearchPage>;
-  listResources(sourceItemId: string): Promise<ResourceItem[]>;
+  listResources(sourceItemId: string, signal?: AbortSignal): Promise<ResourceItem[]>;
   resolve(resourceId: string): Promise<DownloadTarget>;
   /** Optional native chapter download used by sources that return protected page images. */
   prepareMangaDownload?(resourceId: string): Promise<MangaChapterDescriptor>;

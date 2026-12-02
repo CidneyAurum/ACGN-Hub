@@ -5,6 +5,7 @@ import { RouterLink, RouterView, useRoute, useRouter } from "vue-router";
 import AppIcon from "@/components/AppIcon.vue";
 import BrandMark from "@/components/BrandMark.vue";
 import LegacyImportNotice from "@/components/LegacyImportNotice.vue";
+import { searchLinkLocation } from "@/router/search-link-location";
 import { useDownloadStore } from "@/stores/download";
 import { useRuntimeStore } from "@/stores/runtime";
 import { SETTINGS_CHANGED_EVENT } from "@/shared/settings";
@@ -28,6 +29,7 @@ const mainNav = [
   { path: "/downloads", label: "下载", icon: "download", caption: "离线收藏的每一步" },
 ];
 const toolNav = [
+  { path: "/updates", label: "追更中心", icon: "feed" },
   { path: "/sources", label: "来源管理", icon: "source" },
   { path: "/feeds", label: "RSS 订阅", icon: "feed" },
   { path: "/organizer", label: "整理文件", icon: "organizer" },
@@ -57,6 +59,11 @@ function onSettingsChanged(): void { runtime.reloadSettings(); updatePolling(); 
 function search(): void {
   const keyword = globalKeyword.value.trim();
   if (!keyword) return;
+  const location = searchLinkLocation(keyword);
+  if (location) {
+    void router.push(location);
+    return;
+  }
   const contextType = typeof route.query.type === "string" && ["anime", "manga", "novel", "visual_novel"].includes(route.query.type) ? route.query.type : undefined;
   void router.push({ path: "/search", query: { q: keyword, ...(contextType ? { type: contextType } : {}) } });
 }

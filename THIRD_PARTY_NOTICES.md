@@ -31,6 +31,52 @@ Android 版使用 Tauri / Wry 的 Android 运行层，以及 AndroidX、Material
 
 qBittorrent、Python、yt-dlp、FFmpeg / imageio-ffmpeg、jmcomic 是用户本机可选工具或包，当前仓库不包含这些程序的二进制。桥接代码调用其公开接口；各工具原有许可随各自安装包保留。NDM 仅用于架构研究，没有复制、链接或分发其项目源码、helper 或安装包；见 [NDM参考记录](docs/research/ndm-integration-assessment.md)。
 
+## Unicode Unihan 17.0.0
+
+`src/domain/han-title-variants-data.json` 来自 Unicode 17.0.0 的 `Unihan_Variants.txt`，© 2025 Unicode®, Inc. 仅提取简体和繁体对应数据。来源是 [Unihan 17.0.0 归档](https://www.unicode.org/Public/17.0.0/ucd/Unihan.zip)，SHA-256 为 `F7A48B2B545ACFAA77B2D607AE28747404CE02BAEFEE16396C5D2D7A8EF34B5E`。使用 `python scripts/generate-han-title-variants.py Unihan.zip` 可重生成，运行时从本地读取。以下保留[许可原文](https://www.unicode.org/license.txt)。
+
+````text
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+````
+
 ## 作品数据与参考素材
 
 Bangumi、VNDB、MangaDex、KUN Galgame、LNovel、真红小站、ShionLib、Wenku8 社区 EPUB 目录及 itch.io 作者免费发布页等仅通过公开接口或网页访问资料，不把服务端实现复制为本项目代码。Wenku8 目录的来源项目为 [mojimoon/wenku8](https://github.com/mojimoon/wenku8)；itch.io 精选文件由各作品作者在官网发布，免费本体与付费附件分开处理。作品封面、简介、翻译和站点内容属于各自权利人，不是 ACGN Hub 自有资产。接口接入及 TXT / EPUB 下载均不改变作者与平台的内容归属。

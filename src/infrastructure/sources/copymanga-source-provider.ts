@@ -7,7 +7,7 @@ import type { MediaType } from "@/domain/media";
 import type { ResourceItem } from "@/domain/resource";
 import { createJsonFetcher, type JsonFetcher } from "@/infrastructure/metadata/json-transport";
 import { parseDownloadTarget } from "@/shared/validation";
-import { sourceSearchTerms, sourceTitleMatch } from "./source-matching";
+import { sourceCatalogueTitleSearch } from "./source-matching";
 
 const comicSchema = z.object({
   name: z.string().min(1),
@@ -109,23 +109,24 @@ export class CopyMangaSourceProvider implements SourceProvider {
 
   async search(query: SourceSearchQuery): Promise<SourceSearchResult[]> {
     if (query.mediaType !== "manga") return [];
-    const terms = sourceSearchTerms(query.keyword, query.aliases, 3);
+    const { terms, fallbackTerm, match } = sourceCatalogueTitleSearch(query.keyword, query.aliases);
     const comics = new Map<string, Comic>();
     let succeeded = false;
     let failure: unknown;
     for (const term of terms) {
+      if (term === fallbackTerm && !succeeded) break;
       let items: Comic[];
       try { items = await this.searchComics(term, query.signal); succeeded = true; } catch (cause) { throwIfAborted(query.signal); failure = cause; continue; }
       for (const comic of items) {
-        if (sourceTitleMatch(comic.name, terms, [comic.alias]).score <= 0) continue;
+        if (match(comic.name, [comic.alias]).score <= 0) continue;
         comics.set(comic.path_word, comic);
       }
-      if ([...comics.values()].some((comic) => sourceTitleMatch(comic.name, terms, [comic.alias]).score >= 100)) break;
+      if ([...comics.values()].some((comic) => match(comic.name, [comic.alias]).score >= 100)) break;
     }
     if (!succeeded && failure) throw failure;
     this.comics.clear();
     this.chapters.clear();
-    return [...comics.values()].sort((left, right) => sourceTitleMatch(right.name, terms, [right.alias]).score - sourceTitleMatch(left.name, terms, [left.alias]).score).slice(0, 24).map((comic) => {
+    return [...comics.values()].sort((left, right) => match(right.name, [right.alias]).score - match(left.name, [left.alias]).score).slice(0, 24).map((comic) => {
       this.comics.set(comic.path_word, comic);
       return {
         sourceId: this.id,
@@ -138,15 +139,15 @@ export class CopyMangaSourceProvider implements SourceProvider {
     });
   }
 
-  async listResources(sourceItemId: string): Promise<ResourceItem[]> {
-    const groups = await this.loadGroups(sourceItemId);
+  async listResources(sourceItemId: string, signal?: AbortSignal): Promise<ResourceItem[]> {
+    const groups = await this.loadGroups(sourceItemId, signal);
     const comic = this.comics.get(sourceItemId) ?? { name: sourceItemId, path_word: sourceItemId, alias: "", cover: undefined, author: [] };
     const result: ResourceItem[] = [];
     for (const groupWord of groups) {
-      const chapters = await this.loadChapters(sourceItemId, groupWord);
+      const chapters = await this.loadChapters(sourceItemId, groupWord, signal);
       const latestChapter = latestNumberedChapter(chapters);
       for (const chapter of chapters) {
-      const detailUrl = this.chapterDetailUrl(sourceItemId, chapter.uuid);
+        const detailUrl = this.chapterDetailUrl(sourceItemId, chapter.uuid);
         const resource: ResourceItem = {
           id: `${this.id}:${sourceItemId}:${groupWord}:${chapter.uuid}`,
           sourceId: this.id,
@@ -257,30 +258,31 @@ export class CopyMangaSourceProvider implements SourceProvider {
     throw new Error(lastMessage);
   }
 
-  private async loadGroups(pathWord: string): Promise<string[]> {
+  private async loadGroups(pathWord: string, signal?: AbortSignal): Promise<string[]> {
     for (const origin of this.apiOrigins) {
       try {
-      const parsed = comicDetailResponseSchema.safeParse(await this.fetchJson(`${origin}/api/v3/comic2/${encodeURIComponent(pathWord)}?platform=3&_update=true`));
-      const comic = parsed.success ? parsed.data.results?.comic : undefined;
-      if (comic) this.comics.set(pathWord, comic);
-      const groups = parsed.success ? parsed.data.results?.groups : undefined;
-      const values = groups ? Object.values(groups).map((group) => group.path_word).filter(Boolean) : [];
-      if (values.length) return [...new Set(values)];
+        const parsed = comicDetailResponseSchema.safeParse(await this.fetchJson(`${origin}/api/v3/comic2/${encodeURIComponent(pathWord)}?platform=3&_update=true`, signal));
+        const comic = parsed.success ? parsed.data.results?.comic : undefined;
+        if (comic) this.comics.set(pathWord, comic);
+        const groups = parsed.success ? parsed.data.results?.groups : undefined;
+        const values = groups ? Object.values(groups).map((group) => group.path_word).filter(Boolean) : [];
+        if (values.length) return [...new Set(values)];
       } catch {
+        throwIfAborted(signal);
         // Try the next public API node.
       }
     }
     return ["default"];
   }
 
-  private async loadChapters(pathWord: string, groupWord: string): Promise<Chapter[]> {
-    let lastError = "";
+  private async loadChapters(pathWord: string, groupWord: string, signal?: AbortSignal): Promise<Chapter[]> {
+    let lastError: Error | undefined;
     for (const origin of this.apiOrigins) {
       try {
         const all: Chapter[] = [];
         for (let offset = 0; offset <= 2_000; offset += 100) {
           const url = `${origin}/api/v3/comic/${encodeURIComponent(pathWord)}/group/${encodeURIComponent(groupWord)}/chapters?limit=100&offset=${offset}&platform=3&_update=true`;
-          const parsed = chapterListResponseSchema.safeParse(await this.fetchJson(url));
+          const parsed = chapterListResponseSchema.safeParse(await this.fetchJson(url, signal));
           if (!parsed.success || parsed.data.code !== 200) throw new Error("拷贝漫画章节列表响应无效");
           const page = parsed.data.results?.list ?? [];
           all.push(...page);
@@ -290,10 +292,12 @@ export class CopyMangaSourceProvider implements SourceProvider {
         return [...new Map(all.map((chapter) => [chapter.uuid, chapter])).values()]
           .sort((left, right) => (left.index ?? 0) - (right.index ?? 0));
       } catch (cause) {
-        lastError = cause instanceof Error ? cause.message : lastError;
+        throwIfAborted(signal);
+        if (cause instanceof Error && cause.message) lastError = cause;
+        else if (typeof cause === "string" && cause.trim()) lastError = new Error(cause);
       }
     }
-    if (lastError) throw new Error(lastError);
+    if (lastError) throw lastError;
     return [];
   }
 

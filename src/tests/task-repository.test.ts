@@ -71,4 +71,18 @@ describe("LocalStorageTaskRepository", () => {
     await repository.initialize();
     await expect(repository.list()).resolves.toEqual(oldTasks);
   });
+
+  it("reopens organized mappings and rejects incomplete replacement records", async () => {
+    vi.stubGlobal("localStorage", new MemoryStorage());
+    const repository = new LocalStorageTaskRepository();
+    await repository.initialize();
+    const organized = { ...task, organizedOutputs: [{ sourcePath: task.files[0], destinationPath: "C:\\Library\\file.zip" }] };
+    await repository.insert(organized);
+    const reopened = new LocalStorageTaskRepository();
+    await reopened.initialize();
+    await expect(reopened.findById(task.id)).resolves.toEqual(organized);
+    await expect(reopened.update({ ...organized, organizedOutputs: [{ sourcePath: task.files[0], destinationPath: " " }] }))
+      .rejects.toThrow("记录无效");
+    await expect(reopened.findById(task.id)).resolves.toEqual(organized);
+  });
 });

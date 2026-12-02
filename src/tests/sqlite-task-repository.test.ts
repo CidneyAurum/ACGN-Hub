@@ -144,8 +144,36 @@ describe("SqliteTaskRepository with an isolated SQLite database", () => {
     const restored = (await repository.list())[0];
     expect(restored).toMatchObject({ id: "legacy", engineId: "qbittorrent", protocol: "torrent", state: "paused", files: [] });
     expect(restored.engineEndpoint).toBeUndefined();
+    expect(restored.organizedOutputs).toBeUndefined();
+    expect(state.db!.prepare("SELECT organized_outputs_json FROM download_tasks WHERE id = ?").get("legacy"))
+      .toMatchObject({ organized_outputs_json: "[]" });
     await repository.update({ ...restored, engineEndpoint: "http://127.0.0.1:8080" });
     expect(state.db!.prepare("SELECT engine_endpoint FROM download_tasks WHERE id = ?").get("legacy")).toMatchObject({ engine_endpoint: "http://127.0.0.1:8080" });
+  });
+
+  it("persists per-file organization alongside original paths and preserves invalid stored data", async () => {
+    const repository = new SqliteTaskRepository();
+    await repository.initialize();
+    const files = ["D:\\Incoming\\one.epub", "D:\\Incoming\\two.epub"];
+    const first = { sourcePath: files[0], destinationPath: "D:\\Library\\one.epub" };
+    const second = { sourcePath: files[1], destinationPath: "D:\\Library\\two.epub" };
+    const partial: DownloadTask = { ...task, state: "completed", files, organizedOutputs: [first] };
+    await repository.insert(partial);
+    await expect(repository.findById(task.id)).resolves.toEqual(partial);
+
+    const complete = { ...partial, organizedOutputs: [first, second] };
+    await repository.update(complete);
+    const reopened = new SqliteTaskRepository();
+    await reopened.initialize();
+    await expect(reopened.list()).resolves.toEqual([complete]);
+    await expect(reopened.update({ ...complete, organizedOutputs: [{ ...first, destinationPath: "" }] })).rejects.toThrow("记录无效");
+    await expect(reopened.findById(task.id)).resolves.toEqual(complete);
+
+    const malformed = '[{"sourcePath":"missing destination"}]';
+    state.db!.prepare("UPDATE download_tasks SET organized_outputs_json = ? WHERE id = ?").run(malformed, task.id);
+    await expect(reopened.list()).rejects.toThrow("整理记录无效");
+    expect(state.db!.prepare("SELECT organized_outputs_json FROM download_tasks WHERE id = ?").get(task.id))
+      .toMatchObject({ organized_outputs_json: malformed });
   });
 
   it("rejects invalid optional fields before writing and leaves damaged stored JSON intact", async () => {

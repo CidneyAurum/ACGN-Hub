@@ -43,7 +43,7 @@ export interface LegacyExistingRecords {
   media: Array<{ id: string }>;
   externalIds: Array<{ media_id: string; provider: string; external_id: string }>;
   sources: Array<{ source_id: string }>;
-  resources: Array<{ id: string; source_id: string; source_item_id: string; target_url: string }>;
+  resources: Array<{ id: string; media_id: string }>;
   tasks: Array<{ id: string; dedupe_key: string }>;
   files: Array<{ id: string; path: string }>;
   games: Array<{ id: string; path: string }>;
@@ -62,9 +62,9 @@ interface ImportPlan { preview: LegacyImportPreview; statements: PlannedStatemen
 const text = z.string().min(1);
 const optionalText = z.string().optional();
 const finiteNumber = z.number().finite().nonnegative();
-const health = z.object({ ok: z.boolean(), checkedAt: text, message: optionalText });
+const health = z.object({ ok: z.boolean(), checkedAt: text, startedAt: optionalText, message: optionalText });
 const sourceSchema = z.object({ id: text, type: z.enum([...SOURCE_CONFIG_TYPES, "nyaa", "anime_garden"]), name: text, url: text, enabled: z.boolean(), createdAt: text, updatedAt: text, token: optionalText, lastHealth: health.optional() }).passthrough();
-const resourceSchema = z.object({ id: text, sourceId: text, sourceItemId: text, title: text, protocol: z.enum(["http", "magnet", "torrent"]), targetUrl: text, createdAt: text, metadata: z.record(z.string(), z.unknown()), mediaId: optionalText, episode: finiteNumber.optional(), chapter: finiteNumber.optional(), volume: finiteNumber.optional(), sizeBytes: finiteNumber.optional(), language: optionalText, resolution: optionalText, format: optionalText, publishedAt: optionalText }).passthrough();
+const resourceSchema = z.object({ id: text, sourceId: text, sourceItemId: text, title: text, protocol: z.enum(["http", "magnet", "torrent"]), targetUrl: text, createdAt: text, metadata: z.record(z.string(), z.unknown()), mediaId: z.string().nullish(), episode: finiteNumber.optional(), chapter: finiteNumber.optional(), volume: finiteNumber.optional(), sizeBytes: finiteNumber.optional(), language: optionalText, resolution: optionalText, format: optionalText, publishedAt: optionalText }).passthrough();
 const fileSchema = z.object({ id: text, path: text, sizeBytes: finiteNumber, status: z.enum(["present", "missing", "duplicate"]).optional(), scannedAt: text, mediaId: optionalText, sha256: optionalText, duplicateOf: optionalText }).passthrough();
 const gameSchema = z.object({ id: text, path: text, title: text, engine: z.enum(["renpy", "kirikiri", "unity", "unknown"]), detectedFiles: z.array(z.string()), createdAt: text, updatedAt: text, mediaId: optionalText, coverUrl: optionalText, launchPath: optionalText }).passthrough();
 const historySchema = z.object({ id: text, taskId: text, mediaId: text, sourcePath: text, destinationPath: text, status: z.enum(["moved", "already_present", "failed"]), createdAt: text, error: optionalText }).passthrough();
@@ -112,12 +112,11 @@ function planImport(storage: LegacyStorage, existing: LegacyExistingRecords): Im
   const externalOwners = new Map(existing.externalIds.map((row) => [JSON.stringify([row.provider, row.external_id]), row.media_id]));
   const ids: Record<LegacyKind, Set<string>> = {
     media: new Set(existing.media.map((row) => row.id)), sources: new Set(existing.sources.map((row) => row.source_id)),
-    resources: new Set(existing.resources.map((row) => row.id)), tasks: new Set(existing.tasks.map((row) => row.id)),
+    resources: new Set(existing.resources.map((row) => JSON.stringify([row.media_id, row.id]))), tasks: new Set(existing.tasks.map((row) => row.id)),
     files: new Set(existing.files.map((row) => row.id)), games: new Set(existing.games.map((row) => row.id)),
     history: new Set(existing.history.map((row) => row.id)), diagnostics: new Set(existing.diagnostics.map((row) => row.id)), plugins: new Set(existing.plugins.map((row) => row.plugin_id)),
   };
   const uniqueKeys = {
-    resources: new Set(existing.resources.map((row) => JSON.stringify([row.source_id, row.source_item_id, row.target_url]))),
     tasks: new Set(existing.tasks.map((row) => row.dedupe_key)),
     files: new Set(existing.files.map((row) => row.path.toLowerCase())), games: new Set(existing.games.map((row) => row.path.toLowerCase())),
   };
@@ -150,19 +149,19 @@ function planImport(storage: LegacyStorage, existing: LegacyExistingRecords): Im
       category.valid += 1;
       const row = value;
       const id = kind === "plugins" ? String((row.manifest as RecordValue).id) : String(row.id);
-      let conflict = ids[kind].has(id);
+      const key = kind === "resources" ? JSON.stringify([row.mediaId ?? "", id]) : id;
+      let conflict = ids[kind].has(key);
       let secondary: string | undefined;
       if (kind === "media") {
         for (const external of row.externalIds as Array<{ provider: string; value: string }>) {
           const owner = externalOwners.get(JSON.stringify([external.provider, external.value]));
           if (owner !== undefined && owner !== id) conflict = true;
         }
-      } else if (kind === "resources") secondary = JSON.stringify([row.sourceId, row.sourceItemId, row.targetUrl]);
-      else if (kind === "tasks") secondary = String(row.dedupeKey);
+      } else if (kind === "tasks") secondary = String(row.dedupeKey);
       else if (kind === "files" || kind === "games") secondary = String(row.path).toLowerCase();
       if (secondary !== undefined && uniqueKeys[kind as keyof typeof uniqueKeys].has(secondary)) conflict = true;
       if (conflict) { category.conflicts += 1; continue; }
-      ids[kind].add(id);
+      ids[kind].add(key);
       if (secondary !== undefined) uniqueKeys[kind as keyof typeof uniqueKeys].add(secondary);
       category.importable += 1;
 
@@ -179,13 +178,12 @@ function planImport(storage: LegacyStorage, existing: LegacyExistingRecords): Im
       } else if (kind === "sources") {
         insert(kind, "source_configs", ["source_id", "enabled", "config_json", "updated_at"], [id, row.enabled ? 1 : 0, JSON.stringify(row), row.updatedAt]);
       } else if (kind === "resources") {
-        insert(kind, "source_items", ["id", "source_id", "source_item_id", "media_id", "title", "raw_json"], [`${row.sourceId}:${row.sourceItemId}`, row.sourceId, row.sourceItemId, row.mediaId ?? null, row.title, JSON.stringify(row.metadata)], false);
         const details = Object.fromEntries(["episode", "chapter", "volume", "language", "resolution", "format", "sizeBytes", "publishedAt"].filter((key) => row[key] !== undefined).map((key) => [key, row[key]]));
-        insert(kind, "resources", ["id", "source_id", "source_item_id", "media_id", "title", "protocol", "target_url", "metadata_json", "details_json", "created_at"], [id, row.sourceId, row.sourceItemId, row.mediaId ?? null, row.title, row.protocol, row.targetUrl, JSON.stringify(row.metadata), JSON.stringify(details), row.createdAt]);
+        insert(kind, "resources", ["id", "source_id", "source_item_id", "media_id", "title", "protocol", "target_url", "metadata_json", "details_json", "created_at"], [id, row.sourceId, row.sourceItemId, row.mediaId ?? "", row.title, row.protocol, row.targetUrl, JSON.stringify(row.metadata), JSON.stringify(details), row.createdAt]);
       } else if (kind === "tasks") {
         const active = ["queued", "downloading", "paused"].includes(String(row.state));
         if (active) pausedTasks += 1;
-        insert(kind, "download_tasks", ["id", "engine_id", "engine_endpoint", "engine_task_id", "media_id", "resource_id", "source_name", "source_url", "protocol", "directory", "filename", "state", "total_bytes", "completed_bytes", "speed_bytes_per_second", "connections", "seeders", "error_code", "files_json", "temp_path", "final_path", "error", "dedupe_key", "created_at", "updated_at", "diagnostics_json", "naming_json"], [id, row.engineId, row.engineEndpoint ?? null, active ? null : row.engineTaskId ?? null, row.mediaId ?? null, row.resourceId ?? null, row.sourceName ?? null, row.sourceUrl, row.protocol, row.directory, row.filename ?? null, active ? "paused" : row.state, row.totalBytes, row.completedBytes, active ? 0 : row.speedBytesPerSecond, row.connections ?? null, row.seeders ?? null, active ? "LEGACY_IMPORTED_PAUSED" : row.errorCode ?? null, JSON.stringify(row.files), row.tempPath ?? null, row.finalPath ?? null, active ? "旧版任务已导入，请确认目录和引擎后继续" : row.error ?? null, row.dedupeKey, row.createdAt, active ? now : row.updatedAt, serializeDownloadDiagnostics(row as unknown as DownloadTask), JSON.stringify(row.naming ?? {})], true, active);
+        insert(kind, "download_tasks", ["id", "engine_id", "engine_endpoint", "engine_task_id", "media_id", "resource_id", "source_name", "source_url", "protocol", "directory", "filename", "state", "total_bytes", "completed_bytes", "speed_bytes_per_second", "connections", "seeders", "error_code", "files_json", "temp_path", "final_path", "error", "dedupe_key", "created_at", "updated_at", "diagnostics_json", "naming_json", "organized_outputs_json"], [id, row.engineId, row.engineEndpoint ?? null, active ? null : row.engineTaskId ?? null, row.mediaId ?? null, row.resourceId ?? null, row.sourceName ?? null, row.sourceUrl, row.protocol, row.directory, row.filename ?? null, active ? "paused" : row.state, row.totalBytes, row.completedBytes, active ? 0 : row.speedBytesPerSecond, row.connections ?? null, row.seeders ?? null, active ? "LEGACY_IMPORTED_PAUSED" : row.errorCode ?? null, JSON.stringify(row.files), row.tempPath ?? null, row.finalPath ?? null, active ? "旧版任务已导入，请确认目录和引擎后继续" : row.error ?? null, row.dedupeKey, row.createdAt, active ? now : row.updatedAt, serializeDownloadDiagnostics(row as unknown as DownloadTask), JSON.stringify(row.naming ?? {}), JSON.stringify(row.organizedOutputs ?? [])], true, active);
       } else if (kind === "files") {
         insert(kind, "local_files", ["id", "media_id", "path", "size_bytes", "sha256", "status", "duplicate_of", "created_at", "scanned_at"], [id, row.mediaId ?? null, row.path, row.sizeBytes, row.sha256 ?? null, row.status ?? "present", row.duplicateOf ?? null, row.scannedAt, row.scannedAt]);
       } else if (kind === "games") {
@@ -242,7 +240,7 @@ const nativeDriver: LegacyMigrationDriver = {
     const db = await loadDatabase();
     const [media, externalIds, sources, resources, tasks, files, games, history, diagnostics, plugins] = await Promise.all([
       db.select<LegacyExistingRecords["media"]>("SELECT id FROM media"), db.select<LegacyExistingRecords["externalIds"]>("SELECT media_id, provider, external_id FROM external_ids"),
-      db.select<LegacyExistingRecords["sources"]>("SELECT source_id FROM source_configs"), db.select<LegacyExistingRecords["resources"]>("SELECT id, source_id, source_item_id, target_url FROM resources"),
+      db.select<LegacyExistingRecords["sources"]>("SELECT source_id FROM source_configs"), db.select<LegacyExistingRecords["resources"]>("SELECT id, media_id FROM resources"),
       db.select<LegacyExistingRecords["tasks"]>("SELECT id, dedupe_key FROM download_tasks"), db.select<LegacyExistingRecords["files"]>("SELECT id, path FROM local_files"),
       db.select<LegacyExistingRecords["games"]>("SELECT id, path FROM game_installs"), db.select<LegacyExistingRecords["history"]>("SELECT id FROM organization_history"),
       db.select<LegacyExistingRecords["diagnostics"]>("SELECT id FROM source_diagnostics"), db.select<LegacyExistingRecords["plugins"]>("SELECT plugin_id FROM plugin_manifests"),

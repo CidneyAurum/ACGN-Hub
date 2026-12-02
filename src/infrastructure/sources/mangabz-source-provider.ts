@@ -10,7 +10,7 @@ import type { ResourceItem } from "@/domain/resource";
 import { createTextFetcher } from "@/infrastructure/feeds/text-transport";
 import { MinIntervalLimiter } from "@/infrastructure/metadata/rate-limiter";
 import { parseDownloadTarget } from "@/shared/validation";
-import { sourceSearchTerms, sourceTitleMatch } from "./source-matching";
+import { sourceCatalogueTitleSearch } from "./source-matching";
 
 interface Options { fetcher?: TextFetcher; timeoutMs?: number; minIntervalMs?: number }
 interface HtmlNode { tag: string; attributes: Record<string, string>; children: HtmlNode[]; text: string }
@@ -56,12 +56,13 @@ export class MangabzSourceProvider implements SourceProvider {
 
   async search(query: SourceSearchQuery): Promise<SourceSearchResult[]> {
     if (query.mediaType !== "manga") return [];
-    const terms = sourceSearchTerms(query.keyword, query.aliases, 3);
+    const { terms, fallbackTerm, match } = sourceCatalogueTitleSearch(query.keyword, query.aliases);
     if (!terms.length) return [];
     const matches = new Map<string, Manga>();
     let succeeded = false;
     let failure: unknown;
     for (const term of terms) {
+      if (term === fallbackTerm && !succeeded) break;
       try {
         const url = new URL("/search", ORIGIN);
         url.searchParams.set("title", term);
@@ -74,7 +75,7 @@ export class MangabzSourceProvider implements SourceProvider {
           const link = find(heading ?? item, (node) => node.tag === "a" && Boolean(node.attributes.href));
           const id = mangaId(link?.attributes.href);
           const title = heading ? content(heading).trim() : "";
-          if (!id || !title || sourceTitleMatch(title, terms).score <= 0) continue;
+          if (!id || !title || match(title).score <= 0) continue;
           const image = find(item, (node) => node.tag === "img");
           const cover = image?.attributes["data-src"] || image?.attributes.src;
           const chapter = find(item, (node) => hasClass(node, "chapter"));
@@ -86,19 +87,19 @@ export class MangabzSourceProvider implements SourceProvider {
           this.mangas.set(id, manga);
         }
       } catch (cause) { throwIfAborted(query.signal); failure = cause; }
-      if ([...matches.values()].some((item) => sourceTitleMatch(item.title, terms).score >= 100)) break;
+      if ([...matches.values()].some((item) => match(item.title).score >= 100)) break;
     }
     if (!succeeded && failure) throw failure;
     return [...matches.values()]
-      .sort((a, b) => sourceTitleMatch(b.title, terms).score - sourceTitleMatch(a.title, terms).score)
+      .sort((a, b) => match(b.title).score - match(a.title).score)
       .slice(0, 12).map((item) => ({ sourceId: this.id, sourceItemId: item.id, title: item.title,
         ...(item.coverUrl ? { coverUrl: item.coverUrl } : {}), raw: { provider: "MangaBZ", language: "zh", authors: item.authors ?? [],
           editionLabel: item.editionLabel, ...(item.latestChapter ? { latestChapter: item.latestChapter } : {}), ...(item.status ? { status: item.status } : {}) } }));
   }
 
-  async listResources(sourceItemId: string): Promise<ResourceItem[]> {
+  async listResources(sourceItemId: string, signal?: AbortSignal): Promise<ResourceItem[]> {
     requireId(sourceItemId);
-    const document = parseHtml(await this.request(`${ORIGIN}/${sourceItemId}bz/`));
+    const document = parseHtml(await this.request(`${ORIGIN}/${sourceItemId}bz/`, undefined, signal));
     const heading = find(document, (node) => hasClass(node, "detail-info-title"));
     const title = heading?.text.trim() || (heading ? content(heading).trim() : "") || this.mangas.get(sourceItemId)?.title;
     if (!title) throw new Error("MangaBZ 作品详情格式已变化，请在原站确认作品");

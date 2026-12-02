@@ -153,4 +153,84 @@ describe("source configuration upgrades", () => {
     expect(repository.remove).toHaveBeenCalledWith("stale:weeb");
     expect(repository.upsert).not.toHaveBeenCalled();
   });
+
+  it("revises the persisted connection on each real change without treating a name or health update as a new connection", async () => {
+    localStorage.setItem("acgn-hub.resource-source-migration.v18", "1");
+    const store = useSourceConfigStore();
+    const secondWindow = useSourceConfigStore(createPinia());
+    await Promise.all([store.initialize(), secondWindow.initialize()]);
+    const current = () => rows.find(({ id }) => id === config.id)!;
+
+    await store.patch(config, { name: "本次改名" });
+    expect(current().connectionRevision).toBeUndefined(); // Existing configurations require no migration write.
+    const revisions: string[] = [];
+    for (const change of [
+      { enabled: true },
+      { enabled: false },
+      { url: "https://configured.example/other" },
+      { url: config.url },
+      { token: "new-token" },
+      { token: config.token },
+      { type: "mangadex" as const },
+      { type: config.type },
+    ]) {
+      await store.patch(current(), change);
+      expect(current().connectionRevision).toEqual(expect.any(String));
+      revisions.push(current().connectionRevision!);
+    }
+    expect(new Set(revisions).size).toBe(revisions.length);
+
+    const staleConnectionRevision = secondWindow.configs[0]?.connectionRevision;
+    expect(staleConnectionRevision).toBeUndefined();
+    await secondWindow.patch(current(), { token: " test-value " });
+    await secondWindow.recordHealth(current(), { ok: true, checkedAt: config.createdAt });
+    expect(current().connectionRevision).toBe(revisions.at(-1));
+    expect(current().token).toBe(config.token);
+
+    await store.remove(config.id);
+    await secondWindow.save(config);
+    expect(current().connectionRevision).toEqual(expect.any(String));
+    expect(revisions).not.toContain(current().connectionRevision);
+  });
+
+  it("merges unrelated fields but rejects edits to an address changed by another window", async () => {
+    localStorage.setItem("acgn-hub.resource-source-migration.v18", "1");
+    const first = useSourceConfigStore();
+    const second = useSourceConfigStore(createPinia());
+    await Promise.all([first.initialize(), second.initialize()]);
+    const original = first.configs[0];
+    const changed = await second.patch(original, { url: "https://configured.example/new", enabled: true });
+    await expect(first.patch(original, { url: "https://configured.example/stale" })).rejects.toThrow("来源配置已更改");
+    await expect(first.patch(original, { token: "wrong-endpoint-token" })).rejects.toThrow("来源配置已更改");
+    await expect(first.patch(original, { name: "并发改名" })).resolves.toMatchObject({
+      url: changed.url, enabled: true, name: "并发改名", connectionRevision: changed.connectionRevision, endpointRevision: changed.endpointRevision,
+    });
+    await expect(first.remove(original.id, original)).rejects.toThrow("来源配置已更改");
+    await expect(first.save(original)).rejects.toThrow("已经配置");
+    expect(rows[0]).toMatchObject({ url: changed.url, enabled: true, name: "并发改名", token: original.token });
+  });
+
+  it("rejects a late probe after an address round-trip or removal while preserving fresh edits", async () => {
+    localStorage.setItem("acgn-hub.resource-source-migration.v18", "1");
+    const first = useSourceConfigStore();
+    const second = useSourceConfigStore(createPinia());
+    await Promise.all([first.initialize(), second.initialize()]);
+    const original = first.configs[0];
+    const result = { ok: true, checkedAt: "2026-12-02T08:00:10Z" };
+    const moved = await second.patch(original, { url: "https://configured.example/new" });
+    const restored = await second.patch(moved, { url: original.url });
+    expect(restored.endpointRevision).not.toBe(original.endpointRevision);
+    await expect(first.recordHealth(original, result)).resolves.toBe(false);
+
+    const renamed = await second.patch(restored, { enabled: true, name: "新来源名称" });
+    expect(renamed.endpointRevision).toBe(restored.endpointRevision);
+    await expect(first.recordHealth(restored, result, "2026-12-02T08:00:09Z")).resolves.toBe(true);
+    await expect(first.recordHealth(restored, { ok: false, checkedAt: "2026-12-02T08:00:12Z" }, "2026-12-02T08:00:08Z")).resolves.toBe(false);
+    expect(rows[0]).toMatchObject({ ...renamed, lastHealth: { ...result, startedAt: "2026-12-02T08:00:09Z" } });
+
+    await second.remove(original.id);
+    await expect(first.recordHealth(restored, result)).resolves.toBe(false);
+    await expect(first.patch(restored, { enabled: false })).rejects.toThrow("来源配置已更改");
+    expect(rows).toEqual([]);
+  });
 });

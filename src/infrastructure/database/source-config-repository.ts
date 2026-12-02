@@ -3,6 +3,7 @@ import type Database from "@tauri-apps/plugin-sql";
 import { loadDatabase, initializeRepository } from "@/infrastructure/database/repository-runtime";
 import type { SourceConfigRepository } from "@/application/source-config-ports";
 import { isSourceConfigType, isRetiredSourceType, type RetiredSourceConfigType, type SourceConfig } from "@/domain/source";
+import { repositoryStorageKeys } from "@/shared/repository-changes";
 
 interface RetiredSourceRecord {
   id: string;
@@ -52,7 +53,9 @@ export class SqliteSourceConfigRepository implements SourceConfigRepository {
        VALUES (?, ?, ?, ?)
        ON CONFLICT(source_id) DO UPDATE SET
         enabled = excluded.enabled, config_json = excluded.config_json, updated_at = excluded.updated_at`,
-      [config.id, config.enabled ? 1 : 0, JSON.stringify({ type: config.type, name: config.name, url: config.url, token: config.token, createdAt: config.createdAt, lastHealth: config.lastHealth }), config.updatedAt],
+      [config.id, config.enabled ? 1 : 0, JSON.stringify({ type: config.type, name: config.name, url: config.url, token: config.token,
+        connectionRevision: config.connectionRevision, endpointRevision: config.endpointRevision,
+        createdAt: config.createdAt, lastHealth: config.lastHealth }), config.updatedAt],
     );
   }
 
@@ -71,7 +74,7 @@ export interface SourceConfigStorageLike {
   setItem(key: string, value: string): void;
 }
 
-const SOURCE_CONFIG_KEY = "acgn-hub.source-configs.v1";
+const SOURCE_CONFIG_KEY = repositoryStorageKeys.sources;
 
 export class LocalStorageSourceConfigRepository implements SourceConfigRepository {
   constructor(private readonly storage: SourceConfigStorageLike = window.localStorage) {}
@@ -105,6 +108,8 @@ function fromRow(row: SourceConfigRow): SourceConfig[] {
     if (value && isRetiredSourceType(value.type)) return [retiredConfig(row.source_id, value.type, value, row.enabled === 1, row.updated_at)];
     if (!value || !isSourceType(value.type) || typeof value.name !== "string" || typeof value.url !== "string") throw new Error("来源配置字段无效");
     if ((value.token !== undefined && typeof value.token !== "string") ||
+        (value.connectionRevision !== undefined && !isConnectionRevision(value.connectionRevision)) ||
+        (value.endpointRevision !== undefined && !isConnectionRevision(value.endpointRevision)) ||
         (value.createdAt !== undefined && typeof value.createdAt !== "string") ||
         (value.lastHealth !== undefined && !isHealth(value.lastHealth))) throw new Error("来源配置包含无效的可选字段");
     return [{
@@ -114,6 +119,8 @@ function fromRow(row: SourceConfigRow): SourceConfig[] {
       url: value.url,
       enabled: row.enabled === 1,
       ...(typeof value.token === "string" && value.token.trim() ? { token: value.token.trim() } : {}),
+      ...(isConnectionRevision(value.connectionRevision) ? { connectionRevision: value.connectionRevision } : {}),
+      ...(isConnectionRevision(value.endpointRevision) ? { endpointRevision: value.endpointRevision } : {}),
       createdAt: typeof value.createdAt === "string" ? value.createdAt : row.updated_at,
       updatedAt: row.updated_at,
       ...(isHealth(value.lastHealth) ? { lastHealth: value.lastHealth } : {}),
@@ -142,7 +149,12 @@ function isStoredSourceConfig(value: unknown): value is StoredSourceConfig {
 function isHealth(value: unknown): value is SourceConfig["lastHealth"] {
   if (!value || typeof value !== "object") return false;
   const item = value as Partial<NonNullable<SourceConfig["lastHealth"]>>;
-  return typeof item.ok === "boolean" && typeof item.checkedAt === "string" && (item.message === undefined || typeof item.message === "string");
+  return typeof item.ok === "boolean" && typeof item.checkedAt === "string" &&
+    (item.startedAt === undefined || typeof item.startedAt === "string") && (item.message === undefined || typeof item.message === "string");
+}
+
+function isConnectionRevision(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z\d_-]{1,100}$/i.test(value);
 }
 
 function isSourceConfig(value: unknown): value is SourceConfig {
@@ -151,6 +163,8 @@ function isSourceConfig(value: unknown): value is SourceConfig {
   return typeof item.id === "string" && isSourceType(item.type) && typeof item.name === "string" &&
     typeof item.url === "string" && typeof item.enabled === "boolean" &&
     (item.token === undefined || typeof item.token === "string") &&
+    (item.connectionRevision === undefined || isConnectionRevision(item.connectionRevision)) &&
+    (item.endpointRevision === undefined || isConnectionRevision(item.endpointRevision)) &&
     typeof item.createdAt === "string" && typeof item.updatedAt === "string" &&
     (item.lastHealth === undefined || isHealth(item.lastHealth));
 }

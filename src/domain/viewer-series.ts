@@ -1,8 +1,10 @@
 import type { DownloadTask } from "./download";
+import { legacyBookEdition, resourceBookEdition, validBookEdition } from "./book-reading-edition";
 import { getCompletedDownloadOutputs } from "./download-output";
-import type { LocalDownloadReading, LocalDownloadTask } from "./local-download";
+import { sourceDisplayNameForReading, type LocalDownloadReading, type LocalDownloadTask } from "./local-download";
 import { getLocalViewerKind, type LocalViewerKind } from "./local-viewer";
-import type { ResourceItem } from "./resource";
+import { resourceBookUnitNumber, type ResourceItem } from "./resource";
+import { sourceDisplayNameKey, type SourceDisplayNameIdentity } from "./source-display-name";
 
 export interface ViewerSeriesItem {
   collection: "local" | "engine";
@@ -18,6 +20,8 @@ export interface ViewerSeriesItem {
 
 export interface ViewerSeries {
   title: string;
+  mediaId?: string;
+  sourceDisplayName?: SourceDisplayNameIdentity;
   items: ViewerSeriesItem[];
   currentIndex: number;
   next?: ViewerSeriesItem;
@@ -38,6 +42,8 @@ interface Identity { seriesTitle: string; unit: Unit }
 interface Candidate {
   item: ViewerSeriesItem;
   mediaId?: string;
+  sourceDisplayName?: SourceDisplayNameIdentity;
+  bookEdition?: string;
   editionId?: string;
   seriesTitle?: string;
   seriesKey?: string;
@@ -117,8 +123,11 @@ function checkedReading(value: unknown): LocalDownloadReading | undefined {
       || reading.editionId !== undefined && !text(reading.editionId)
       || reading.unitTitle !== undefined && !text(reading.unitTitle)
       || reading.unitNumber !== undefined && !finiteUnit(reading.unitNumber)) return;
+  const sourceDisplayName = sourceDisplayNameForReading(reading.mediaId, reading.sourceDisplayName);
   return { seriesTitle, ...(reading.mediaId ? { mediaId: text(reading.mediaId) } : {}),
+    ...(validBookEdition(reading.bookEdition) ? { bookEdition: reading.bookEdition } : {}),
     ...(reading.editionId ? { editionId: text(reading.editionId) } : {}),
+    ...(sourceDisplayName ? { sourceDisplayName } : {}),
     ...(reading.unitTitle ? { unitTitle: text(reading.unitTitle) } : {}), ...(reading.unitNumber !== undefined ? { unitNumber: reading.unitNumber } : {}) };
 }
 
@@ -138,6 +147,8 @@ function candidate(item: ViewerSeriesItem, options: { reading?: LocalDownloadRea
   const batchLabel = unit && options.batchId ? titleKey(stem(filename(item.path)).replace(unit.title, "").replace(/^[\s._-]+|[\s._-]+$/g, "")) : undefined;
   return { item: { ...item, ...(unitNumber !== undefined ? { unitNumber } : {}), ...(unitTitle ? { unitTitle } : {}) },
     ...(mediaId ? { mediaId } : {}), ...(seriesTitle ? { seriesTitle, seriesKey: titleKey(seriesTitle) } : {}),
+    ...(reading?.sourceDisplayName ? { sourceDisplayName: reading.sourceDisplayName } : {}),
+    ...(item.kind !== "video" && reading?.bookEdition ? { bookEdition: reading.bookEdition } : {}),
     ...(reading?.editionId ? { editionId: reading.editionId } : {}),
     ...(unit ? { unitKind: unit.kind } : {}),
     ...(inferredSeason !== undefined ? { season: inferredSeason } : {}),
@@ -162,16 +173,37 @@ function collect(input: ViewerSeriesInput): Candidate[] {
     const output = safeLocalOutput(task, owned);
     const kind = output ? getLocalViewerKind(output.path) : undefined;
     if (!output || !kind || kind !== ({ manga: "comic", novel: "text", video: "video" } as const)[task.kind]) continue;
+    const reading = checkedReading(task.reading);
+    const { mediaId, resourceId } = task.reading ?? {};
+    if (kind !== "video" && reading && mediaId && resourceId && (!reading.bookEdition || reading.unitNumber === undefined)) {
+      const resource = input.resources?.find((item) => item.id === resourceId && item.mediaId === mediaId);
+      if (resource) {
+        const recorded = reading.sourceDisplayName && sourceDisplayNameKey(reading.sourceDisplayName);
+        const association = sourceDisplayNameForReading(mediaId, resource.metadata.sourceDisplayName);
+        const matchingCatalogue = !!recorded && !!association && recorded === sourceDisplayNameKey(association);
+        // A lookup can see a newer catalogue record under the same raw ID.
+        if (!recorded || !association || matchingCatalogue) {
+          const edition = legacyBookEdition(resource, matchingCatalogue);
+          if (!reading.bookEdition) reading.bookEdition = edition;
+          if (edition && !reading.sourceDisplayName) reading.sourceDisplayName = association;
+          if (kind === "text" && (!reading.bookEdition || reading.bookEdition === edition)) {
+            reading.unitNumber ??= resourceBookUnitNumber(resource);
+          }
+        }
+      }
+    }
     results.push(candidate({ collection: "local", id: task.id, path: output.path, allowedRoot: output.allowedRoot, title: task.title, kind,
-      route: { path: "/viewer/local/" + encodeURIComponent(task.id) } }, { reading: checkedReading(task.reading), sourceTitle: task.title }, results.length));
+      route: { path: "/viewer/local/" + encodeURIComponent(task.id) } }, { reading, sourceTitle: task.title }, results.length));
   }
   for (const task of input.engineTasks) {
     const outputs = getCompletedDownloadOutputs(task, input.configuredRoots);
     const resource = task.resourceId ? input.resources?.find((item) => item.id === task.resourceId && item.mediaId === task.mediaId) : undefined;
     const reading = resource && typeof resource.metadata.seriesTitle === "string" ? checkedReading({
       mediaId: task.mediaId, editionId: `${resource.sourceId}:${resource.sourceItemId}`,
+      bookEdition: resourceBookEdition(resource),
+      sourceDisplayName: resource.metadata.sourceDisplayName,
       seriesTitle: resource.metadata.seriesTitle, unitTitle: resource.metadata.volumeTitle ?? resource.metadata.chapterName,
-      unitNumber: resource.volume ?? resource.chapter ?? resource.episode,
+      unitNumber: resourceBookUnitNumber(resource),
     }) : undefined;
     for (const output of outputs) {
       const kind = getLocalViewerKind(output.path);
@@ -187,7 +219,13 @@ function collect(input: ViewerSeriesInput): Candidate[] {
 function compatible(left: Candidate, right: Candidate): boolean {
   if (left.item.kind !== right.item.kind) return false;
   if (left.unitKind && right.unitKind && (left.unitKind === "volume") !== (right.unitKind === "volume")) return false;
-  if ((left.editionId || right.editionId) && (!left.editionId || left.editionId !== right.editionId)) return false;
+  if (left.bookEdition || right.bookEdition) {
+    if (left.bookEdition !== right.bookEdition) return false;
+  } else if (left.editionId !== right.editionId) return false;
+  // Local IDs can be reused after a source is pointed at a different catalogue.
+  const leftSource = left.sourceDisplayName && sourceDisplayNameKey(left.sourceDisplayName);
+  const rightSource = right.sourceDisplayName && sourceDisplayNameKey(right.sourceDisplayName);
+  if (leftSource !== rightSource) return false;
   // Never use a same-name/no-ID item as a bridge between distinct works/seasons.
   if (left.mediaId || right.mediaId) return Boolean(left.mediaId && right.mediaId && left.mediaId === right.mediaId && left.season === right.season);
   if (left.season !== right.season) return false;
@@ -254,5 +292,7 @@ export function buildViewerSeries(input: ViewerSeriesInput): ViewerSeries {
   const next = neighbour(1);
   const previous = neighbour(-1);
   return { title: current.seriesTitle ?? current.item.title, items, currentIndex,
+    ...(current.mediaId ? { mediaId: current.mediaId } : {}),
+    ...(current.sourceDisplayName ? { sourceDisplayName: current.sourceDisplayName } : {}),
     ...(next ? { next } : {}), ...(previous ? { previous } : {}) };
 }

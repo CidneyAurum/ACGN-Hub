@@ -1,7 +1,7 @@
 import type Database from "@tauri-apps/plugin-sql";
 import { loadDatabase, initializeRepository } from "@/infrastructure/database/repository-runtime";
 import type { TaskRepository } from "@/application/ports";
-import type { DownloadTask } from "@/domain/download";
+import { isOrganizedOutputs, type DownloadTask } from "@/domain/download";
 import { isDownloadTask } from "./local-storage-task-repository";
 import { assertRecord } from "./stored-array";
 import { readDownloadDiagnostics, serializeDownloadDiagnostics } from "./download-task-diagnostics";
@@ -27,6 +27,7 @@ interface TaskRow {
   seeders: number | null;
   error_code: string | null;
   files_json: string;
+  organized_outputs_json?: string;
   temp_path: string | null;
   final_path: string | null;
   error: string | null;
@@ -41,6 +42,10 @@ function fromRow(row: TaskRow): DownloadTask {
   let files: unknown;
   try { files = JSON.parse(row.files_json); }
   catch (cause) { throw new Error("下载任务的文件列表已损坏，原始记录已保留", { cause }); }
+  let organizedOutputs: unknown;
+  try { organizedOutputs = JSON.parse(row.organized_outputs_json ?? "[]"); }
+  catch (cause) { throw new Error("下载任务的整理记录已损坏，原始记录已保留", { cause }); }
+  if (!isOrganizedOutputs(organizedOutputs)) throw new Error("下载任务的整理记录无效，原始记录已保留");
   const naming = readDownloadNaming(row.naming_json);
   const task = {
     ...readDownloadDiagnostics(row.diagnostics_json),
@@ -64,6 +69,7 @@ function fromRow(row: TaskRow): DownloadTask {
     ...(row.seeders !== null ? { seeders: row.seeders } : {}),
     ...(row.error_code ? { errorCode: row.error_code } : {}),
     files,
+    ...(organizedOutputs.length ? { organizedOutputs } : {}),
     ...(row.temp_path ? { tempPath: row.temp_path } : {}),
     ...(row.final_path ? { finalPath: row.final_path } : {}),
     ...(row.error ? { error: row.error } : {}),
@@ -102,6 +108,7 @@ export class SqliteTaskRepository implements TaskRepository {
           seeders INTEGER,
           error_code TEXT,
           files_json TEXT NOT NULL DEFAULT '[]',
+          organized_outputs_json TEXT NOT NULL DEFAULT '[]',
           temp_path TEXT,
           final_path TEXT,
           error TEXT,
@@ -118,6 +125,7 @@ export class SqliteTaskRepository implements TaskRepository {
       await this.ensureColumn("source_name", "TEXT");
       await this.ensureColumn("temp_path", "TEXT");
       await this.ensureColumn("final_path", "TEXT");
+      await this.ensureColumn("organized_outputs_json", "TEXT NOT NULL DEFAULT '[]'");
       await this.ensureColumn("connections", "INTEGER");
       await this.ensureColumn("seeders", "INTEGER");
       await this.ensureColumn("error_code", "TEXT");
@@ -139,8 +147,8 @@ export class SqliteTaskRepository implements TaskRepository {
       `INSERT INTO download_tasks
         (id, engine_id, engine_endpoint, engine_task_id, media_id, resource_id, source_name, source_url, protocol, directory, filename, state,
          total_bytes, completed_bytes, speed_bytes_per_second, connections, seeders, error_code, files_json, temp_path, final_path, error,
-         dedupe_key, created_at, updated_at, diagnostics_json, naming_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         dedupe_key, created_at, updated_at, diagnostics_json, naming_json, organized_outputs_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         task.id,
         task.engineId,
@@ -169,6 +177,7 @@ export class SqliteTaskRepository implements TaskRepository {
         task.updatedAt,
         serializeDownloadDiagnostics(task),
         JSON.stringify(task.naming ?? {}),
+        JSON.stringify(task.organizedOutputs ?? []),
       ],
     );
   }
@@ -180,7 +189,7 @@ export class SqliteTaskRepository implements TaskRepository {
         engine_id = ?, engine_endpoint = ?, engine_task_id = ?, media_id = ?, resource_id = ?, source_name = ?, source_url = ?, protocol = ?,
         directory = ?, filename = ?, state = ?, total_bytes = ?, completed_bytes = ?,
         speed_bytes_per_second = ?, connections = ?, seeders = ?, error_code = ?, files_json = ?, temp_path = ?, final_path = ?,
-        error = ?, updated_at = ?, dedupe_key = ?, diagnostics_json = ?, naming_json = ?
+        error = ?, updated_at = ?, dedupe_key = ?, diagnostics_json = ?, naming_json = ?, organized_outputs_json = ?
        WHERE id = ?`,
       [
         task.engineId,
@@ -208,6 +217,7 @@ export class SqliteTaskRepository implements TaskRepository {
         task.dedupeKey,
         serializeDownloadDiagnostics(task),
         JSON.stringify(task.naming ?? {}),
+        JSON.stringify(task.organizedOutputs ?? []),
         task.id,
       ],
     );

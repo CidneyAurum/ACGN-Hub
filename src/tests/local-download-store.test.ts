@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
+import type { LocalFileFingerprint } from "@/domain/local-viewer";
 import { useLocalDownloadStore } from "@/stores/local-download";
 
-const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
+const { invokeMock, checkFilesMock } = vi.hoisted(() => ({ invokeMock: vi.fn(), checkFilesMock: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
+vi.mock("@/infrastructure/media/local-viewer-service", () => ({ checkLocalMediaFiles: checkFilesMock }));
 
 function memoryStorage() {
   const values = new Map<string, string>();
@@ -11,6 +13,14 @@ function memoryStorage() {
 }
 
 const input = { kind: "manga" as const, title: "测试漫画", sourceName: "测试来源", directory: "C:\\Books", outputPath: "C:\\Books\\chapter.cbz" };
+const fingerprint = { sizeBytes: 125, modifiedAt: "1796112000000000000" };
+
+function delayFingerprint() {
+  let resolve!: (result: LocalFileFingerprint[]) => void;
+  const pending = new Promise<LocalFileFingerprint[]>((done) => { resolve = done; });
+  checkFilesMock.mockReturnValueOnce(pending);
+  return async () => { resolve([fingerprint]); await pending; };
+}
 
 describe("local download ownership and cancellation", () => {
   beforeEach(() => {
@@ -18,6 +28,7 @@ describe("local download ownership and cancellation", () => {
     vi.stubGlobal("localStorage", memoryStorage());
     vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
     invokeMock.mockReset().mockResolvedValue(undefined);
+    checkFilesMock.mockReset().mockResolvedValue(undefined);
   });
   afterEach(() => vi.unstubAllGlobals());
 
@@ -32,6 +43,60 @@ describe("local download ownership and cancellation", () => {
     expect(restored.tasks.find((task) => task.id === id)?.reading).toEqual(reading);
     expect(restored.ownedOutputPath(id)).toBe(input.outputPath);
     expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("commits completed output before recording valid file verification metadata", async () => {
+    const finishCheck = delayFingerprint();
+    const store = useLocalDownloadStore();
+    const task = store.create(input);
+    await expect(store.complete(task)).resolves.toBe(true);
+    expect(checkFilesMock).toHaveBeenCalledExactlyOnceWith([{ path: input.outputPath, allowedRoot: input.directory }]);
+    expect(store.tasks[0].stage).toBe("completed");
+    expect(store.tasks[0].outputFingerprint).toBeUndefined();
+
+    await finishCheck();
+    expect(store.tasks[0].outputFingerprint).toEqual(fingerprint);
+    const restored = useLocalDownloadStore(createPinia());
+    restored.initialize();
+    expect(restored.tasks[0]).toMatchObject({ stage: "completed", outputFingerprint: fingerprint });
+  });
+
+  it("ignores a result that arrives after a new writer reserves the same path", async () => {
+    const finishOldCheck = delayFingerprint();
+    const store = useLocalDownloadStore();
+    const old = store.create(input);
+    await store.complete(old);
+    const newer = store.create({ ...input, outputPath: "c:/books/CHAPTER.cbz" });
+    await store.fail(newer, "writer did not publish an output");
+    expect(store.ownedOutputPath(old)).toBe(input.outputPath);
+
+    await finishOldCheck();
+    expect(store.tasks.every((task) => task.outputFingerprint === undefined)).toBe(true);
+  });
+
+  it("does not reintroduce a record removed in the background of file verification", async () => {
+    const finishCheck = delayFingerprint();
+    const store = useLocalDownloadStore();
+    await store.complete(store.create({ ...input, kind: "novel", outputPath: "C:\\Books\\chapter.txt" }));
+    const key = "acgn-hub.local-download-tasks.v1";
+    localStorage.setItem(key, "[]");
+    await finishCheck();
+    expect(localStorage.getItem(key)).toBe("[]");
+    expect(store.tasks[0].outputFingerprint).toBeUndefined();
+  });
+
+  it("keeps a completed task usable if only storing the optional fingerprint fails", async () => {
+    const finishCheck = delayFingerprint();
+    const store = useLocalDownloadStore();
+    const task = store.create(input);
+    await expect(store.complete(task)).resolves.toBe(true);
+    vi.spyOn(localStorage, "setItem").mockImplementationOnce(() => { throw new Error("quota exceeded"); });
+    await finishCheck();
+    expect(store.tasks[0].stage).toBe("completed");
+    expect(store.tasks[0].outputFingerprint).toBeUndefined();
+    expect(store.ownedOutputPath(task)).toBe(input.outputPath);
+    expect(store.persistencePending).toBe(false);
+    expect(() => store.create({ ...input, outputPath: "C:\\Books\\next.cbz" })).not.toThrow();
   });
 
   it.each(["broken JSON", "{}", '[{"id":"bad","outputPath":"C:\\\\Books\\\\bad.cbz"}]'])
@@ -99,6 +164,7 @@ describe("local download ownership and cancellation", () => {
     await expect(store.remove(store.tasks[0], true)).rejects.toThrow("当前步骤");
     await expect(store.complete(id)).resolves.toBe(false);
     expect(store.tasks[0].stage).toBe("cancelled");
+    expect(checkFilesMock).not.toHaveBeenCalled();
     expect(invokeMock.mock.calls.map((call) => call[1].paths[0])).toEqual(["C:\\Incoming\\temp-1", input.outputPath]);
     expect(store.isRunning(id)).toBe(false);
   });

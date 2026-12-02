@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref, shallowRef, watch } from "vue";
 import type { SourceConfig } from "@/domain/source";
 import type { MediaType } from "@/domain/media";
 import { useSourceConfigStore } from "@/stores/source-config";
@@ -25,13 +25,13 @@ const name = ref("");
 const url = ref("");
 const token = ref("");
 const type = ref<SourceConfig["type"]>("rss");
-const tokenDrafts = ref<Record<string, string>>({});
+const tokenDrafts = ref<Record<string, { expected: SourceConfig; input: string } | undefined>>({});
 const copyUsernameDrafts = ref<Record<string, string>>({});
 const copyPasswordDrafts = ref<Record<string, string>>({});
 const copyLoginBusyId = ref("");
+const copyTokenBusyId = ref("");
 const error = ref("");
 const saved = ref("");
-const health = ref<Record<string, SourceHealth>>({});
 const healthBusyId = ref("");
 const diagnostics = ref<SourceDiagnostic[]>([]);
 const diagnosticRepository = ref<SourceDiagnosticRepository>();
@@ -40,7 +40,8 @@ const manifestText = ref("");
 const pluginError = ref("");
 const pluginMessage = ref("");
 const pluginRepository = ref<Awaited<ReturnType<typeof createPluginRepository>>>();
-const editingId = ref("");
+const editingSource = shallowRef<SourceConfig>();
+const editSaving = ref(false);
 const editName = ref("");
 const editUrl = ref("");
 const sourceTypeFilter = ref<MediaType | "all">("all");
@@ -53,7 +54,11 @@ const availablePresets = computed(() => filterSourcesByType(DEFAULT_RESOURCE_SOU
   .sort((left, right) => getSourcePriority(left, selectedMediaType.value) - getSourcePriority(right, selectedMediaType.value)));
 const latestDiagnostics = computed(() => {
   const latest = new Map<string, SourceDiagnostic>();
+  const configs = new Map(store.configs.map((config) => [config.id, config]));
   for (const diagnostic of diagnostics.value) {
+    const config = configs.get(diagnostic.sourceId);
+    if (!config) continue;
+    if (diagnostic.stage === "health" && !isVisibleHealthFailure(config, diagnostic)) continue;
     const previous = latest.get(diagnostic.sourceId);
     if (!previous || previous.checkedAt < diagnostic.checkedAt) latest.set(diagnostic.sourceId, diagnostic);
   }
@@ -90,23 +95,32 @@ async function addPreset(preset: SourceConfig): Promise<void> {
 }
 
 function editSource(config: SourceConfig): void {
-  editingId.value = config.id;
+  if (editSaving.value) return;
+  editingSource.value = config;
   editName.value = config.name;
   editUrl.value = config.url;
 }
 
 async function saveSourceEdit(config: SourceConfig): Promise<void> {
+  const expected = editingSource.value;
+  if (!expected || expected.id !== config.id || editSaving.value) return;
   error.value = "";
+  saved.value = "";
+  editSaving.value = true;
   try {
-    if (!editName.value.trim()) throw new Error("请填写来源名称");
-    const updated = { ...config, name: editName.value.trim(), url: editUrl.value.trim(), lastHealth: undefined, updatedAt: new Date().toISOString() };
-    createSourceProvider(updated);
-    if (store.configs.some((item) => item.id !== config.id && item.url === updated.url)) throw new Error("该地址已经配置，请编辑已有来源");
-    await store.save(updated);
-    delete health.value[config.id];
-    editingId.value = "";
+    const name = editName.value.trim();
+    const url = editUrl.value.trim();
+    if (!name) throw new Error("请填写来源名称");
+    const changes = { ...(name !== expected.name ? { name } : {}), ...(url !== expected.url ? { url } : {}) };
+    if (changes.url !== undefined) {
+      createSourceProvider({ ...config, ...changes });
+      if (store.configs.some((item) => item.id !== config.id && item.url === changes.url)) throw new Error("该地址已经配置，请编辑已有来源");
+    }
+    if (Object.keys(changes).length) await store.patch(expected, changes);
+    editingSource.value = undefined;
     saved.value = "来源配置已更新；既有资源记录保留，地址变更后请重新搜索资源。";
   } catch (cause) { error.value = cause instanceof Error ? cause.message : "来源修改失败"; }
+  finally { editSaving.value = false; }
 }
 
 onMounted(() => void initializePage());
@@ -136,10 +150,6 @@ function sourceTypeLabel(type: string): string {
 
 async function initializePage(): Promise<void> {
   await store.initialize();
-  tokenDrafts.value = Object.fromEntries(store.configs.map((config) => [config.id, config.token ?? ""]));
-  copyUsernameDrafts.value = Object.fromEntries(store.configs.map((config) => [config.id, ""]));
-  copyPasswordDrafts.value = Object.fromEntries(store.configs.map((config) => [config.id, ""]));
-  health.value = Object.fromEntries(store.configs.flatMap((config) => config.lastHealth ? [[config.id, config.lastHealth]] : []));
   try {
     diagnosticRepository.value = await createSourceDiagnosticRepository();
     diagnostics.value = await diagnosticRepository.value.list();
@@ -213,31 +223,43 @@ async function addSource(): Promise<void> {
 }
 
 async function toggle(config: SourceConfig): Promise<void> {
+  error.value = "";
   try {
     const unavailable = !config.enabled && sourcePlatformUnavailableReason(config);
     if (unavailable) throw new Error(unavailable);
-    await store.save({ ...config, enabled: !config.enabled, updatedAt: new Date().toISOString() });
+    await store.patch(config, { enabled: !config.enabled });
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : "来源状态保存失败";
   }
 }
 
+function editCopyToken(config: SourceConfig, event: Event): void {
+  const expected = tokenDrafts.value[config.id]?.expected ?? config;
+  tokenDrafts.value[config.id] = { expected, input: (event.target as HTMLInputElement).value };
+}
+
 async function saveCopyToken(config: SourceConfig): Promise<void> {
-  const value = (tokenDrafts.value[config.id] ?? "").trim().replace(/^Token\s+/i, "");
+  if (copyTokenBusyId.value || copyLoginBusyId.value) return;
+  const draft = tokenDrafts.value[config.id];
+  const value = (draft?.input ?? config.token ?? "").trim().replace(/^Token\s+/i, "");
+  error.value = "";
+  saved.value = "";
   if (!value) {
     error.value = "请填写拷贝漫画 Token 后再保存";
     return;
   }
+  copyTokenBusyId.value = config.id;
   try {
-    await store.save({ ...config, token: value, enabled: true, lastHealth: undefined, updatedAt: new Date().toISOString() });
-    delete health.value[config.id];
+    await store.patch(draft?.expected ?? config, { token: value, enabled: true });
+    delete tokenDrafts.value[config.id];
     saved.value = "拷贝漫画 Token 已保存并启用";
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : "拷贝漫画 Token 保存失败";
-  }
+  } finally { copyTokenBusyId.value = ""; }
 }
 
 async function loginCopySource(config: SourceConfig): Promise<void> {
+  if (copyTokenBusyId.value || copyLoginBusyId.value) return;
   error.value = "";
   saved.value = "";
   const username = (copyUsernameDrafts.value[config.id] ?? "").trim();
@@ -249,10 +271,8 @@ async function loginCopySource(config: SourceConfig): Promise<void> {
   copyLoginBusyId.value = config.id;
   try {
     const value = await loginCopyManga(username, password);
-    await store.save({ ...config, token: value, enabled: true, lastHealth: undefined, updatedAt: new Date().toISOString() });
-    delete health.value[config.id];
-    tokenDrafts.value = { ...tokenDrafts.value, [config.id]: value };
-    copyPasswordDrafts.value = { ...copyPasswordDrafts.value, [config.id]: "" };
+    await store.patch(config, { token: value, enabled: true });
+    delete tokenDrafts.value[config.id];
     saved.value = "拷贝漫画登录成功，Token 已保存并启用";
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : "拷贝漫画登录失败";
@@ -264,59 +284,55 @@ async function loginCopySource(config: SourceConfig): Promise<void> {
 
 async function remove(config: SourceConfig): Promise<void> {
   if (!window.confirm(`确定移除来源“${config.name}”吗？不会删除已有下载任务。`)) return;
+  error.value = "";
   try {
-    await store.remove(config.id);
+    await store.remove(config.id, config);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : "来源移除失败";
   }
 }
 
 async function checkHealth(config: SourceConfig): Promise<void> {
+  if (healthBusyId.value) return;
   const unavailable = sourcePlatformUnavailableReason(config);
   if (unavailable) { error.value = unavailable; return; }
   healthBusyId.value = config.id;
+  error.value = "";
+  const startedAt = new Date().toISOString();
   try {
-    const result = await createSourceProvider(config).healthCheck();
-    if (!await saveHealth(config, result)) return;
-    health.value = { ...health.value, [config.id]: result };
-    if (!result.ok) await recordDiagnostic(config, "health", result.message ?? "来源健康检查失败");
+    let result: SourceHealth;
+    try {
+      result = { ...await createSourceProvider(config).healthCheck(), checkedAt: new Date().toISOString() };
+    } catch (cause) {
+      result = { ok: false, checkedAt: new Date().toISOString(), message: cause instanceof Error ? cause.message : "来源健康检查失败" };
+    }
+    if (await store.recordHealth(config, result, startedAt) && !result.ok) await recordHealthFailure(config, result, startedAt);
   } catch (cause) {
-    const message = cause instanceof Error ? cause.message : "来源健康检查失败";
-    const result = { ok: false, checkedAt: new Date().toISOString(), message };
-    if (!await saveHealth(config, result)) return;
-    health.value = { ...health.value, [config.id]: result };
-    await recordDiagnostic(config, "health", message);
+    error.value = cause instanceof Error ? cause.message : "来源健康状态保存失败";
   } finally {
     healthBusyId.value = "";
   }
 }
 
-async function saveHealth(config: SourceConfig, result: SourceHealth): Promise<boolean> {
-  const current = store.configs.find((item) => item.id === config.id);
-  // A slow check must not restore a removed source or overwrite a newer address,
-  // credential, name or enabled state while persisting its connection result.
-  if (!current || current.type !== config.type || current.url !== config.url || current.token !== config.token) return false;
+async function recordHealthFailure(config: SourceConfig, result: SourceHealth, startedAt: string): Promise<void> {
+  const repository = diagnosticRepository.value;
+  if (!repository) return;
   try {
-    await store.save({ ...current, lastHealth: result, updatedAt: new Date().toISOString() });
-    return true;
-  } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "来源健康状态保存失败";
-    return false;
-  }
-}
-
-async function recordDiagnostic(config: SourceConfig, stage: SourceDiagnostic["stage"], message: string): Promise<void> {
-  if (!diagnosticRepository.value) return;
-  try {
-    const diagnostic = createSourceDiagnostic({
-      sourceId: config.id,
-      sourceName: config.name,
-      stage,
-      message,
-      snapshot: { sourceType: config.type, sourceUrl: config.url },
+    const diagnostic = await store.withCurrentConfigs(async (configs) => {
+      const current = configs.find((item) => item.id === config.id);
+      if (current?.lastHealth?.ok !== false || current.lastHealth.startedAt !== startedAt || current.lastHealth.checkedAt !== result.checkedAt) return;
+      const failure = createSourceDiagnostic({
+        sourceId: current.id,
+        sourceName: current.name,
+        stage: "health",
+        message: current.lastHealth.message ?? "来源健康检查失败",
+        checkedAt: current.lastHealth.checkedAt,
+        snapshot: { sourceType: current.type, sourceUrl: current.url, endpointRevision: current.endpointRevision },
+      });
+      await repository.record(failure);
+      return failure;
     });
-    await diagnosticRepository.value.record(diagnostic);
-    diagnostics.value = [diagnostic, ...diagnostics.value.filter((item) => item.id !== diagnostic.id)].slice(0, 50);
+    if (diagnostic) diagnostics.value = [diagnostic, ...diagnostics.value].slice(0, 50);
   } catch {
     // 诊断写入失败不能影响来源健康检查和启停操作。
   }
@@ -394,17 +410,22 @@ async function removePlugin(record: PluginRecord): Promise<void> {
 
 function healthLabel(config: SourceConfig): string {
   if (latestSourceIssue(config)) return "有失败记录";
-  const result = health.value[config.id];
+  const result = config.lastHealth;
   if (!result) return "未检测";
   return result.ok ? "上次通过" : "上次失败";
 }
 
+function isVisibleHealthFailure(config: SourceConfig, issue: SourceDiagnostic): boolean {
+  const health = config.lastHealth;
+  const { sourceType, sourceUrl, endpointRevision } = issue.snapshot;
+  return !!health && !health.ok && issue.checkedAt >= health.checkedAt &&
+    (sourceType === undefined || sourceType === config.type) &&
+    (sourceUrl === undefined || sourceUrl === config.url.slice(0, 200)) &&
+    (endpointRevision === undefined || endpointRevision === config.endpointRevision);
+}
+
 function latestSourceIssue(config: SourceConfig): SourceDiagnostic | undefined {
-  const issue = latestDiagnostics.value.get(config.id);
-  const result = health.value[config.id];
-  // A successful connection check cannot prove a failed chapter/file operation
-  // was fixed. Keep that separate operation history until it is cleared.
-  return issue && (issue.stage !== "health" || !result?.ok || issue.checkedAt > result.checkedAt) ? issue : undefined;
+  return latestDiagnostics.value.get(config.id);
 }
 
 function isHttpUrl(value: string): boolean {
@@ -474,26 +495,26 @@ async function checkInBrowser(config: SourceConfig): Promise<void> {
           <p class="muted source-url">{{ config.url }}</p>
           <SourceGuide :config="config" />
           <p v-if="sourcePlatformUnavailableReason(config)" class="hint" role="status">{{ sourcePlatformUnavailableReason(config) }}</p>
-          <p v-if="health[config.id]?.message" class="hint" :class="{ 'error-text': !health[config.id]?.ok }">{{ health[config.id]?.message }}</p>
-          <p v-if="health[config.id]?.ok === false && isHttpUrl(config.url)" class="hint">可以用同一台设备的浏览器检查来源地址；浏览器结果可帮助区分站点访问与应用请求问题。</p>
-          <p v-if="health[config.id]?.checkedAt" class="source-check-time">上次连接检测：{{ health[config.id]?.checkedAt }}</p>
+          <p v-if="config.lastHealth?.message" class="hint" :class="{ 'error-text': !config.lastHealth.ok }">{{ config.lastHealth.message }}</p>
+          <p v-if="config.lastHealth?.ok === false && isHttpUrl(config.url)" class="hint">可以用同一台设备的浏览器检查来源地址；浏览器结果可帮助区分站点访问与应用请求问题。</p>
+          <p v-if="config.lastHealth" class="source-check-time">上次连接检测：{{ config.lastHealth.checkedAt }}</p>
           <p v-if="latestSourceIssue(config)" class="hint error-text" role="status">最近失败：{{ latestSourceIssue(config)?.message }} · {{ latestSourceIssue(config)?.checkedAt }}</p>
-          <form v-if="editingId === config.id" class="source-edit" @submit.prevent="saveSourceEdit(config)">
-            <label>名称<input v-model="editName" required /></label><label>来源地址<input v-model="editUrl" type="url" required /></label>
-            <div class="task-actions"><button class="small-button" type="submit">保存配置</button><button class="small-button" type="button" @click="editingId = ''">取消</button></div>
+          <form v-if="editingSource?.id === config.id" class="source-edit" @submit.prevent="saveSourceEdit(config)">
+            <label>名称<input v-model="editName" :disabled="editSaving" required /></label><label>来源地址<input v-model="editUrl" :disabled="editSaving" type="url" required /></label>
+            <div class="task-actions"><button class="small-button" :disabled="editSaving" type="submit">保存配置</button><button class="small-button" :disabled="editSaving" type="button" @click="editingSource = undefined">取消</button></div>
           </form>
           <details v-if="config.type === 'copymanga'" class="source-login">
             <summary>{{ config.token ? '登录凭据已配置 · 管理账号 / Token' : '需要更多章节权限时，配置账号 / Token' }}</summary>
-            <div class="copy-token-row"><input v-model="copyUsernameDrafts[config.id]" aria-label="拷贝漫画用户名" type="text" placeholder="用户名" autocomplete="username" /><input v-model="copyPasswordDrafts[config.id]" aria-label="拷贝漫画密码" type="password" placeholder="密码（不保存）" autocomplete="current-password" /><button class="small-button" :disabled="!!copyLoginBusyId" type="button" @click="loginCopySource(config)">{{ copyLoginBusyId === config.id ? "登录中…" : "登录并保存 Token" }}</button></div>
-            <div class="copy-token-row"><input v-model="tokenDrafts[config.id]" aria-label="拷贝漫画 Token" type="password" placeholder="已有 Token 可直接粘贴" autocomplete="off" /><button class="small-button" type="button" @click="saveCopyToken(config)">保存 Token</button></div>
+            <div class="copy-token-row"><input v-model="copyUsernameDrafts[config.id]" aria-label="拷贝漫画用户名" type="text" placeholder="用户名" autocomplete="username" /><input v-model="copyPasswordDrafts[config.id]" aria-label="拷贝漫画密码" type="password" placeholder="密码（不保存）" autocomplete="current-password" /><button class="small-button" :disabled="!!copyLoginBusyId || !!copyTokenBusyId" type="button" @click="loginCopySource(config)">{{ copyLoginBusyId === config.id ? "登录中…" : "登录并保存 Token" }}</button></div>
+            <div class="copy-token-row"><input :value="tokenDrafts[config.id]?.input ?? config.token ?? ''" :disabled="copyLoginBusyId === config.id || copyTokenBusyId === config.id" aria-label="拷贝漫画 Token" type="password" placeholder="已有 Token 可直接粘贴" autocomplete="off" @input="editCopyToken(config, $event)" /><button class="small-button" :disabled="!!copyLoginBusyId || !!copyTokenBusyId" type="button" @click="saveCopyToken(config)">保存 Token</button></div>
           </details>
         </div>
         <div class="task-actions">
           <span class="state-pill" :class="{ enabled: config.enabled }">{{ config.enabled ? "已启用" : "已停用" }}</span>
-          <span class="state-pill" :class="{ enabled: health[config.id]?.ok && !latestSourceIssue(config) }">状态：{{ healthLabel(config) }}</span>
+          <span class="state-pill" :class="{ enabled: config.lastHealth?.ok && !latestSourceIssue(config) }">状态：{{ healthLabel(config) }}</span>
           <button class="small-button" :disabled="!!healthBusyId || !!sourcePlatformUnavailableReason(config)" type="button" @click="checkHealth(config)">{{ healthBusyId === config.id ? "检测中…" : "检查连接" }}</button>
-          <button v-if="health[config.id]?.ok === false && isHttpUrl(config.url)" class="small-button" type="button" @click="checkInBrowser(config)">用浏览器检查</button>
-          <button class="small-button" type="button" @click="editSource(config)">编辑</button>
+          <button v-if="config.lastHealth?.ok === false && isHttpUrl(config.url)" class="small-button" type="button" @click="checkInBrowser(config)">用浏览器检查</button>
+          <button class="small-button" :disabled="editSaving" type="button" @click="editSource(config)">编辑</button>
           <button class="small-button" :disabled="!config.enabled && !!sourcePlatformUnavailableReason(config)" type="button" @click="toggle(config)">{{ config.enabled ? "停用" : "启用" }}</button>
           <button class="small-button danger" type="button" @click="remove(config)">移除</button>
         </div>

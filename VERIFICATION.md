@@ -1,5 +1,17 @@
 # ACGN Hub 验证记录
 
+## 2026-12-02 主分支源码
+
+| 检查 | 结果与范围 |
+| --- | --- |
+| `npm run verify` | 1204 项前端单测、应用类型检查和生产构建通过 |
+| `npx vue-tsc --noEmit -p tests/e2e/tsconfig.json` | E2E 类型检查通过 |
+| `npm run test:e2e -- --workers 2 --retries 0` | Chromium 全量 249 项通过，覆盖作品识别、来源绑定、批量下载、追更和阅读恢复 |
+| `cargo test --lib --locked --offline --jobs 2 -- --test-threads=2` | Windows 原生库 205 项通过，4 项默认忽略。在 `src-tauri` 运行 |
+| Windows 便携测试 | 使用隔离资料库验证资源表升级、同名章节和分卷保存、来源版本隔离，以及改变字号与行宽后从首页恢复同一 TXT 段落。真实程序正常退出，SQLite 完整性通过 |
+
+本次测试涵盖固定目录响应和本地样本。Android 实机和安装包升级沿用各发行版本的独立验证记录。若同一任务的文件内容被替换且大小与修改时间均保持一致，现有续读文件指纹可能仍无法区分。
+
 ## 最新增量：0.5.3 插图 EPUB 与官方免费游戏
 
 本轮补充可按卷下载的 Wenku8 EPUB、应用内图文阅读及三部作者官方免费视觉小说，修复来源类型保存、LNovel 结果截断、虚假搜索别名和重复下载关联覆盖。[0.5.3 下载与使用](docs/releases/v0.5.3-usage.md)，[轻小说来源核查](docs/research/novel-sources-v053.md)，[Galgame 来源核查](docs/research/galgame-sources-v053.md)。

@@ -1,6 +1,6 @@
 import type { TaskRepository } from "@/application/ports";
 import type { DownloadTask } from "@/domain/download";
-import { DOWNLOAD_STATES } from "@/domain/download";
+import { DOWNLOAD_STATES, isOrganizedOutputs } from "@/domain/download";
 import { sanitizeFileName } from "@/domain/organization";
 import { initializeStoredArray, readStoredArray, updateStoredArray, assertRecord } from "./stored-array";
 
@@ -56,6 +56,7 @@ export function isDownloadTask(value: unknown): value is DownloadTask {
     (item.verifyIntegrityPending === undefined || typeof item.verifyIntegrityPending === "boolean") &&
     (item.freshOutputRequired === undefined || typeof item.freshOutputRequired === "boolean") &&
     (item.pendingAria2 === undefined || validAria2Reservation(item)) &&
+    (item.organizedOutputs === undefined || isOrganizedOutputs(item.organizedOutputs)) &&
     (item.naming === undefined || (item.naming !== null && typeof item.naming === "object" && !Array.isArray(item.naming) &&
       ["renamed", "failed", "skipped"].includes(item.naming.status) &&
       [item.naming.originalFileName, item.naming.originalPath, item.naming.currentFileName, item.naming.renamedAt, item.naming.message]

@@ -4,6 +4,8 @@ import { canTransition } from "@/domain/state-machine";
 import { sanitizeFileName, sanitizeMobileFileName } from "@/domain/organization";
 import { assertDownloadDirectory, normalizeDedupeKey, parseDownloadTarget } from "@/shared/validation";
 import { newId, nowIso } from "@/shared/runtime";
+import { downloadOutputPathKey, isUnorganizedTaskFile } from "@/domain/download-output";
+import { isPathInside, type OrganizationPlan, type OrganizationResult } from "@/domain/organization";
 
 export interface DownloadManagerDependencies {
   repository: TaskRepository;
@@ -16,6 +18,9 @@ export interface DownloadManagerDependencies {
   requiresFreshTarget?(task: DownloadTask): boolean;
 }
 export interface DownloadAssociation { mediaId?: string; resourceId?: string; sourceName?: string; filename?: string }
+
+/** A download record exists even though this add did not start a new transfer. */
+export class DownloadTaskRegisteredError extends Error {}
 
 /** Owns all task transitions; UI and timer updates share the same per-task locks. */
 export class DownloadManager {
@@ -67,7 +72,9 @@ export class DownloadManager {
     return this.initialized;
   }
 
-  async add(rawUrl: string, directory: string, association: DownloadAssociation = {}, beforeCreate?: () => Promise<void>): Promise<void> {
+  async add(rawUrl: string, directory: string, association: DownloadAssociation = {}, beforeCreate?: () => Promise<void>,
+    authorizeCreate?: (insert: () => Promise<void>) => Promise<void>,
+  ): Promise<void> {
     await this.initialize();
     let createdId = "";
     const operation = this.additions.catch(() => undefined).then(async () => {
@@ -76,7 +83,7 @@ export class DownloadManager {
       const dedupeKey = normalizeDedupeKey(target.url);
       if (this.tasks.some((task) => {
         try { return normalizeDedupeKey(task.sourceUrl) === dedupeKey; } catch { return task.dedupeKey === dedupeKey; }
-      })) throw new Error("相同链接已有下载任务，可在下载中心继续或重试。");
+      })) throw new DownloadTaskRegisteredError("相同链接已有下载任务，可在下载中心继续或重试。");
       const timestamp = nowIso();
       const filename = association.filename ?? target.filename;
       const engineId = target.protocol === "http" ? this.deps.settings().httpDownloadEngine ?? "aria2" : this.deps.settings().btDownloadEngine ?? "aria2";
@@ -91,16 +98,22 @@ export class DownloadManager {
       // Source metadata must exist before a queued task resolves its file, but
       // rejected duplicates must never overwrite the original association.
       await beforeCreate?.();
-      await this.deps.repository.insert(task);
+      const insert = () => this.deps.repository.insert(task);
+      if (authorizeCreate) await authorizeCreate(insert);
+      else await insert();
       this.tasks = [task, ...this.tasks];
       createdId = task.id;
       this.emit();
     });
     this.additions = operation;
     await operation;
-    await this.startIfReady(createdId);
-    const created = this.current(createdId);
-    if (created.state === "failed") throw new Error(created.error ?? "任务启动失败，请检查引擎连接。");
+    try {
+      await this.startIfReady(createdId);
+      const created = this.current(createdId);
+      if (created.state === "failed") throw new Error(created.error ?? "任务启动失败，请检查引擎连接。");
+    } catch (cause) {
+      throw new DownloadTaskRegisteredError(errorMessage(cause), { cause });
+    }
   }
 
   refreshAll(options: { background?: boolean } = {}): Promise<void> {
@@ -383,7 +396,60 @@ export class DownloadManager {
   }
   async markOrganized(id: string, finalPath: string): Promise<void> {
     await this.initialize();
-    await this.lock(id, async () => { await this.save({ ...this.current(id), finalPath, updatedAt: nowIso() }); });
+    await this.lock(id, async () => {
+      const task = await this.deps.repository.findById(id);
+      if (!task) throw new Error("任务已被删除。");
+      this.requireState(task, ["completed"], "登记整理结果");
+      await this.save({ ...task, finalPath, updatedAt: nowIso() });
+    });
+  }
+
+  async organizeCompletedFile(plan: OrganizationPlan, move: () => Promise<OrganizationResult>): Promise<OrganizationResult> {
+    await this.initialize();
+    return this.lock(plan.taskId, async () => {
+      const task = await this.deps.repository.findById(plan.taskId);
+      if (!task) throw new Error("任务已被删除。");
+      if (!isUnorganizedTaskFile(task, plan.sourcePath)) throw new Error("该文件已整理或不属于当前下载任务。");
+      if ((task.organizedOutputs?.length ?? 0) >= 5000) throw new Error("该任务的整理记录已达到上限。");
+      const destination = downloadOutputPathKey(plan.destinationPath);
+      if (!destination || downloadOutputPathKey(plan.libraryRoot) === destination || !isPathInside(plan.libraryRoot, plan.destinationPath) ||
+          task.organizedOutputs?.some(({ destinationPath }) => downloadOutputPathKey(destinationPath) === destination)) {
+        throw new Error("整理目标无效或已登记。");
+      }
+      const result = await move();
+      if (result.status === "conflict") return result;
+      if (result.sourcePath !== plan.sourcePath || result.destinationPath !== plan.destinationPath) {
+        throw new Error("整理结果与选中的文件不一致，请核对实际位置。");
+      }
+      const { sourcePath, destinationPath } = result;
+      if (result.registered === true) {
+        const stored = await this.reloadTaskRecord(task.id);
+        if (!stored?.organizedOutputs?.some((item) => item.sourcePath === sourcePath && item.destinationPath === destinationPath)) {
+          throw new Error("无法确认刚才整理的文件已登记，请重新核对整理记录。");
+        }
+        return result;
+      }
+      try {
+        await this.save({ ...task, organizedOutputs: [...(task.organizedOutputs ?? []), { sourcePath, destinationPath }], updatedAt: nowIso() });
+      } catch (cause) {
+        throw new Error(`文件已整理到 ${destinationPath}，但下载记录未能更新。请保留文件并核对该位置。`, { cause });
+      }
+      return result;
+    });
+  }
+
+  async reloadOrganizedTasks(ids: readonly string[]): Promise<void> {
+    await this.initialize();
+    for (const id of new Set(ids)) await this.lock(id, () => this.reloadTaskRecord(id));
+  }
+
+  private async reloadTaskRecord(id: string): Promise<DownloadTask | undefined> {
+    const stored = await this.deps.repository.findById(id);
+    if (stored) {
+      this.tasks = this.tasks.map((item) => item.id === id ? stored : item);
+      this.emit();
+    }
+    return stored;
   }
 
   /** Serialize a native file+database change with task deletion and other UI actions. */
@@ -406,7 +472,8 @@ export class DownloadManager {
   async recordNamingResult(id: string, naming: DownloadNaming): Promise<void> {
     await this.initialize();
     await this.lock(id, async () => {
-      const task = this.current(id);
+      const task = await this.deps.repository.findById(id);
+      if (!task) throw new Error("任务已被删除。");
       this.requireState(task, ["completed"], "保存命名记录");
       await this.save({ ...task, naming, updatedAt: nowIso() });
     });

@@ -199,9 +199,7 @@ export class VndbProvider implements MetadataProvider {
         fields: VNDB_FIELDS,
         results: 1,
     });
-    const parsed = parseResponse(response.body);
-    const subject = parsed.results[0];
-    if (!subject) throw new VndbProviderError("not_found", "VNDB 条目不存在", 404);
+    const subject = parseExactVisualNovel(response.body, id);
     const media = toMedia(subject);
     return media;
     });
@@ -218,9 +216,7 @@ export class VndbProvider implements MetadataProvider {
         fields: VNDB_DETAIL_FIELDS,
         results: 1,
     });
-    const parsed = parseResponse(response.body);
-    const subject = parsed.results[0];
-    if (!subject) throw new VndbProviderError("not_found", "VNDB 条目不存在", 404);
+    const subject = parseExactVisualNovel(response.body, id);
 
     // Cast comes from the documented /character endpoint (stable fields);
     // a failure there degrades to details without a cast list.
@@ -301,6 +297,15 @@ function parseResponse(body: unknown) {
     throw new VndbProviderError("invalid_response", "VNDB 响应格式不符合预期");
   }
   return result.data;
+}
+
+function parseExactVisualNovel(body: unknown, expectedId: string) {
+  const { results } = parseResponse(body);
+  if (!results.length) throw new VndbProviderError("not_found", "VNDB 条目不存在", 404);
+  if (results.length !== 1 || results[0].id !== expectedId) {
+    throw new VndbProviderError("invalid_response", "VNDB 返回的作品 ID 与请求不匹配");
+  }
+  return results[0];
 }
 
 function parseVndbId(externalId: string): string {

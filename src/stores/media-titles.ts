@@ -1,47 +1,74 @@
-import { ref } from "vue";
+import { computed, onScopeDispose, ref } from "vue";
 import { defineStore } from "pinia";
 import type { Media } from "@/domain/media";
-import { applyReviewedMediaTitle, mediaTitleVariants } from "@/domain/media-titles";
+import { applyReviewedMediaTitle, exactTitleKey, mediaTitleVariants, reviewedDisplayTitle } from "@/domain/media-titles";
+import { isHanTitleVariant } from "@/domain/han-title-variants";
+import { displayNamePreferenceKey, parseDisplayNameBackup, portableDisplayNameId, serializeDisplayNameBackup, validDisplayName } from "@/domain/display-name-backup";
+import type { DisplayNamePreference } from "@/domain/display-name-backup";
+import { displayNameCatalogue, displayNameCatalogueKey, displayNameKey, sourceDisplayNameFromKey, sourceDisplayNameKey, type SourceDisplayNameIdentity } from "@/domain/source-display-name";
+import { repositoryStorageKeys, watchRepositoryChanges, withRepositoryWriteLock } from "@/shared/repository-changes";
+import { useSourceConfigStore } from "./source-config";
 
-const storageKey = "acgn-hub.media-titles.v1";
-const maxTitleLength = 160;
+const storageKey = repositoryStorageKeys["media-titles"];
 interface TitleRecord { preferred?: string; suggested?: string; sourceTitles: string[] }
+interface BackupResult { added: number; kept: number; missingCatalogues?: number; legacySourceNames?: number }
+type TitleTarget = string | Pick<Media, "id" | "metadata">;
+const titleKey = (target: TitleTarget): string => typeof target === "string" ? target : displayNameKey(target);
 
-function validTitle(value: unknown): value is string {
-  return typeof value === "string" && !!value.trim() && value.length <= maxTitleLength && !/[\u0000-\u001f\u007f]/u.test(value);
-}
-
-function readTitles(): Map<string, TitleRecord> {
+function readTitles(strict = false): Map<string, TitleRecord> {
   try {
     const data: unknown = JSON.parse(window.localStorage.getItem(storageKey) ?? "[]");
-    if (!Array.isArray(data)) return new Map();
+    if (!Array.isArray(data)) throw new Error("显示名称数据格式无效");
     const result = new Map<string, TitleRecord>();
     for (const entry of data) {
-      if (!Array.isArray(entry) || typeof entry[0] !== "string" || !entry[1] || typeof entry[1] !== "object") continue;
+      if (!Array.isArray(entry) || typeof entry[0] !== "string" || !entry[1] || typeof entry[1] !== "object" || Array.isArray(entry[1])) {
+        if (strict) throw new Error("显示名称记录格式无效");
+        continue;
+      }
       const [id, value] = entry;
-      const sourceTitles = Array.isArray(value.sourceTitles) ? value.sourceTitles.filter(validTitle).slice(0, 12) : [];
+      if (strict && (result.has(id) || (value.preferred !== undefined && !validDisplayName(value.preferred)))) {
+        throw new Error("显示名称记录无效");
+      }
+      const sourceTitles = Array.isArray(value.sourceTitles) ? value.sourceTitles.filter(validDisplayName).slice(0, 12) : [];
       result.set(id, { sourceTitles,
-        ...(validTitle(value.preferred) ? { preferred: value.preferred } : {}),
-        ...(validTitle(value.suggested) && sourceTitles.includes(value.suggested) ? { suggested: value.suggested } : {}) });
+        ...(validDisplayName(value.preferred) ? { preferred: value.preferred } : {}),
+        ...(validDisplayName(value.suggested) && sourceTitles.includes(value.suggested) ? { suggested: value.suggested } : {}) });
     }
     return result;
-  } catch { return new Map(); }
+  } catch {
+    if (strict) throw new Error("本机显示名称记录无法安全读取，原记录仍保留");
+    return new Map();
+  }
 }
 
 export const useMediaTitlesStore = defineStore("media-titles", () => {
+  const sources = useSourceConfigStore();
   const records = ref(readTitles());
+  const titleRevision = computed(() => JSON.stringify([...records.value]));
 
-  function update(id: string, record: TitleRecord): void {
-    const current = new Map(records.value);
-    if (record.preferred || record.suggested || record.sourceTitles.length) current.set(id, record);
-    else current.delete(id);
+  function persist(current: Map<string, TitleRecord>): void {
     window.localStorage.setItem(storageKey, JSON.stringify([...current]));
     records.value = current;
   }
 
+  function update(
+    id: string, change: (previous: TitleRecord | undefined) => TitleRecord | undefined, isCurrent?: () => boolean,
+  ): Promise<void> {
+    return withRepositoryWriteLock("media-titles", async () => {
+      if (isCurrent && !isCurrent()) return;
+      const current = readTitles(true);
+      const previous = current.get(id);
+      const next = change(previous);
+      if (JSON.stringify(next) === JSON.stringify(previous)) { records.value = current; return; }
+      if (next && (next.preferred || next.suggested || next.sourceTitles.length)) current.set(id, next);
+      else current.delete(id);
+      persist(current);
+    });
+  }
+
   function recognized(media: Media): Media {
     const base = applyReviewedMediaTitle(media);
-    const record = records.value.get(base.id);
+    const record = records.value.get(displayNameKey(base));
     if (!record) return base;
     const title = (base === media ? record.suggested : undefined) ?? base.title;
     return { ...base, title, aliases: [...new Set([...mediaTitleVariants(base), ...record.sourceTitles, title])] };
@@ -49,33 +76,110 @@ export const useMediaTitlesStore = defineStore("media-titles", () => {
 
   function apply(media: Media): Media {
     const base = recognized(media);
-    const preferred = records.value.get(media.id)?.preferred;
+    const preferred = records.value.get(displayNameKey(media))?.preferred;
     return preferred && preferred !== base.title ? { ...base, title: preferred, aliases: mediaTitleVariants(base) } : base;
   }
 
   function displayTitle(media: Media): string { return apply(media).title; }
+  function displayTitleForId(id: string | undefined, fallback: string, source?: SourceDisplayNameIdentity): string {
+    if (source) return records.value.get(sourceDisplayNameKey(source))?.preferred ?? fallback;
+    if (!id) return fallback;
+    const record = records.value.get(id);
+    return record?.preferred ?? reviewedDisplayTitle(id) ?? record?.suggested ?? fallback;
+  }
 
-  function setPreferred(id: string, input: string): void {
+  function findMatchingMediaIds(keyword: string): string[] {
+    const key = exactTitleKey(keyword);
+    if (!key) return [];
+    const exact: string[] = [];
+    const variants: string[] = [];
+    for (const [id, record] of records.value) {
+      if (id.startsWith("source-name:")) continue;
+      const options = record.preferred ? [record.preferred, ...record.sourceTitles] : record.sourceTitles;
+      if (options.some((name) => exactTitleKey(name) === key)) exact.push(id);
+      else if (options.some((name) => isHanTitleVariant(keyword, name))) variants.push(id);
+    }
+    return [...exact, ...variants];
+  }
+
+  async function setPreferred(target: TitleTarget, input: string): Promise<void> {
     const title = input.trim();
-    if (!validTitle(title)) throw new Error("请输入 1–160 字的显示名称");
-    update(id, { sourceTitles: [], ...records.value.get(id), preferred: title });
+    if (!validDisplayName(title)) throw new Error("请输入 1–160 字的显示名称");
+    await update(titleKey(target), (previous) => ({ sourceTitles: [], ...previous, preferred: title }));
   }
 
-  function resetPreferred(id: string): void {
-    const current = records.value.get(id);
-    if (current?.preferred) update(id, { sourceTitles: current.sourceTitles, suggested: current.suggested });
+  function resetPreferred(target: TitleTarget): Promise<void> {
+    return update(titleKey(target), (previous) => previous?.preferred ? { sourceTitles: previous.sourceTitles, suggested: previous.suggested } : previous);
   }
 
-  function rememberSources(id: string, options: string[], suggested: string | undefined, completeComparison: boolean): void {
-    const previous = records.value.get(id);
-    if (!options.length && !previous) return;
-    const nextSuggestion = suggested ?? (completeComparison ? undefined : previous?.suggested);
-    const sourceTitles = [...new Set([...(suggested ? [suggested] : []), ...(previous?.suggested ? [previous.suggested] : []),
-      ...options, ...(previous?.sourceTitles ?? [])].filter(validTitle))].slice(0, 12);
-    const next = { preferred: previous?.preferred, sourceTitles, suggested: nextSuggestion };
-    if (JSON.stringify(previous) !== JSON.stringify(next)) update(id, next);
+  function rememberSources(id: string, options: string[], suggested: string | undefined, completeComparison: boolean, isCurrent?: () => boolean): Promise<void> {
+    return update(id, (previous) => {
+      if (!options.length && !previous) return undefined;
+      const nextSuggestion = completeComparison ? suggested : previous?.suggested;
+      const sourceTitles = [...new Set([...(suggested ? [suggested] : []), ...(previous?.suggested ? [previous.suggested] : []),
+        ...options, ...(previous?.sourceTitles ?? [])].filter(validDisplayName))].slice(0, 12);
+      return { sourceTitles, preferred: previous?.preferred, suggested: nextSuggestion };
+    }, isCurrent);
   }
 
-  return { apply, recognized, displayTitle, setPreferred, resetPreferred, rememberSources,
-    hasPreferred: (id: string) => !!records.value.get(id)?.preferred };
+  function exportBackup(): { text: string; count: number; omitted: number } {
+    const preferences: DisplayNamePreference[] = [];
+    let omitted = 0;
+    for (const [id, record] of readTitles(true)) {
+      if (!record.preferred) continue;
+      const source = sourceDisplayNameFromKey(id);
+      if (portableDisplayNameId(id)) preferences.push({ id, title: record.preferred });
+      else if (source) preferences.push({ source, title: record.preferred });
+      else omitted++;
+    }
+    return { text: serializeDisplayNameBackup(preferences), count: preferences.length, omitted };
+  }
+
+  function prepareBackup(preferences: DisplayNamePreference[], catalogues: Set<string>) {
+    const current = readTitles(true);
+    const additions = new Map<string, string>();
+    let kept = 0;
+    let missingCatalogues = 0;
+    let legacySourceNames = 0;
+    for (const entry of preferences) {
+      if ("source" in entry) {
+        if (!catalogues.has(displayNameCatalogueKey(entry.source))) { missingCatalogues++; continue; }
+      } else if (!portableDisplayNameId(entry.id)) { legacySourceNames++; continue; }
+      const key = displayNamePreferenceKey(entry);
+      if (current.get(key)?.preferred) kept++;
+      else additions.set(key, entry.title);
+    }
+    const result: BackupResult = { added: additions.size, kept, ...(missingCatalogues ? { missingCatalogues } : {}),
+      ...(legacySourceNames ? { legacySourceNames } : {}) };
+    return { current, additions, result };
+  }
+
+  async function withBackupCatalogues<T>(preferences: DisplayNamePreference[], action: (catalogues: Set<string>) => T): Promise<T> {
+    if (!preferences.some((entry) => "source" in entry)) return action(new Set());
+    return sources.withCurrentConfigs(async (configs) => {
+      const catalogues = await Promise.all(configs.map((config) => displayNameCatalogue(config)));
+      return action(new Set(catalogues.flatMap((item) => item ? [displayNameCatalogueKey(item)] : [])));
+    });
+  }
+
+  async function previewBackup(text: string): Promise<BackupResult> {
+    const preferences = parseDisplayNameBackup(text);
+    return withBackupCatalogues(preferences, (catalogues) => prepareBackup(preferences, catalogues).result);
+  }
+
+  async function importBackup(text: string): Promise<BackupResult> {
+    const preferences = parseDisplayNameBackup(text);
+    return withBackupCatalogues(preferences, (catalogues) => withRepositoryWriteLock("media-titles", async () => {
+      const { current, additions, result } = prepareBackup(preferences, catalogues);
+      for (const [key, title] of additions) current.set(key, { sourceTitles: [], ...current.get(key), preferred: title });
+      if (additions.size) persist(current);
+      else records.value = current;
+      return result;
+    }));
+  }
+
+  onScopeDispose(watchRepositoryChanges("media-titles", () => { records.value = readTitles(); }));
+
+  return { apply, recognized, displayTitle, displayTitleForId, titleRevision, findMatchingMediaIds, setPreferred, resetPreferred, rememberSources, exportBackup, previewBackup, importBackup,
+    hasPreferred: (target: TitleTarget) => !!records.value.get(titleKey(target))?.preferred };
 });

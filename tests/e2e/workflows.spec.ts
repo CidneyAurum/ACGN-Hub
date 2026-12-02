@@ -1,7 +1,4 @@
-import { mkdir } from "node:fs/promises";
 import { test, expect, animeTitle, feedUrl, httpUrl, magnetUrl, torrentUrl, openHome, saveAnime, searchAnime, installPublicVideoNativeSimulation, publicVideoTitle, publicVideoBvid, publicVideoUrl } from "./fixtures";
-
-test.beforeAll(async () => { await mkdir(".work/e2e", { recursive: true }); });
 
 test("discovery calendar loads covers; the cover and title both open a useful detail page", async ({ page }) => {
   await openHome(page);
@@ -9,20 +6,20 @@ test("discovery calendar loads covers; the cover and title both open a useful de
   const featuredImage = page.locator(".spotlight-poster img");
   await expect(featuredImage).toBeVisible();
   await expect.poll(() => featuredImage.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
-  await page.screenshot({ path: ".work/e2e/home.png", fullPage: true });
+  await page.screenshot({ path: test.info().outputPath("home.png"), fullPage: true });
   await page.locator(".spotlight-poster").click();
   await expect(page.getByRole("heading", { name: animeTitle, exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "查找资源", exact: false }).first()).toBeVisible();
   await searchAnime(page);
   await expect(page.getByLabel("动画名称")).toHaveValue(animeTitle);
   await expect(page.locator(".poster-results-grid .poster-loaded")).toHaveCount(1);
-  await page.screenshot({ path: ".work/e2e/search-results.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("search-results.png"), fullPage: true, animations: "disabled" });
   await page.locator(".poster-results-grid .subject-name").first().click();
   await expect(page).toHaveURL(/#\/media\/bangumi/);
   await expect(page.getByRole("heading", { name: animeTitle, exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "登场角色", exact: true })).toBeVisible();
   await expect(page.getByText("菲伦", { exact: true })).toBeVisible();
-  await page.screenshot({ path: ".work/e2e/subject-detail.png", fullPage: true });
+  await page.screenshot({ path: test.info().outputPath("subject-detail.png"), fullPage: true });
 });
 
 test("tracking status and progress persist; the library filters real saved records", async ({ page }) => {
@@ -43,7 +40,7 @@ test("tracking status and progress persist; the library filters real saved recor
   await page.getByRole("button", { name: /^看过/ }).click();
   await expect(page.getByRole("heading", { name: "这个分组还没有作品" })).toBeVisible();
   await page.getByRole("button", { name: /^在看/ }).click();
-  await page.screenshot({ path: ".work/e2e/library-persisted.png", fullPage: true });
+  await page.screenshot({ path: test.info().outputPath("library-persisted.png"), fullPage: true });
 });
 
 test("a damaged local library cannot block opening a search result already selected by the user", async ({ page }) => {
@@ -89,7 +86,7 @@ test("direct source search confirms an exact manga before loading only its chapt
   await page.reload();
   await expect(page.locator(".subject-resource-item")).toHaveCount(1);
   expect(mockNetwork.sourceCalls.filter((path) => path.includes("/search/comic"))).toHaveLength(1);
-  await page.screenshot({ path: ".work/e2e/source-exact-manga.png", fullPage: true });
+  await page.screenshot({ path: test.info().outputPath("source-exact-manga.png"), fullPage: true });
 });
 
 test("a confirmed public submission keeps its stable BV URL and reaches a completed MP4 task", async ({ page }) => {
@@ -132,7 +129,7 @@ test("a confirmed public submission keeps its stable BV URL and reaches a comple
   await expect(page.locator(".local-downloads article.task-row")).toHaveCount(0);
   await page.getByRole("searchbox", { name: "搜索任务", exact: true }).fill("固定公开动画");
   await expect(task).toBeVisible();
-  await page.screenshot({ path: ".work/e2e/public-video-mp4-progress.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("public-video-mp4-progress.png"), fullPage: true, animations: "disabled" });
   await page.evaluate(() => {
     const bridge = window as typeof window & { __e2eCompletePublicVideoDownload?: () => void };
     if (!bridge.__e2eCompletePublicVideoDownload) throw new Error("Simulated native operation has not started");
@@ -143,7 +140,7 @@ test("a confirmed public submission keeps its stable BV URL and reaches a comple
   await expect(task).toContainText(".mp4");
   await expect(page.locator(".download-summary .summary-card").filter({ hasText: "已完成" }).locator("strong")).toHaveText("1");
   await expect(page.locator(".download-summary .summary-card").filter({ hasText: "正在进行" }).locator("strong")).toHaveText("0");
-  await page.screenshot({ path: ".work/e2e/public-video-mp4-completed.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("public-video-mp4-completed.png"), fullPage: true, animations: "disabled" });
   await page.reload();
   await expect(page.locator(".local-downloads article.task-row").filter({ hasText: publicVideoTitle }).locator('[data-state="completed"]')).toBeVisible();
 });
@@ -161,13 +158,13 @@ test("an explicit BV opens the provider-confirmed work even when the title is en
   expect(publicVideoTitle).not.toContain(publicVideoBvid);
   expect(inspected).toEqual([publicVideoUrl]);
   expect(mockNetwork.sourceCalls.filter((path) => path === "/x/web-interface/search/type")).toEqual([]);
-  await page.screenshot({ path: ".work/e2e/public-video-bv-exact-candidate.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("public-video-bv-exact-candidate.png"), fullPage: true, animations: "disabled" });
   await candidate.getByRole("button", { name: "选择作品并查看资源", exact: true }).click();
   await expect(page.getByRole("heading", { name: publicVideoTitle, exact: true }).first()).toBeVisible();
   await expect(page.locator(".subject-resource-item")).toHaveCount(1);
   await expect(page.locator(".subject-resource-item")).toContainText("1080p");
   expect(inspected).toEqual([publicVideoUrl, publicVideoUrl]);
-  await page.screenshot({ path: ".work/e2e/public-video-bv-exact-detail.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("public-video-bv-exact-detail.png"), fullPage: true, animations: "disabled" });
 });
 
 test("pasting a public submission into downloads routes to its source instead of downloading HTML", async ({ page, mockNetwork }) => {
@@ -188,7 +185,7 @@ test("pasting a public submission into downloads routes to its source instead of
   await page.getByRole("button", { name: "启用此来源并搜索", exact: true }).click();
   await expect(page.getByRole("heading", { name: publicVideoTitle, exact: true })).toBeVisible();
   expect(inspected).toEqual([publicVideoUrl]);
-  await page.screenshot({ path: ".work/e2e/downloads-public-video-source-routing.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("downloads-public-video-source-routing.png"), fullPage: true, animations: "disabled" });
 });
 
 test("an invalid BV does not turn unrelated public-search results into arbitrary work choices", async ({ page, mockNetwork }) => {
@@ -259,7 +256,7 @@ test("default Magnet and Torrent tasks use the built-in aria2 without qBittorren
   expect(mockNetwork.calls.filter((call) => call.method === "aria2.addUri")).toHaveLength(2);
   await expect(page.locator("article.task-row").filter({ hasText: "磁力链接" })).toHaveCount(1);
   await expect(page.locator("article.task-row").filter({ hasText: "种子文件" })).toHaveCount(1);
-  await page.screenshot({ path: ".work/e2e/bt-default-aria2.png", fullPage: true });
+  await page.screenshot({ path: test.info().outputPath("bt-default-aria2.png"), fullPage: true });
 });
 
 test("settings validate paths and expose qBittorrent as an optional advanced engine", async ({ page, mockNetwork }) => {

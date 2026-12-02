@@ -52,7 +52,7 @@ test("download rows distinguish torrent, metadata, engine slots, zero peers, tra
   await expect(row("原始错误码样本").locator('[data-state="failed"]')).toBeVisible();
   await expect(row("原始错误码样本")).toContainText("错误码：7");
   expect(mockNetwork.calls.some((call) => call.method === "aria2.addUri")).toBe(false);
-  await page.screenshot({ path: ".work/e2e/download-phase-diagnostics.png", fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: test.info().outputPath("download-phase-diagnostics.png"), fullPage: true, animations: "disabled" });
 });
 
 test("an outstanding task action disables repeated writes and submits pause only once", async ({ page, mockNetwork }) => {

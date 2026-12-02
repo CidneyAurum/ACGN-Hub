@@ -7,7 +7,7 @@ import { MemoryCache } from "./memory-cache";
 import { MinIntervalLimiter, type Sleep } from "./rate-limiter";
 import { createJsonFetcher, type JsonFetcher } from "./json-transport";
 import { classifyBangumiBook } from "./bangumi-book-kind";
-import { applyReviewedMediaTitle, findReviewedMediaTitle } from "@/domain/media-titles";
+import { applyReviewedMediaTitle, findReviewedMediaTitle, verifiedSearchIdentity } from "@/domain/media-titles";
 
 const BANGUMI_API = "https://api.bgm.tv/v0";
 const BANGUMI_ANIME_TYPE = 2;
@@ -120,7 +120,7 @@ export class BangumiProvider implements MetadataProvider {
       const loadReviewed = async (): Promise<Media | undefined> => {
         if (!reviewedId) return;
         const known = await this.getById(reviewedId).catch(() => undefined);
-        if (known?.id === reviewedId && known.type === type && (known.metadata.raw as { nsfw?: boolean } | undefined)?.nsfw !== true) return known;
+        if (known && verifiedSearchIdentity(known, reviewedId, type)) return known;
       };
       let media: Media[];
       try {
@@ -151,7 +151,7 @@ export class BangumiProvider implements MetadataProvider {
     return this.cache.getOrLoad<Media>(cacheKey, 60 * 60 * 1000, async () => {
 
       const response = await this.request(`${BANGUMI_API}/subjects/${id}`, "GET");
-      const subject = parseSubject(response.body);
+      const subject = parseSubject(response.body, id);
       const type = classifySubject(subject);
       if (!type) throw new BangumiProviderError("bad_request", "指定条目类型暂不支持");
       const media = toMedia(subject, type);
@@ -170,7 +170,7 @@ export class BangumiProvider implements MetadataProvider {
     return this.cache.getOrLoad<MediaDetails>(cacheKey, 60 * 60 * 1000, async () => {
 
       const response = await this.request(`${BANGUMI_API}/subjects/${id}`, "GET");
-      const subject = parseSubject(response.body);
+      const subject = parseSubject(response.body, id);
 
       let characters: MediaDetails["characters"] = [];
       try {
@@ -269,10 +269,13 @@ function errorForStatus(status: number): BangumiProviderError {
   return new BangumiProviderError("network", `Bangumi API HTTP ${status}`, status);
 }
 
-function parseSubject(body: unknown) {
+function parseSubject(body: unknown, expectedId: number) {
   const result = subjectSchema.safeParse(body);
   if (!result.success) {
     throw new BangumiProviderError("invalid_response", "Bangumi 条目响应格式不符合预期");
+  }
+  if (result.data.id !== expectedId) {
+    throw new BangumiProviderError("invalid_response", "Bangumi 返回的作品 ID 与请求不匹配");
   }
   return result.data;
 }

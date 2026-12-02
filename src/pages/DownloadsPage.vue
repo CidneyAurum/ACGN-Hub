@@ -4,10 +4,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { useDownloadStore } from "@/stores/download";
 import { loadSettings } from "@/shared/settings";
 import type { DownloadTask } from "@/domain/download";
-import { getCompletedDownloadFiles, getCompletedDownloadOutputs, type DownloadOutput } from "@/domain/download-output";
+import { getCompletedDownloadFiles, getCompletedDownloadOutputs, unorganizedDownloadPaths, type DownloadOutput } from "@/domain/download-output";
 import type { LocalDownloadTask } from "@/domain/local-download";
 import { isAndroidRuntime, isTauriRuntime } from "@/shared/runtime";
 import { useLocalDownloadStore } from "@/stores/local-download";
+import { useMediaTitlesStore } from "@/stores/media-titles";
 import { useRouter } from "vue-router";
 import { parsePublicVideoInput } from "@/infrastructure/sources/public-video-source-provider";
 import { getLocalViewerKind } from "@/domain/local-viewer";
@@ -19,6 +20,7 @@ const store = useDownloadStore();
 const readingResources = ref<ResourceItem[]>([]);
 const android = isAndroidRuntime();
 const localStore = useLocalDownloadStore();
+const mediaTitles = useMediaTitlesStore();
 const router = useRouter();
 const url = ref("");
 const initialSettings = loadSettings();
@@ -68,7 +70,7 @@ const visibleTasks = computed(() => store.tasks.filter((task) => {
   if (taskFilter.value === "completed" && task.state !== "completed") return false;
   if (taskFilter.value === "failed" && task.state !== "failed") return false;
   const query = taskQuery.value.trim().toLocaleLowerCase();
-  return !query || [task.filename, task.sourceName, task.sourceUrl, task.naming?.originalFileName, task.naming?.currentFileName, ...task.files]
+  return !query || [task.filename, task.sourceName, task.sourceUrl, task.naming?.originalFileName, task.naming?.currentFileName, ...task.files, ...(task.organizedOutputs ?? []).map(({ destinationPath }) => destinationPath)]
     .some((value) => value?.toLocaleLowerCase().includes(query));
 }));
 const visibleLocalTasks = computed(() => localStore.tasks.filter((task) => {
@@ -304,8 +306,10 @@ function nameError(editor: NameEditor): string {
 
 async function openNameEditor(task: DownloadTask): Promise<void> {
   if (taskBusy(task)) return;
-  nameEditors.value[task.id] = { filePath: task.files.length === 1 ? task.files[0] : "", newFileName: "", reason: "", loading: false, error: "" };
-  if (task.files.length === 1) await previewName(task);
+  const files = unorganizedDownloadPaths(task);
+  if (!files.length) return;
+  nameEditors.value[task.id] = { filePath: files.length === 1 ? files[0] : "", newFileName: "", reason: "", loading: false, error: "" };
+  if (files.length === 1) await previewName(task);
 }
 
 async function previewName(task: DownloadTask): Promise<void> {
@@ -428,7 +432,7 @@ function rebuildLocalRecords(): void {
   <section v-if="completedSeries.length" class="download-series-library" aria-label="按作品观看">
     <div class="card-heading"><div><h3>按作品观看</h3><p class="muted">已完成的话、集和卷放在一起，进入后可按顺序接续。</p></div></div>
     <div class="download-series-grid"><article v-for="group in completedSeries" :key="group.items[0].route.path + group.items[0].path" class="download-series-card">
-      <span>{{ group.items[0].kind === 'comic' ? '漫画' : group.items[0].kind === 'text' ? '轻小说' : '动画 / 视频' }}</span><h4>{{ group.title }}</h4><p>{{ group.items.length }} {{ group.items[0].kind === 'text' ? '卷' : '话 / 集' }}已下载</p>
+      <span>{{ group.items[0].kind === 'comic' ? '漫画' : group.items[0].kind === 'text' ? '轻小说' : '动画 / 视频' }}</span><h4>{{ mediaTitles.displayTitleForId(group.mediaId, group.title, group.sourceDisplayName) }}</h4><p>{{ group.items.length }} {{ group.items[0].kind === 'text' ? '卷' : '话 / 集' }}已下载</p>
       <RouterLink class="small-button primary-button" :to="group.items[0].route">{{ group.items[0].kind === 'video' ? '开始播放' : '开始阅读' }}</RouterLink>
       <details v-if="group.items.length > 1"><summary>已下载目录</summary><RouterLink v-for="item in group.items" :key="item.id + item.path" :to="item.route">{{ item.unitTitle || item.title }}</RouterLink></details>
     </article></div>
@@ -437,6 +441,11 @@ function rebuildLocalRecords(): void {
   <section v-if="localStore.error" class="card" role="alert"><p class="error-message">{{ localStore.error }}</p><div class="form-footer"><button class="ghost-button" type="button" @click="exportLocalRecords">导出原始记录</button><button v-if="localStore.persistencePending" class="ghost-button" :disabled="pendingTaskActions.has('local-persistence')" type="button" @click="retryLocalPersistence">{{ pendingTaskActions.has('local-persistence') ? '保存中…' : '重试保存记录' }}</button><button class="ghost-button" :disabled="localStore.persistencePending || pendingTaskActions.has('local-persistence')" type="button" @click="rebuildLocalRecords">备份并重建记录</button></div><p class="hint">{{ localStore.persistencePending ? '先保存或导出本次窗口中的记录，再关闭应用。已生成的文件不会删除。' : '只处理任务记录；已有 MP4、TXT、CBZ 和下载文件不会被删除。' }}</p></section>
   <p v-if="recoveryMessage" class="success-message" role="status">{{ recoveryMessage }}</p>
   <p v-if="store.namingRecoveryMessage" class="error-message" role="alert">{{ store.namingRecoveryMessage }}</p>
+  <section v-if="store.organizationRecoveryMessage || store.organizedReadingPending" class="card">
+    <p v-if="store.organizationRecoveryMessage" class="error-message" role="alert">{{ store.organizationRecoveryMessage }}</p>
+    <p v-if="store.organizedReadingPending" class="hint" role="status">部分已整理文件的续读进度仍待补写。</p>
+    <RouterLink class="small-link" to="/organizer">前往自动整理核对</RouterLink>
+  </section>
 
   <div class="summary-grid download-summary"><button type="button" class="summary-card" @click="taskFilter = 'all'"><span>全部下载</span><strong>{{ taskCount }}</strong><small>本机任务记录</small></button><button type="button" class="summary-card" @click="taskFilter = 'active'"><span>正在进行</span><strong>{{ activeCount }}</strong><small>准备、下载、合并与暂停</small></button><button type="button" class="summary-card" @click="taskFilter = 'completed'"><span>已完成</span><strong>{{ completedCount }}</strong><small>可打开成品文件</small></button><button type="button" class="summary-card" @click="taskFilter = 'failed'"><span>需要处理</span><strong>{{ failedCount }}</strong><small>查看错误后重试</small></button></div>
 
@@ -509,7 +518,7 @@ function rebuildLocalRecords(): void {
           <p v-if="task.state === 'completed' && task.engineId === 'qbittorrent' && task.files.length" class="hint">请在 qBittorrent 中修改名称，以保留做种与文件对应关系。</p>
           <details v-if="task.naming?.originalFileName" class="task-download-details naming-history"><summary>查看原名记录</summary><p>原名：{{ task.naming.originalFileName }}</p><p v-if="task.naming.originalPath">原位置：{{ task.naming.originalPath }}</p><p v-if="task.naming.currentFileName">命名记录：{{ task.naming.currentFileName }}</p></details>
           <form v-if="nameEditors[task.id]" class="completed-name-editor" aria-label="成品名称预览" @submit.prevent="confirmName(task)">
-            <label v-if="task.files.length > 1"><span>选择成品文件</span><select v-model="nameEditors[task.id].filePath" :disabled="nameEditors[task.id].loading || taskBusy(task)" @change="previewName(task)"><option value="">先选择一个文件</option><option v-for="path in task.files" :key="path" :value="path">{{ path }}</option></select></label>
+            <label v-if="unorganizedDownloadPaths(task).length > 1"><span>选择成品文件</span><select v-model="nameEditors[task.id].filePath" :disabled="nameEditors[task.id].loading || taskBusy(task)" @change="previewName(task)"><option value="">先选择一个文件</option><option v-for="path in unorganizedDownloadPaths(task)" :key="path" :value="path">{{ path }}</option></select></label>
             <template v-if="nameEditors[task.id].filePath">
               <p class="hint">当前文件：{{ fileName(nameEditors[task.id].filePath) }}</p>
               <label><span>成品文件名</span><input v-model="nameEditors[task.id].newFileName" :disabled="nameEditors[task.id].loading || taskBusy(task)" type="text" maxlength="180" autocomplete="off" /></label>
@@ -520,7 +529,7 @@ function rebuildLocalRecords(): void {
               <p v-if="!isTauriRuntime()" class="hint">浏览器可预览名称，实际改名请使用桌面版。</p>
             </template>
             <p v-else class="hint">多文件任务逐项确认，不会把所有文件命名成同一集。</p>
-            <div class="task-actions"><button class="small-button" :disabled="!isTauriRuntime() || nameEditors[task.id].loading || taskBusy(task) || !!nameError(nameEditors[task.id]) || !!store.namingRecoveryMessage" type="submit">确认改名</button><button class="small-button" :disabled="taskBusy(task)" type="button" @click="delete nameEditors[task.id]">取消</button></div>
+            <div class="task-actions"><button class="small-button" :disabled="!isTauriRuntime() || nameEditors[task.id].loading || taskBusy(task) || !!nameError(nameEditors[task.id]) || !!store.namingRecoveryMessage || !!store.organizationRecoveryMessage || store.organizationRecoveryBusy" type="submit">确认改名</button><button class="small-button" :disabled="taskBusy(task)" type="button" @click="delete nameEditors[task.id]">取消</button></div>
           </form>
           <details v-if="task.infoHash" class="task-download-details"><summary>查看下载标识</summary><code>{{ task.infoHash }}</code></details>
         </div>
@@ -531,18 +540,18 @@ function rebuildLocalRecords(): void {
             <button v-if="!android" class="small-button" :disabled="!isTauriRuntime() || taskBusy(task) || !selectedOutput(task)" :title="selectedOutput(task)?.path || '先选择需要打开的文件'" type="button" @click="openTaskOutput(task)">打开文件</button>
             <button v-else class="small-button" :disabled="taskBusy(task) || !selectedOutput(task)" type="button" @click="shareTaskOutput(task)">导出/分享</button>
           </template>
-          <button v-if="task.state === 'completed' && task.engineId === 'aria2' && task.files.length" class="small-button" :disabled="taskBusy(task) || !!store.namingRecoveryMessage" type="button" @click="openNameEditor(task)">{{ task.naming?.status === 'renamed' ? '修改名称' : '自动命名' }}</button>
+          <button v-if="task.state === 'completed' && task.engineId === 'aria2' && unorganizedDownloadPaths(task).length" class="small-button" :disabled="taskBusy(task) || !!store.namingRecoveryMessage || !!store.organizationRecoveryMessage || store.organizationRecoveryBusy" type="button" @click="openNameEditor(task)">{{ task.naming?.status === 'renamed' ? '修改名称' : '自动命名' }}</button>
           <button v-if="['queued', 'downloading'].includes(task.state)" class="small-button" :disabled="pendingTaskActions.has(task.id)" type="button" @click="taskAction(task.id, () => store.pause(task))">暂停</button>
           <button v-if="task.state === 'paused'" class="small-button" :disabled="pendingTaskActions.has(task.id)" type="button" @click="taskAction(task.id, () => store.resume(task))">继续</button>
           <button v-if="['failed', 'cancelled'].includes(task.state)" class="small-button" :disabled="pendingTaskActions.has(task.id)" type="button" @click="taskAction(task.id, () => store.retry(task))">重试</button>
           <button v-if="statusUnavailable(task)" class="small-button" :disabled="pendingTaskActions.has(task.id)" type="button" @click="taskAction(task.id, () => store.refreshAll())">刷新状态</button>
           <RouterLink v-if="task.mediaId && (task.state === 'failed' || task.stage === 'connecting')" class="small-button" :to="'/media/' + encodeURIComponent(task.mediaId)">查找其它资源</RouterLink>
           <button v-if="!android" class="small-button" type="button" @click="openDirectory(task)">下载目录</button>
-          <button v-if="!android && task.tempPath" class="small-button" type="button" @click="openPath(task.tempPath, '临时目录')">临时目录</button>
+          <button v-if="!android && task.tempPath && unorganizedDownloadPaths(task, [task.tempPath]).length" class="small-button" type="button" @click="openPath(task.tempPath, '临时目录')">临时目录</button>
           <button v-if="!android && task.finalPath" class="small-button" type="button" @click="openPath(task.finalPath, '最终目录')">最终目录</button>
           <template v-if="['completed', 'failed', 'cancelled'].includes(task.state)">
-            <button class="small-button" :disabled="taskBusy(task)" type="button" @click="removeTask(task, false)">删记录</button>
-            <button v-if="isTauriRuntime() && task.files.length" class="small-button danger" :disabled="taskBusy(task)" type="button" @click="removeTask(task, true)">删记录和文件</button>
+            <button class="small-button" :disabled="taskBusy(task) || !!store.organizationRecoveryMessage || store.organizationRecoveryBusy" type="button" @click="removeTask(task, false)">删记录</button>
+            <button v-if="isTauriRuntime() && task.files.length && !task.finalPath && !task.organizedOutputs?.length" class="small-button danger" :disabled="taskBusy(task) || !!store.organizationRecoveryMessage || store.organizationRecoveryBusy" type="button" @click="removeTask(task, true)">删记录和文件</button>
           </template>
           <button v-if="['queued', 'downloading', 'paused'].includes(task.state)" class="small-button danger" :disabled="pendingTaskActions.has(task.id)" type="button" @click="taskAction(task.id, () => store.cancel(task))">取消</button>
         </div>

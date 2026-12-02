@@ -1,6 +1,8 @@
 import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import type { LocalDownloadKind, LocalDownloadStage, LocalDownloadTask } from "@/domain/local-download";
+import type { LocalFileFingerprint } from "@/domain/local-viewer";
+import { checkLocalMediaFiles } from "@/infrastructure/media/local-viewer-service";
 import { isTauriRuntime, newId, nowIso } from "@/shared/runtime";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -13,6 +15,7 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
   const runningIds = ref(new Set<string>());
   const settlements = new Map<string, boolean>();
   const cleanupInFlight = new Map<string, Promise<void>>();
+  const fingerprintChecks = new Map<string, symbol>();
   const cleaningPaths = new Set<string>();
   let initialized = false;
   let storageWritable = false;
@@ -29,6 +32,8 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
       error.value = "";
       tasks.value = saved.map((task) => ({
             ...task,
+            outputFingerprint: task.stage === "completed" && isOutputFingerprint(task.outputFingerprint)
+              ? task.outputFingerprint : undefined,
             ...(isActive(task.stage) ? { stage: "failed" as const, error: "上次任务未能确认完成，文件可能已经生成。请先检查记录中的输出路径，再决定是否重新下载。", updatedAt: nowIso() } : {}),
             // Older versions registered the final path before creating it.
             // Failed/interrupted records cannot prove that they own a file.
@@ -92,6 +97,7 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
       updatedAt: timestamp,
     };
     persist([task, ...tasks.value]);
+    fingerprintChecks.delete(outputKey);
     runningIds.value.add(task.id);
     return task.id;
   }
@@ -149,7 +155,30 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
       update(id, { detail: "已取消，当前步骤生成的文件已清理" });
       return false;
     }
+    if (storageWritable && task.kind !== "video" && isTauriRuntime()) void captureOutputFingerprint(finished);
     return true;
+  }
+
+  async function captureOutputFingerprint(task: LocalDownloadTask): Promise<void> {
+    const outputKey = pathKey(task.outputPath);
+    const check = Symbol();
+    fingerprintChecks.set(outputKey, check);
+    try {
+      const result = await checkLocalMediaFiles([{ path: task.outputPath, allowedRoot: task.directory }]);
+      const fingerprint = result?.[0];
+      if (!isOutputFingerprint(fingerprint) || fingerprintChecks.get(outputKey) !== check ||
+        ownedOutputPath(task.id) !== task.outputPath || !storageWritable) return;
+      // An optional update must not overwrite history modified by another window.
+      if (localStorage.getItem(STORAGE_KEY) !== JSON.stringify(tasks.value)) return;
+      const { sizeBytes, modifiedAt } = fingerprint;
+      const next = tasks.value.map((item) => item.id === task.id ? { ...item, outputFingerprint: { sizeBytes, modifiedAt } } : item);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      tasks.value = next;
+    } catch {
+      // Completing the file and storing its optional verification data are independent.
+    } finally {
+      if (fingerprintChecks.get(outputKey) === check) fingerprintChecks.delete(outputKey);
+    }
   }
 
   async function fail(id: string, error: string): Promise<void> {
@@ -319,6 +348,13 @@ function isActive(stage: LocalDownloadStage): boolean {
   return stage === "preparing" || stage === "downloading" || stage === "packaging";
 }
 
+function isOutputFingerprint(value: unknown): value is LocalFileFingerprint {
+  if (!value || typeof value !== "object") return false;
+  const fingerprint = value as Partial<LocalFileFingerprint>;
+  return typeof fingerprint.sizeBytes === "number" && Number.isSafeInteger(fingerprint.sizeBytes) && fingerprint.sizeBytes > 0 &&
+    typeof fingerprint.modifiedAt === "string" && !!fingerprint.modifiedAt && fingerprint.modifiedAt.length <= 128;
+}
+
 function isLocalDownloadTask(value: unknown): value is LocalDownloadTask {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const task = value as Partial<LocalDownloadTask>;
@@ -330,7 +366,7 @@ function isLocalDownloadTask(value: unknown): value is LocalDownloadTask {
     [task.detail, task.error].every((item) => item === undefined || typeof item === "string") &&
     (task.reading === undefined || (task.reading && typeof task.reading === "object" && !Array.isArray(task.reading)
       && typeof task.reading.seriesTitle === "string" && task.reading.seriesTitle.trim().length > 0
-      && [task.reading.mediaId, task.reading.editionId, task.reading.unitTitle].every((item) => item === undefined || typeof item === "string")
+      && [task.reading.mediaId, task.reading.resourceId, task.reading.editionId, task.reading.unitTitle].every((item) => item === undefined || typeof item === "string")
       && (task.reading.unitNumber === undefined || (typeof task.reading.unitNumber === "number" && Number.isFinite(task.reading.unitNumber) && task.reading.unitNumber >= 0)))) &&
     (task.cleanupPaths === undefined || (Array.isArray(task.cleanupPaths) && task.cleanupPaths.every((item) => item && typeof item.path === "string" && typeof item.allowedRoot === "string" && item.path.length > 0 && item.allowedRoot.length > 0)));
 }

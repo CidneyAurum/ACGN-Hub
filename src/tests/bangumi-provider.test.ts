@@ -53,6 +53,24 @@ describe("BangumiProvider", () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["getById", "getDetails"] as const)("rejects the wrong subject ID in %s before caching or supplementary requests", async (method) => {
+    const request = fetcher(
+      response(200, { ...bangumiDetailsFixture, id: 54321 }),
+      response(200, bangumiDetailsFixture),
+      response(200, bangumiCharactersFixture),
+      response(200, bangumiPersonsFixture),
+    );
+    const provider = new BangumiProvider({ fetcher: request, minIntervalMs: 0 });
+
+    await expect(provider[method]("bangumi:12345")).rejects.toMatchObject({ code: "invalid_response" });
+    expect(request.mock.calls.map(([url]) => url)).toEqual(["https://api.bgm.tv/v0/subjects/12345"]);
+
+    const expected = method === "getById" ? { id: "bangumi:12345" } : { externalId: "12345" };
+    await expect(provider[method]("12345")).resolves.toMatchObject(expected);
+    await expect(provider[method]("bangumi:12345")).resolves.toMatchObject(expected);
+    expect(request).toHaveBeenCalledTimes(method === "getById" ? 2 : 4);
+  });
+
   it("retries a rate-limited request", async () => {
     const request = fetcher(response(429, {}), response(200, bangumiSearchFixture));
     const provider = new BangumiProvider({ fetcher: request, minIntervalMs: 0, maxRetries: 1, sleep: async () => {} });

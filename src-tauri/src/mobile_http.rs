@@ -5,9 +5,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-#[cfg(not(unix))]
-use std::io::Read;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,6 +14,7 @@ use tauri::Manager;
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_ACTIVE: usize = 3;
+const MAX_RECORD_BYTES: usize = 256 * 1024;
 const AUTO_RETRIES: usize = 2;
 const MAX_RETRY_AFTER_SECONDS: u64 = 15;
 static NONCE: AtomicU64 = AtomicU64::new(0);
@@ -262,7 +261,19 @@ fn partial_path(root: &Path, id: &str) -> PathBuf {
 }
 
 fn persist(root: &Path, record: &Record) -> Result<(), String> {
-    let path = record_path(root, &record.id);
+    persist_record_bytes(root, &record.id, &record_bytes(record)?)
+}
+
+fn record_bytes(record: &Record) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(record).map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_RECORD_BYTES {
+        return Err("安卓下载记录超过 256 KiB".into());
+    }
+    Ok(bytes)
+}
+
+fn persist_record_bytes(root: &Path, id: &str, bytes: &[u8]) -> Result<(), String> {
+    let path = record_path(root, id);
     if fs::symlink_metadata(&path)
         .is_ok_and(|metadata| !metadata.is_file() || metadata.file_type().is_symlink())
     {
@@ -270,7 +281,7 @@ fn persist(root: &Path, record: &Record) -> Result<(), String> {
     }
     let temporary = root.join(".http-tasks").join(format!(
         ".{}-{}-{}.tmp",
-        record.id,
+        id,
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -283,7 +294,7 @@ fn persist(root: &Path, record: &Record) -> Result<(), String> {
             .create_new(true)
             .open(&temporary)
             .map_err(|error| error.to_string())?;
-        serde_json::to_writer(&mut file, record).map_err(|error| error.to_string())?;
+        file.write_all(bytes).map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
         drop(file);
         replace_record_file(&temporary, &path).map_err(|error| format!("保存下载进度失败：{error}"))
@@ -301,17 +312,56 @@ fn replace_record_file(source: &Path, target: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn replace_record_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    replace_record_file_with_wait(source, target, std::thread::sleep)
+}
+
+#[cfg(windows)]
+fn replace_record_file_with_wait(
+    source: &Path,
+    target: &Path,
+    mut wait: impl FnMut(Duration),
+) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
     #[link(name = "kernel32")]
     extern "system" {
         fn MoveFileExW(source: *const u16, target: *const u16, flags: u32) -> i32;
     }
-    let source: Vec<_> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let target: Vec<_> = target.as_os_str().encode_wide().chain(Some(0)).collect();
-    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0x9) } == 0 {
-        return Err(std::io::Error::last_os_error());
+    let source_wide: Vec<_> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let target_wide: Vec<_> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+    let replace = || {
+        if unsafe {
+            MoveFileExW(
+                source_wide.as_ptr(),
+                target_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    // Sharing without FILE_SHARE_DELETE can surface as either Windows error.
+    // Retry the same durable temporary file and bound the time under the task lock.
+    for delay in [10, 20, 40, 80] {
+        let error = match replace() {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        if !matches!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION))
+            || fs::symlink_metadata(target).is_ok_and(|metadata| {
+                metadata.permissions().readonly() || !metadata.is_file() || metadata.file_type().is_symlink()
+            })
+        {
+            return Err(error);
+        }
+        wait(Duration::from_millis(delay));
     }
-    Ok(())
+    replace()
 }
 
 fn same_published_file(part: &Path, target: &Path) -> Result<bool, String> {
@@ -489,6 +539,37 @@ fn headers(raw: Option<HashMap<String, String>>) -> Result<HashMap<String, Strin
     Ok(output)
 }
 
+fn read_record(root: &Path, id: &str) -> Result<Record, String> {
+    let path = record_path(root, id);
+    let metadata = fs::symlink_metadata(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            "没有找到安卓下载记录；请从资源页重新添加".to_string()
+        } else {
+            format!("读取安卓下载记录失败：{error}")
+        }
+    })?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > MAX_RECORD_BYTES as u64
+    {
+        return Err("安卓下载记录无效".into());
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    fs::File::open(path)
+        .map_err(|error| error.to_string())?
+        .take(MAX_RECORD_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_RECORD_BYTES {
+        return Err("安卓下载记录无效".into());
+    }
+    let record: Record = serde_json::from_slice(&bytes).map_err(|_| "安卓下载记录损坏")?;
+    if record.version != 1 || record.id != id {
+        return Err("安卓下载记录版本或编号不匹配".into());
+    }
+    Ok(record)
+}
+
 fn load(app: &tauri::AppHandle, id: &str) -> Result<Arc<Task>, String> {
     valid_id(id)?;
     // Serialize cold restoration and registration. No task record lock is
@@ -498,27 +579,25 @@ fn load(app: &tauri::AppHandle, id: &str) -> Result<Arc<Task>, String> {
         return Ok(task.clone());
     }
     let root = private_root(app)?;
-    let path = record_path(&root, id);
-    let metadata = fs::symlink_metadata(&path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            "没有找到安卓下载记录；请从资源页重新添加".to_string()
-        } else {
-            format!("读取安卓下载记录失败：{error}")
-        }
-    })?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > 32 * 1024 {
-        return Err("安卓下载记录无效".into());
-    }
-    let mut record: Record =
-        serde_json::from_slice(&fs::read(path).map_err(|error| error.to_string())?)
-            .map_err(|_| "安卓下载记录损坏")?;
-    if record.version != 1 || record.id != id {
-        return Err("安卓下载记录版本或编号不匹配".into());
-    }
+    let record = restore_record(&root, id)?;
+    let control = if record.status.state == "cancelled" { 2 } else { 1 };
+    let task = Arc::new(Task {
+        root,
+        record: Mutex::new(record),
+        control: AtomicU8::new(control),
+        running: AtomicBool::new(false),
+        changed: tokio::sync::Notify::new(),
+    });
+    tasks.insert(id.to_string(), task.clone());
+    Ok(task)
+}
+
+fn restore_record(root: &Path, id: &str) -> Result<Record, String> {
+    let mut record = read_record(root, id)?;
     network::public_url(&reqwest::Url::parse(&record.url).map_err(|_| "下载记录地址无效")?)?;
     record.headers = headers(Some(record.headers))?;
-    let target = normalize_record_destination(&root, &mut record)?;
-    recover_publication(&root, &mut record)?;
+    let target = normalize_record_destination(root, &mut record)?;
+    recover_publication(root, &mut record)?;
     if record.status.state == "completed" && !target.is_file() {
         record.status.state = "failed".into();
         record.status.error = Some("已下载文件已移动或删除".into());
@@ -528,10 +607,10 @@ fn load(app: &tauri::AppHandle, id: &str) -> Result<Arc<Task>, String> {
     }
     // A crash after recording completion but before unlinking the staging name
     // must not keep the whole file alive after the user later removes its output.
-    let _ = cleanup_completed_partial(&root, &record);
+    let _ = cleanup_completed_partial(root, &record);
     if record.status.state == "cancelled" {
         // Cancellation was already committed before the previous process quit.
-        let _ = fs::remove_file(partial_path(&root, id));
+        let _ = fs::remove_file(partial_path(root, id));
     }
     if matches!(
         record.status.state.as_str(),
@@ -540,23 +619,15 @@ fn load(app: &tauri::AppHandle, id: &str) -> Result<Arc<Task>, String> {
         record.status.state = "paused".into();
         record.status.stage = "queued_engine".into();
         record.status.error = Some("应用曾退出，前台下载已暂停；点击继续可断点续传".into());
-        record.status.completed_bytes = fs::metadata(partial_path(&root, id))
+        record.status.completed_bytes = fs::metadata(partial_path(root, id))
             .map(|metadata| metadata.len())
             .unwrap_or(0);
     }
     record.status.speed_bytes_per_second = 0;
     record.status.connections = 0;
     // Persist normalization of pre-fix aliases as well as interrupted state.
-    persist(&root, &record)?;
-    let task = Arc::new(Task {
-        root,
-        record: Mutex::new(record),
-        control: AtomicU8::new(1),
-        running: AtomicBool::new(false),
-        changed: tokio::sync::Notify::new(),
-    });
-    tasks.insert(id.to_string(), task.clone());
-    Ok(task)
+    persist(root, &record)?;
+    Ok(record)
 }
 
 fn snapshot(task: &Task) -> Result<Status, String> {
@@ -1016,6 +1087,29 @@ async fn transfer_once(task: &Task, preserve_partial: bool) -> Result<(), Transf
         if task.control.load(Ordering::Acquire) != 0 {
             return Ok(());
         }
+        let mut receiving = current.clone();
+        // An accepted If-Range response can omit representation headers.
+        // Keep omitted validators only when appending to the verified partial.
+        let response_validator = |name, previous: &Option<String>| {
+            match response.headers().get(name) {
+                Some(value) => value.to_str().ok().map(str::to_string),
+                None if offset > 0 => previous.clone(),
+                None => None,
+            }
+        };
+        receiving.etag = response_validator(reqwest::header::ETAG, &current.etag);
+        receiving.last_modified =
+            response_validator(reqwest::header::LAST_MODIFIED, &current.last_modified);
+        receiving.effective_object_url = Some(object_url(response.url()));
+        receiving.effective_url_sha256 = Some(effective_url_sha256(response.url()));
+        receiving.r2_object_sha256 = r2_object_sha256(response.url());
+        receiving.replacement_pending = false;
+        receiving.status.total_bytes = total;
+        receiving.status.completed_bytes = offset;
+        receiving.status.stage = "downloading".into();
+        receiving.status.error = None;
+        receiving.status.connections = 1;
+        let bytes = record_bytes(&receiving)?;
         if offset == 0 && partial_bytes > 0 {
             // Commit an invalidation before truncating. If saving it fails,
             // preserve the old bytes. If the process exits later, a record
@@ -1032,27 +1126,7 @@ async fn transfer_once(task: &Task, preserve_partial: bool) -> Result<(), Transf
                 .and_then(|_| file.sync_all())
                 .map_err(|error| format!("重开下载临时文件失败：{error}"))?;
         }
-        let mut receiving = current.clone();
-        receiving.etag = response
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        receiving.last_modified = response
-            .headers()
-            .get(reqwest::header::LAST_MODIFIED)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
-        receiving.effective_object_url = Some(object_url(response.url()));
-        receiving.effective_url_sha256 = Some(effective_url_sha256(response.url()));
-        receiving.r2_object_sha256 = r2_object_sha256(response.url());
-        receiving.replacement_pending = false;
-        receiving.status.total_bytes = total;
-        receiving.status.completed_bytes = offset;
-        receiving.status.stage = "downloading".into();
-        receiving.status.error = None;
-        receiving.status.connections = 1;
-        persist(&task.root, &receiving)?;
+        persist_record_bytes(&task.root, &receiving.id, &bytes)?;
         *current = receiving;
     }
     let began = Instant::now();
@@ -1312,7 +1386,9 @@ async fn stop_task(task: Arc<Task>, cancel: bool) -> Result<Status, String> {
             return Ok(record.status.clone());
         }
         // A simultaneous pause must never downgrade an already requested cancel.
-        let cancel = cancel || task.control.load(Ordering::Acquire) == 2;
+        let cancel = cancel
+            || record.status.state == "cancelled"
+            || task.control.load(Ordering::Acquire) == 2;
         let mut stopped = record.clone();
         stopped.status.state = if cancel { "cancelled" } else { "paused" }.into();
         stopped.status.speed_bytes_per_second = 0;
@@ -1403,6 +1479,163 @@ mod tests {
             running: AtomicBool::new(true),
             changed: tokio::sync::Notify::new(),
         })
+    }
+
+    #[test]
+    fn interrupted_download_with_long_source_address_still_restores_its_checkpoint() {
+        let url = format!("https://example.org/{}/archive.zip?signature=fixture", "x".repeat(15_950));
+        assert!(url.len() < 16_384);
+        let task = fixture(url.clone(), 0);
+        let mut record = task.record.lock().unwrap().clone();
+        record.headers.insert("user-agent".into(), "x".repeat(2048));
+        let path = record_path(&task.root, &record.id);
+        persist(&task.root, &record).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() < 32 * 1024);
+
+        let effective = reqwest::Url::parse(&url).unwrap();
+        record.effective_object_url = Some(object_url(&effective));
+        record.effective_url_sha256 = Some(effective_url_sha256(&effective));
+        record.etag = Some("\"fixture-v1\"".into());
+        record.status.total_bytes = 8;
+        record.status.connections = 1;
+        let part = partial_path(&task.root, &record.id);
+        fs::write(&part, b"1234").unwrap();
+        persist(&task.root, &record).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() > 32 * 1024);
+
+        let restored = restore_record(&task.root, &record.id).unwrap();
+        assert_eq!(restored.status.state, "paused");
+        assert_eq!(restored.status.completed_bytes, 4);
+        assert_eq!(restored.status.connections, 0);
+        assert_eq!(restored.url, url);
+        assert_eq!(restored.etag, record.etag);
+        assert_eq!(restored.headers, record.headers);
+        assert!(trustworthy_resume(&restored, 4));
+        assert_eq!(fs::read(&part).unwrap(), b"1234");
+        fs::remove_dir_all(&task.root).unwrap();
+    }
+
+    #[test]
+    fn oversized_checkpoint_cannot_replace_a_recoverable_record() {
+        let task = fixture("https://example.org/archive.zip".into(), 0);
+        let mut record = task.record.lock().unwrap().clone();
+        let path = record_path(&task.root, &record.id);
+        let part = partial_path(&task.root, &record.id);
+        persist(&task.root, &record).unwrap();
+        fs::write(&part, b"1234").unwrap();
+        let previous = fs::read(&path).unwrap();
+
+        record.status.error = Some("x".repeat(MAX_RECORD_BYTES));
+        assert!(persist(&task.root, &record).unwrap_err().contains("超过"));
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        assert_eq!(fs::read(&part).unwrap(), b"1234");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+        fs::remove_dir_all(&task.root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pausing_an_already_cancelled_record_keeps_cancellation() {
+        let task = fixture("https://example.org/archive.zip".into(), 0);
+        let id = {
+            let mut record = task.record.lock().unwrap();
+            record.status.state = "cancelled".into();
+            persist(&task.root, &record).unwrap();
+            record.id.clone()
+        };
+        task.control.store(1, Ordering::Release);
+        task.running.store(false, Ordering::Release);
+        let stopped = stop_task(task.clone(), false).await.unwrap();
+        assert_eq!(stopped.state, "cancelled");
+        assert_eq!(read_record(&task.root, &id).unwrap().status.state, "cancelled");
+        fs::remove_dir_all(&task.root).unwrap();
+    }
+
+    #[cfg(windows)]
+    const OLD_PROGRESS: &[u8] = br#"{"status":{"completedBytes":0,"stage":"downloading"}}"#;
+    #[cfg(windows)]
+    const NEW_PROGRESS: &[u8] = br#"{"status":{"completedBytes":8,"stage":"checking"}}"#;
+    #[cfg(windows)]
+    const PARTIAL_BYTES: &[u8] = b"ABCDEFGH";
+
+    #[cfg(windows)]
+    fn save_record_fixture(task: &Task) -> (PathBuf, PathBuf, PathBuf) {
+        let id = task.record.lock().unwrap().id.clone();
+        let target = record_path(&task.root, &id);
+        let temporary = target.with_extension("tmp");
+        let partial = partial_path(&task.root, &id);
+        fs::write(&target, OLD_PROGRESS).unwrap();
+        fs::write(&temporary, NEW_PROGRESS).unwrap();
+        fs::write(&partial, PARTIAL_BYTES).unwrap();
+        (target, temporary, partial)
+    }
+
+    #[cfg(windows)]
+    fn hold_record_without_delete_sharing(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0x0000_0003) // FILE_SHARE_READ | FILE_SHARE_WRITE
+            .open(path)
+            .unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn progress_replace_retries_after_releasing_either_file() {
+        for hold_temporary in [false, true] {
+            let task = fixture("http://127.0.0.1/archive.zip".into(), 0);
+            let (target, temporary, partial) = save_record_fixture(&task);
+            let mut held = Some(hold_record_without_delete_sharing(if hold_temporary {
+                &temporary
+            } else {
+                &target
+            }));
+
+            replace_record_file_with_wait(&temporary, &target, |delay| {
+                assert_eq!(fs::read(&target).unwrap(), OLD_PROGRESS);
+                assert_eq!(fs::read(&temporary).unwrap(), NEW_PROGRESS);
+                assert_eq!(fs::read(&partial).unwrap(), PARTIAL_BYTES);
+                if let Some(handle) = held.take() {
+                    drop(handle);
+                } else {
+                    std::thread::sleep(delay);
+                }
+            })
+            .unwrap();
+
+            assert!(
+                held.is_none(),
+                "the real sharing conflict must trigger a retry"
+            );
+            assert_eq!(fs::read(&target).unwrap(), NEW_PROGRESS);
+            assert_eq!(fs::read(&partial).unwrap(), PARTIAL_BYTES);
+            assert!(!temporary.exists());
+            fs::remove_dir_all(&task.root).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn progress_replace_stops_retrying_a_held_file_without_changing_either_copy() {
+        let task = fixture("http://127.0.0.1/archive.zip".into(), 0);
+        let (target, temporary, partial) = save_record_fixture(&task);
+        let held = hold_record_without_delete_sharing(&target);
+        let mut waits = Vec::new();
+
+        let error = replace_record_file_with_wait(&temporary, &target, |delay| {
+            waits.push(delay);
+            assert!(waits.len() <= 4);
+        })
+        .unwrap_err();
+
+        assert!(matches!(error.raw_os_error(), Some(5 | 32)));
+        assert_eq!(waits, [10, 20, 40, 80].map(Duration::from_millis));
+        assert_eq!(fs::read(&target).unwrap(), OLD_PROGRESS);
+        assert_eq!(fs::read(&temporary).unwrap(), NEW_PROGRESS);
+        assert_eq!(fs::read(&partial).unwrap(), PARTIAL_BYTES);
+        drop(held);
+        fs::remove_dir_all(&task.root).unwrap();
     }
 
     #[cfg(unix)]
@@ -2254,6 +2487,49 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert!(requests[0].to_ascii_lowercase().contains("\r\nrange: bytes=4-\r\n"));
         fs::remove_dir_all(&task.root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ordinary_resume_keeps_omitted_validators_in_the_saved_partial() {
+        const ETAG: &str = "\"fixture-v1\"";
+        const LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
+        for (etag, last_modified, if_range) in [
+            (Some(ETAG), None, ETAG),
+            (None, Some(LAST_MODIFIED), LAST_MODIFIED),
+        ] {
+            let (url, requests, server) = replacement_server(vec![
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-5/8\r\nContent-Length: 2\r\nConnection: close\r\n\r\n56".to_vec(),
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-7/8\r\nContent-Length: 2\r\nConnection: close\r\n\r\n78".to_vec(),
+            ]);
+            let task = pending_replacement(url);
+            {
+                let mut record = task.record.lock().unwrap();
+                record.replacement_pending = false;
+                record.etag = etag.map(str::to_string);
+                record.last_modified = last_modified.map(str::to_string);
+            }
+            assert!(transfer(&task).await.unwrap_err().contains("未完整传输"));
+            let id = "a".repeat(64);
+            assert_eq!(fs::read(partial_path(&task.root, &id)).unwrap(), b"123456");
+            let saved: Record =
+                serde_json::from_slice(&fs::read(record_path(&task.root, &id)).unwrap()).unwrap();
+            assert_eq!(saved.etag.as_deref(), etag);
+            assert_eq!(saved.last_modified.as_deref(), last_modified);
+            *task.record.lock().unwrap() = saved;
+
+            transfer(&task).await.unwrap();
+            server.join().unwrap();
+            assert_eq!(
+                fs::read(task.root.join("Incoming/archive.zip")).unwrap(),
+                b"12345678"
+            );
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            let resumed = requests[1].to_ascii_lowercase();
+            assert!(resumed.contains("\r\nrange: bytes=6-\r\n"));
+            assert!(resumed.contains(&format!("\r\nif-range: {}\r\n", if_range.to_ascii_lowercase())));
+            fs::remove_dir_all(&task.root).unwrap();
+        }
     }
 
     #[tokio::test]

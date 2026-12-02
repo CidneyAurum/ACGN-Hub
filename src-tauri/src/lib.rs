@@ -12,6 +12,7 @@ mod diagnostics;
 mod downloaded_media;
 mod image_format;
 mod local_viewer;
+mod local_backup;
 mod epub_reader;
 mod itch_freeware;
 mod letmoe;
@@ -20,6 +21,7 @@ mod media_images;
 mod mobile_http;
 mod mobile_files;
 mod network;
+mod organized_recovery;
 mod process_runner;
 mod portable_profile;
 mod public_video;
@@ -49,6 +51,11 @@ struct OrganizeFileResponse {
     source_path: String,
     #[serde(rename = "destinationPath")]
     destination_path: String,
+    registered: bool,
+    #[serde(rename = "readingFingerprint", skip_serializing_if = "Option::is_none")]
+    reading_fingerprint: Option<completed_rename::ReadingRenameFingerprint>,
+    #[serde(rename = "readingHandoffId", skip_serializing_if = "Option::is_none")]
+    reading_handoff_id: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -1113,31 +1120,35 @@ async fn read_http_bytes(mut response: reqwest::Response, limit: usize) -> Resul
 
 #[tauri::command]
 async fn organize_file(
-    _task_id: String,
+    instances: tauri::State<'_, tauri_plugin_sql::DbInstances>,
+    task_id: String,
     source_path: String,
     destination_path: String,
     incoming_root: String,
     library_root: String,
 ) -> Result<OrganizeFileResponse, String> {
-    run_blocking(move || {
-        organize_file_impl(
-            _task_id,
-            source_path,
-            destination_path,
-            incoming_root,
-            library_root,
-        )
-    })
-    .await
+    let pool = completed_rename::pool(&instances).await?;
+    organized_recovery::organize(
+        &pool, task_id, source_path, destination_path, incoming_root, library_root,
+    ).await
 }
 
-fn organize_file_impl(
-    _task_id: String,
-    source_path: String,
-    destination_path: String,
-    incoming_root: String,
-    library_root: String,
-) -> Result<OrganizeFileResponse, String> {
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct OrganizePaths {
+    source: PathBuf,
+    destination: PathBuf,
+    incoming: PathBuf,
+    library: PathBuf,
+    already_present: bool,
+}
+
+fn prepare_organize_paths(
+    source_path: &str,
+    destination_path: &str,
+    incoming_root: &str,
+    library_root: &str,
+) -> Result<OrganizePaths, String> {
     if has_parent_component(std::path::Path::new(&incoming_root))
         || has_parent_component(std::path::Path::new(&source_path))
         || has_parent_component(std::path::Path::new(&destination_path))
@@ -1178,10 +1189,9 @@ fn organize_file_impl(
 
     if let Ok(existing) = std::fs::canonicalize(&destination) {
         if existing == source {
-            return Ok(OrganizeFileResponse {
-                status: "already_present".to_string(),
-                source_path,
-                destination_path,
+            safe_fs::require_child(&library, &existing, "整理目标")?;
+            return Ok(OrganizePaths {
+                source, destination: existing, incoming, library, already_present: true,
             });
         }
         return Err("目标文件已存在，为避免覆盖已停止整理".to_string());
@@ -1197,11 +1207,42 @@ fn organize_file_impl(
     if !is_path_within(&library, &canonical_parent) {
         return Err("整理目标越出 Library 根目录，已拒绝整理".to_string());
     }
+    let destination = canonical_parent.join(destination.file_name().ok_or("整理目标文件名无效")?);
+    Ok(OrganizePaths { source, destination, incoming, library, already_present: false })
+}
+
+#[cfg(test)]
+fn organize_file_impl(
+    _task_id: String,
+    source_path: String,
+    destination_path: String,
+    incoming_root: String,
+    library_root: String,
+) -> Result<OrganizeFileResponse, String> {
+    let OrganizePaths { source, destination, already_present, .. } =
+        prepare_organize_paths(&source_path, &destination_path, &incoming_root, &library_root)?;
+    if already_present {
+        return Ok(OrganizeFileResponse {
+            status: "already_present".to_string(), source_path, destination_path,
+            registered: false, reading_fingerprint: None, reading_handoff_id: None,
+        });
+    }
+    let original = completed_rename::capture_reading_move_source(&source);
     safe_fs::move_file_no_replace(&source, &destination)?;
+    let reading_fingerprint = original.and_then(|original| {
+        let published = std::fs::canonicalize(&destination).ok()?;
+        if published != destination || std::fs::canonicalize(&destination_path).ok()? != published {
+            return None;
+        }
+        original.confirm_at(&published)
+    });
     Ok(OrganizeFileResponse {
         status: "moved".to_string(),
         source_path,
         destination_path,
+        registered: false,
+        reading_fingerprint,
+        reading_handoff_id: None,
     })
 }
 
@@ -1246,8 +1287,22 @@ fn list_organizable_files_impl(
     files.sort_by(|left, right| left.to_string_lossy().cmp(&right.to_string_lossy()));
     Ok(files
         .into_iter()
-        .map(|path| path.to_string_lossy().into_owned())
+        .map(|path| organize_discovered_path(&path))
         .collect())
+}
+
+fn organize_discovered_path(path: &Path) -> String {
+    #[cfg(windows)]
+    if let Some(tail) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\UNC\")) {
+        // dunce keeps verbatim UNC paths. A normal network spelling is safe only
+        // when Windows resolves it back to the same canonical path.
+        let candidate = format!(r"\\{tail}");
+        let normal = Path::new(&candidate);
+        if normal.is_absolute() && std::fs::canonicalize(normal).is_ok_and(|resolved| resolved == path) {
+            return candidate;
+        }
+    }
+    dunce::simplified(path).to_string_lossy().into_owned()
 }
 
 #[tauri::command]
@@ -1540,13 +1595,16 @@ pub fn run() {
             completed_rename::recover_completed_download_renames,
             downloaded_media::open_downloaded_media,
             local_viewer::prepare_local_viewer,
+            local_viewer::check_local_media_files,
             local_viewer::close_local_viewer,
+            local_backup::save_local_backup,
             public_video::inspect_public_video,
             public_video::download_public_video,
             public_video::cancel_public_video,
             media_images::media_image_request,
             manga_downloads::cancel_manga_download,
             database::database_transaction,
+            database::database_ensure_resource_ownership,
             database::get_database_url,
             runtime::aria2_rpc,
             runtime::ensure_local_aria2,
@@ -1575,6 +1633,9 @@ pub fn run() {
             list_organizable_files,
             scan_library_files,
             organize_file,
+            organized_recovery::recover_organized_downloads,
+            organized_recovery::list_organized_reading_handoffs,
+            organized_recovery::ack_organized_reading_handoff,
             open_directory,
             delete_download_files
         ])
@@ -1694,6 +1755,87 @@ mod tests {
         std::fs::remove_dir(alias).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn organize_discovery_returns_an_absolute_dos_path() {
+        let root = temporary_root();
+        let incoming = root.join("Incoming");
+        let folder = incoming.join("下载任务");
+        let file = folder.join("第一卷.txt");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&file, b"keep this file").unwrap();
+        let canonical_file = std::fs::canonicalize(&file).unwrap();
+
+        for path in [&folder, &file] {
+            let listed = super::list_organizable_files_impl(
+                path.to_string_lossy().into_owned(),
+                incoming.to_string_lossy().into_owned(),
+            ).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert!(!listed[0].starts_with(r"\\?\"));
+            assert!(std::path::Path::new(&listed[0]).is_absolute());
+            assert_eq!(std::fs::canonicalize(&listed[0]).unwrap(), canonical_file);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn organize_returns_reading_fingerprints_only_for_a_verified_move() {
+        let root = temporary_root();
+        let incoming = root.join("Incoming");
+        let library = root.join("Library");
+        std::fs::create_dir_all(&incoming).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        let source = incoming.join("原文件.txt");
+        let destination = library.join("第一卷.txt");
+        let organize = |from: &std::path::Path, to: &std::path::Path, incoming: &std::path::Path| {
+            super::organize_file_impl(
+                "reading-test".into(),
+                from.to_string_lossy().into_owned(),
+                to.to_string_lossy().into_owned(),
+                incoming.to_string_lossy().into_owned(),
+                library.to_string_lossy().into_owned(),
+            )
+        };
+        let fingerprint = |path: &std::path::Path| {
+            let metadata = std::fs::metadata(path).unwrap();
+            serde_json::json!({
+                "sizeBytes": metadata.len(),
+                "modifiedAt": metadata.modified().unwrap()
+                    .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos().to_string(),
+            })
+        };
+        std::fs::write(&source, b"original").unwrap();
+        std::fs::write(&destination, b"conflict").unwrap();
+        assert!(organize(&source, &destination, &incoming).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"conflict");
+        std::fs::remove_file(&destination).unwrap();
+
+        let before = fingerprint(&source);
+        let moved =
+            serde_json::to_value(organize(&source, &destination, &incoming).unwrap()).unwrap();
+        assert_eq!(moved["status"], "moved");
+        assert_eq!(moved["sourcePath"], source.to_string_lossy().as_ref());
+        assert_eq!(
+            moved["destinationPath"],
+            destination.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            moved["readingFingerprint"],
+            serde_json::json!({ "before": before, "after": fingerprint(&destination) })
+        );
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"original");
+        // A previous move is not proof when the registered source no longer exists.
+        assert!(organize(&source, &destination, &incoming).is_err());
+        let unchanged =
+            serde_json::to_value(organize(&destination, &destination, &library).unwrap()).unwrap();
+        assert_eq!(unchanged["status"], "already_present");
+        assert!(unchanged.get("readingFingerprint").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn organize_accepts_private_root_alias_and_rejects_outside_library_ancestor() {
@@ -1719,6 +1861,7 @@ mod tests {
             alias_library.to_string_lossy().into_owned(),
         ).unwrap();
         assert_eq!(organized.status, "moved");
+        assert!(organized.reading_fingerprint.is_some());
         assert!(!source.exists());
         assert_eq!(std::fs::read_to_string(&destination).unwrap(), "完整下载内容");
 

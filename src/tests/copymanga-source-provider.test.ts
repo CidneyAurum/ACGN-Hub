@@ -7,6 +7,24 @@ function response(body: unknown): { status: number; json: () => Promise<unknown>
 }
 
 describe("CopyMangaSourceProvider", () => {
+  it("retries a successful empty traditional title search with the simplified spelling", async () => {
+    const requests: Array<{ keyword: string | null; origin: string; authorization: string | null }> = [];
+    const comic = { name: "苍穹来客", path_word: "sky-visitor" };
+    const fetcher: JsonFetcher = async (url, init) => {
+      const request = new URL(url);
+      const keyword = request.searchParams.get("q");
+      requests.push({ keyword, origin: request.origin, authorization: new Headers(init.headers).get("authorization") });
+      return response({ code: 200, results: { list: keyword === comic.name ? [comic] : [] } });
+    };
+    const provider = new CopyMangaSourceProvider("https://configured.example", { fetcher, token: "test-token" });
+    const results = await provider.search({ keyword: "蒼穹來客", aliases: [], mediaType: "manga" });
+    expect(requests).toEqual([
+      { keyword: "蒼穹來客", origin: "https://configured.example", authorization: "Token test-token" },
+      { keyword: "苍穹来客", origin: "https://configured.example", authorization: "Token test-token" },
+    ]);
+    expect(results.map(({ sourceItemId, title }) => [sourceItemId, title])).toEqual([[comic.path_word, comic.name]]);
+  });
+
   it("retains same-title adaptation editions and exposes authors and actual latest chapter labels", async () => {
     const old = { name: "安達與島村", path_word: "andayudaocun", author: [{ name: "入间人间" }, { name: "まに" }] };
     const newer = { name: "安達與島村", path_word: "andayudaocunnew", author: [{ name: "入间人间" }, { name: "柚原もけ" }] };
@@ -42,6 +60,14 @@ describe("CopyMangaSourceProvider", () => {
     await expect(provider.search({ keyword: "测试漫画", aliases: [], mediaType: "manga" })).rejects.toThrow("503");
     expect(requested).toHaveLength(1);
     expect(requested.every((url) => new URL(url).origin === "https://configured.example")).toBe(true);
+  });
+
+  it("keeps the native transport reason when the chapter list cannot be read", async () => {
+    const provider = new CopyMangaSourceProvider("https://configured.example", { fetcher: async (url) => {
+      if (url.includes("/comic2/")) return response({ code: 200, results: null });
+      throw "[NETWORK_DNS] 域名解析失败（configured.example）";
+    } });
+    await expect(provider.listResources("test-manga")).rejects.toThrow("域名解析失败（configured.example）");
   });
 
   it("lists chapters and lazily prepares image URLs for CBZ packaging", async () => {

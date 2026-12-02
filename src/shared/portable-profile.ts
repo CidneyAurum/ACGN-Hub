@@ -1,9 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isTauriRuntime } from "./runtime";
+import { LOCAL_VIEWER_PROGRESS_PREFIX } from "@/domain/local-viewer";
+import { RECENT_READING_KEY } from "@/domain/recent-reading";
 
 export const PORTABLE_ROOT_KEY = "acgn-hub.portable-profile-root.v1";
 const SETTINGS_KEY = "acgn-hub.settings.v1";
-const PROGRESS_PREFIX = "acgn-hub.viewer-progress.v1:";
+const PROGRESS_PREFIX = LOCAL_VIEWER_PROGRESS_PREFIX;
 const PATH_FIELDS = new Set([
   "downloadDirectory", "incomingDirectory", "libraryDirectory", "obsidianEbookDirectory", "backupDirectory",
   "directory", "outputPath", "path", "allowedRoot", "tempPath", "finalPath", "originalPath",
@@ -12,7 +14,7 @@ const PATH_FIELDS = new Set([
 const ARRAY_FIELDS = new Set(["files", "detectedFiles"]);
 const RECORD_KEYS = [
   SETTINGS_KEY, "acgn-hub.local-download-tasks.v1", "acgn-hub.download-tasks.v1",
-  "acgn-hub.local-files.v1", "acgn-hub.game-installs.v1", "acgn-hub.organization-history.v1",
+  "acgn-hub.local-files.v1", "acgn-hub.game-installs.v1", "acgn-hub.organization-history.v1", RECENT_READING_KEY,
 ];
 
 export interface PortableStorage {
@@ -44,7 +46,7 @@ function relocateRecord(value: unknown, previous: string, current: string): unkn
   return Object.fromEntries(Object.entries(value).map(([key, item]) => {
     if (PATH_FIELDS.has(key) && typeof item === "string") return [key, relocatePortablePath(item, previous, current)];
     if (ARRAY_FIELDS.has(key) && Array.isArray(item)) return [key, item.map((path) => typeof path === "string" ? relocatePortablePath(path, previous, current) : path)];
-    if (["cleanupPaths", "naming"].includes(key)) return [key, relocateRecord(item, previous, current)];
+    if (["cleanupPaths", "naming", "organizedOutputs"].includes(key)) return [key, relocateRecord(item, previous, current)];
     return [key, item];
   }));
 }
@@ -71,8 +73,12 @@ export function planPortableStorageRelocation(storage: PortableStorage, previous
   for (const key of RECORD_KEYS) {
     const raw = storage.getItem(key); if (raw === null) continue;
     let value: unknown;
-    try { value = JSON.parse(raw); } catch { throw new Error(`便携记录 ${key} 无法读取，原始数据已保留。`); }
+    try { value = JSON.parse(raw); } catch {
+      if (key === RECENT_READING_KEY) continue;
+      throw new Error(`便携记录 ${key} 无法读取，原始数据已保留。`);
+    }
     if (key === SETTINGS_KEY ? !value || typeof value !== "object" || Array.isArray(value) : !Array.isArray(value)) {
+      if (key === RECENT_READING_KEY) continue;
       throw new Error(`便携记录 ${key} 格式无效，原始数据已保留。`);
     }
     const nextValue = relocateRecord(value, previous, current);

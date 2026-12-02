@@ -9,6 +9,11 @@ const config: SourceConfig = { id: "media-config", type: "rss", name: "详情测
   enabled: true, createdAt: stamp, updatedAt: stamp };
 const feed = `<?xml version="1.0"?><rss version="2.0"><channel><title>固定订阅</title><item><guid>episode</guid><title>${title}</title><enclosure url="https://files.example.test/episode.mkv" type="video/x-matroska" length="1000"/></item></channel></rss>`;
 
+const mangaConfig: SourceConfig = { ...config, type: "copymanga", url: "https://mapi.hotmangasg.com", token: "old-fixture-token" };
+const chapterUrl = `${mangaConfig.url}/api/v3/comic/fixture-manga/chapter/chapter-1?**`;
+const chapterDetails = { code: 200, results: { comic: { name: "测试漫画" },
+  chapter: { name: "第 1 话", contents: [{ url: "https://image.example.test/1.jpg" }] } } };
+
 async function seed(page: Page): Promise<string> {
   const sourceItemId = feedUrl + "::episode";
   const mediaId = `source:${config.id}:${sourceItemId}`;
@@ -28,7 +33,10 @@ async function updateSource(page: Page, changed: Partial<SourceConfig>): Promise
     const { useSourceConfigStore } = await import(path);
     const store = useSourceConfigStore();
     const current = store.configs.find((item: SourceConfig) => item.id === id);
-    await store.save({ ...current!, ...changed });
+    if (!current) throw new Error("Expected saved source absent");
+    const { lastHealth, updatedAt: _updatedAt, ...patch } = changed;
+    const latest = await store.patch(current, patch);
+    if (lastHealth) await store.recordHealth(latest, lastHealth);
   }, { id: config.id, changed });
 }
 
@@ -103,8 +111,7 @@ test("editing a detail feed address requires choosing the work again instead of 
   expect(mockNetwork.calls.filter((call) => call.method === "aria2.addUri")).toEqual([]);
 });
 
-test("changing a source token during chapter preparation never starts the old prepared download", async ({ page }) => {
-  const mangaConfig: SourceConfig = { ...config, type: "copymanga", url: "https://mapi.hotmangasg.com", token: "old-fixture-token" };
+async function seedManga(page: Page): Promise<string> {
   const mediaId = "source:" + config.id + ":fixture-manga";
   await page.addInitScript(({ mangaConfig, mediaId }) => {
     localStorage.setItem("acgn-hub.resource-source-migration.v18", "1");
@@ -113,18 +120,22 @@ test("changing a source token during chapter preparation never starts the old pr
     localStorage.setItem("acgn-hub.media-library.v1", JSON.stringify([{ id: mediaId, type: "manga", title: "测试漫画", aliases: [], externalIds: [],
       metadata: { sourceConfigId: mangaConfig.id, sourceItemId: "fixture-manga", sourceType: mangaConfig.type, sourceProviderId: "copymanga:" + mangaConfig.url } }]));
   }, { mangaConfig, mediaId });
+  return "/#/media/" + encodeURIComponent(mediaId);
+}
+
+test("changing a source token during chapter preparation never starts the old prepared download", async ({ page }) => {
+  const path = await seedManga(page);
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   let preparing = false;
-  await page.route("https://mapi.hotmangasg.com/api/v3/comic/fixture-manga/chapter/chapter-1?**", async (route) => {
+  await page.route(chapterUrl, async (route) => {
     expect(route.request().headers()["authorization"]).toBe("Token old-fixture-token");
     preparing = true;
     await gate;
-    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ code: 200, results: { comic: { name: "测试漫画" },
-      chapter: { name: "第 1 话", contents: [{ url: "https://image.example.test/1.jpg" }] } } }) });
+    await route.fulfill({ json: chapterDetails });
   });
   try {
-    await page.goto("/#/media/" + encodeURIComponent(mediaId));
+    await page.goto(path);
     await expect(page.locator(".subject-resource-item")).toHaveCount(1);
     await page.locator(".subject-resource-item").getByRole("button").click();
     await expect.poll(() => preparing).toBe(true);
@@ -137,3 +148,73 @@ test("changing a source token during chapter preparation never starts the old pr
     await expect(page.locator(".subject-resource-item")).toHaveCount(1);
   } finally { release(); }
 });
+
+for (const whilePreparing of [false, true]) {
+  test(whilePreparing
+    ? "restoring the original credential in another tab does not authorize already-prepared manga pages"
+    : "replacing the credential in another tab blocks the old chapter request before preparation", async ({ page, context, mockNetwork }) => {
+    const path = await seedManga(page);
+    await page.addInitScript(() => {
+      const suppress = (event: Event) => event.stopImmediatePropagation();
+      window.addEventListener("storage", suppress, true);
+      window.addEventListener("focus", suppress, true);
+      document.addEventListener("visibilitychange", suppress, true);
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const authorizations: Array<string | undefined> = [];
+    await page.route(chapterUrl, async (route) => {
+      authorizations.push(route.request().headers().authorization);
+      if (whilePreparing) await held;
+      await route.fulfill({ json: chapterDetails });
+    });
+
+    await page.goto(path);
+    const download = page.locator(".subject-resource-item").getByRole("button");
+    await expect(download).toBeEnabled();
+    const origin = new URL(page.url()).origin;
+    const editor = await context.newPage();
+    try {
+      await editor.route("**/*", (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+      await editor.goto(`${origin}/#/sources`);
+      const source = editor.locator("article.source-row").filter({ has: editor.getByRole("heading", { name: mangaConfig.name, exact: true }) });
+      await source.getByText("登录凭据已配置 · 管理账号 / Token", { exact: true }).click();
+      const token = source.getByLabel("拷贝漫画 Token", { exact: true });
+      const save = source.getByRole("button", { name: "保存 Token", exact: true });
+      const readConfig = () => editor.evaluate(() => (JSON.parse(localStorage.getItem("acgn-hub.source-configs.v1") ?? "[]") as SourceConfig[])[0]);
+      if (whilePreparing) {
+        await download.click();
+        await expect.poll(() => authorizations).toEqual([`Token ${mangaConfig.token}`]);
+      }
+      const tokens = whilePreparing ? ["new-fixture-token", mangaConfig.token!] : ["new-fixture-token"];
+      for (const value of tokens) {
+        await token.fill(value);
+        await save.click();
+        await expect.poll(async () => (await readConfig()).token).toBe(value);
+      }
+      const current = await readConfig();
+      expect(current.connectionRevision).toBeTruthy();
+      // The old row is still present because this tab missed all repository events.
+      await expect(page.locator(".subject-resource-item")).toHaveCount(1);
+      if (whilePreparing) release();
+      else await download.click();
+
+      await expect(page.getByRole("alert")).toContainText("来源配置已更改");
+      expect(authorizations).toEqual(whilePreparing ? [`Token ${mangaConfig.token}`] : []);
+      const tasks = await page.evaluate(() => ["acgn-hub.local-download-tasks.v1", "acgn-hub.download-tasks.v1"]
+        .map((key) => JSON.parse(localStorage.getItem(key) ?? "[]")));
+      expect(tasks).toEqual([[], []]);
+      expect(mockNetwork.calls.filter(({ method }) => method === "aria2.addUri")).toEqual([]);
+      expect(await readConfig()).toEqual(current);
+      if (!whilePreparing) {
+        await page.getByRole("button", { name: /^(搜索资源|重新检索)$/ }).click();
+        await expect(download).toBeEnabled();
+        await download.click();
+        await expect.poll(() => authorizations).toEqual(["Token new-fixture-token"]);
+      }
+    } finally {
+      release();
+      await editor.close();
+    }
+  });
+}

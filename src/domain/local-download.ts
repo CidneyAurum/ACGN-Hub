@@ -1,3 +1,6 @@
+import type { LocalFileFingerprint } from "./local-viewer";
+import { canonicalSourceItemId, catalogueSourceMediaId, isCatalogueSourceMediaId, isSourceDisplayNameIdentity, type SourceDisplayNameIdentity } from "./source-display-name";
+
 export type LocalDownloadKind = "novel" | "manga" | "video";
 export type LocalDownloadStage = "preparing" | "downloading" | "packaging" | "completed" | "failed" | "cancelled";
 
@@ -8,10 +11,23 @@ export interface LocalDownloadCleanupPath {
 
 export interface LocalDownloadReading {
   mediaId?: string;
+  resourceId?: string;
+  sourceDisplayName?: SourceDisplayNameIdentity;
+  /** Source edition captured when these bytes were downloaded. */
+  bookEdition?: string;
   editionId?: string;
   seriesTitle: string;
   unitTitle?: string;
   unitNumber?: number;
+}
+
+export function sourceDisplayNameForReading(mediaId: string | undefined, value: unknown): SourceDisplayNameIdentity | undefined {
+  if (typeof mediaId !== "string" || !mediaId.startsWith("source:") || !isSourceDisplayNameIdentity(value)) return;
+  if (isCatalogueSourceMediaId(mediaId)) {
+    return mediaId === catalogueSourceMediaId(value) ? value : undefined;
+  }
+  const separator = mediaId.lastIndexOf(":");
+  if (separator > "source:".length && canonicalSourceItemId(value.type, mediaId.slice(separator + 1)) === canonicalSourceItemId(value.type, value.itemId)) return value;
 }
 
 export interface LocalDownloadTask {
@@ -21,6 +37,7 @@ export interface LocalDownloadTask {
   sourceName: string;
   directory: string;
   outputPath: string;
+  outputFingerprint?: LocalFileFingerprint;
   reading?: LocalDownloadReading;
   cleanupPaths?: LocalDownloadCleanupPath[];
   stage: LocalDownloadStage;

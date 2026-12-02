@@ -10,6 +10,7 @@ export default createRouter({
     { path: "/resources", component: () => import("@/pages/ResourceSearchPage.vue") },
     { path: "/media/:id", component: () => import("@/pages/MediaPage.vue") },
     { path: "/library", component: () => import("@/pages/LibraryPage.vue") },
+    { path: "/updates", component: () => import("@/pages/WorkUpdatesPage.vue") },
     { path: "/sources", component: () => import("@/pages/SourcesPage.vue") },
     { path: "/manga", component: () => import("@/pages/MangaPage.vue") },
     { path: "/games", component: () => import("@/pages/GamesPage.vue") },
