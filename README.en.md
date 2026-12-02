@@ -2,9 +2,11 @@
 
 A library for anime, manga, light novels and visual novels on Windows and Android. Discover works, compare sources, manage downloads and read your offline collection in one place.
 
-**[Download released builds](https://github.com/CidneyAurum/ACGN-Hub/releases/latest)** · [中文](README.md) · [0.5.3 user guide, Chinese](docs/releases/v0.5.3-usage.md)
+**[Windows x64 · 0.5.4](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.4)** · **[Android · 0.5.3](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.3)** · [中文](README.md)
 
-**0.5.3 adds illustrated light-novel EPUB files and author-published freeware.** The built-in EPUB reader follows chapter and illustration order, while downloads prefer higher-quality available variants. Withdrawn originals remain distinct from spin-offs. See the [source audit](docs/research/novel-sources-v053.md) and [guide](docs/releases/v0.5.3-usage.md), in Chinese.
+**Windows 0.5.4 improves title matching, shelf updates, download organization, and reading continuity.** The reader restores a novel to the saved paragraph and checks the downloaded source and edition before advancing to the next volume. [Windows 0.5.4 user guide (Chinese)](docs/releases/v0.5.4-usage.md)
+
+**Android 0.5.3 supports illustrated light-novel EPUB files and author-published freeware.** The built-in EPUB reader displays the text, illustrations, and table of contents. [Android 0.5.3 user guide (Chinese)](docs/releases/v0.5.3-usage.md)
 
 ## Features
 
@@ -35,7 +37,7 @@ Real final v0.5.0 APK captures from an independent **Android API 35 emulator**, 
 
 ## Start on Windows
 
-Download the **Windows x64 portable ZIP** from [Releases](https://github.com/CidneyAurum/ACGN-Hub/releases/latest), extract it completely to a writable folder, and run `START-PORTABLE.cmd`. The adjacent EXE uses the same `Data` folder when the `ACGN-HUB-PORTABLE` marker is present. Keep the complete folder together.
+Download the **Windows x64 portable ZIP**, extract it completely to a writable folder, and run `START-PORTABLE.cmd`. The adjacent EXE uses the same `Data` folder when the `ACGN-HUB-PORTABLE` marker is present. To upgrade, close the old app, back up `Data`, and copy the entire folder into the new portable directory. [Windows 0.5.4 download](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.4)
 
 Microsoft Edge WebView2 Runtime is required. Normal use does not require Node.js, Rust or a separate aria2 installation. An NSIS installer is also provided. Windows builds target x64.
 
@@ -129,7 +131,9 @@ The script prints the paths to the APK, `native-debug-symbols.zip` and `compact-
 
 ## Verification and credits
 
-Version 0.5.3 passes **796 frontend tests, 107 full-suite browser tests and 138 Rust tests** (4 ignored), plus 2 explicit real-EPUB tests, 9 targeted source browser tests after the final fix, and type checks. Windows samples downloaded an EPUB and an official freeware archive; the final EXE rechecked EPUB / TXT / CBZ reading and saved progress. An API 35 x86_64 Android emulator covered upgrade preservation, illustrated reading and downloads; the final APK separately downloaded and read a third volume. Original 9 database tables, 3 media files and older executables remain intact. See the [verification record](VERIFICATION.md) for candidate and final-build scope. Physical phones, ARM64 execution and game installation / launch are not verified. PDF uses an external reader.
+The main-branch source for Windows 0.5.4 passed **1,204 frontend tests, 249 Chromium tests, and 205 native Windows tests** (4 ignored). A separate portable profile covered the resource-table upgrade, same-name volume storage, source and edition isolation, and TXT position restoration. [Main-branch verification (Chinese)](VERIFICATION.md#2026-12-02-主分支源码)
+
+An Android API 35 x86_64 emulator covered data preservation on upgrade, illustrated EPUB reading, and downloads for Android 0.5.3. [Android 0.5.3 verification scope (Chinese)](docs/releases/v0.5.3-usage.md#验证结果与范围)
 
 See the [verification record](VERIFICATION.md), [0.5.0 guide](docs/releases/v0.5.0-usage.md), [released 0.4.0 guide](docs/releases/v0.4.0-usage.md), [archived README](HISTORY.md) and [third-party notices](THIRD_PARTY_NOTICES.md). The archive preserves historical wording and original path references.
 

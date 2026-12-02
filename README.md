@@ -2,9 +2,11 @@
 
 为喜欢的故事留一个位置。面向 Windows 与 Android 的动画、漫画、轻小说与 Galgame 收藏工作台，将作品发现、资源检索、下载整理和离线阅读放在一起。
 
-**[下载已发布版本](https://github.com/CidneyAurum/ACGN-Hub/releases/latest)** · [0.5.3 使用指南](docs/releases/v0.5.3-usage.md) · [English](README.en.md)
+**[Windows x64 · 0.5.4](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.4)** · **[Android · 0.5.3](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.3)** · [English](README.en.md)
 
-**0.5.3 补充带插图的轻小说 EPUB 和作者官方免费游戏来源**，EPUB 可直接在内置阅读器看正文、插图和目录，优先下载来源提供的较高质量分卷。下架原作和衍生篇保持独立；见[来源核查](docs/research/novel-sources-v053.md)及[使用指南](docs/releases/v0.5.3-usage.md)。
+**Windows 0.5.4 改善作品译名、书架追更、下载整理和阅读续接。** 小说按段落恢复阅读位置，续卷时核对同一作品的已下载来源与版本。[Windows 0.5.4 使用指南](docs/releases/v0.5.4-usage.md)
+
+**Android 0.5.3 支持带插图的轻小说 EPUB 和作者官方免费游戏来源。** 内置阅读器可查看 EPUB 的正文、插图和目录。[Android 0.5.3 使用指南](docs/releases/v0.5.3-usage.md)
 
 ## 发现、收藏，再慢慢看
 
@@ -35,7 +37,7 @@
 
 ## 下载与首次启动
 
-在 [Releases](https://github.com/CidneyAurum/ACGN-Hub/releases/latest) 下载 **Windows x64 便携 ZIP**，完整解压到可写目录后运行 `START-PORTABLE.cmd`。便携目录中的 EXE 也会通过 `ACGN-HUB-PORTABLE` 标记使用同一个 `Data`。不要从压缩包预览窗口直接运行，也不要只取走 EXE。
+下载 **Windows x64 便携 ZIP**，完整解压到可写目录后运行 `START-PORTABLE.cmd`。便携目录中的 EXE 也会通过 `ACGN-HUB-PORTABLE` 标记使用同一个 `Data`。升级前请退出旧版，备份 `Data` 并整体复制到新版目录。[Windows 0.5.4 下载](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.4)
 
 需要 Microsoft Edge WebView2 Runtime；普通使用无需安装 Node.js、Rust 或独立 aria2。NSIS 安装包作为另一种分发方式提供。Windows 发布架构为 x64。
 
@@ -159,10 +161,13 @@ powershell -NoProfile -File .\src-tauri\scripts\build-android.ps1 -CompactDebug
 
 ## 验证与文档
 
-0.5.3 通过 **796 单测、107 项完整浏览器回归、138 Rust 测试**（4 项默认忽略），另有 2 项真实 EPUB 原生测试、最终修复后的 9 项来源浏览器流程及类型检查通过。Windows 实测 EPUB 与官方游戏文件下载，最终 EXE 复验 EPUB / TXT / CBZ 阅读与进度；Android API 35 x86_64 模拟器覆盖升级保留、图文阅读与下载，最终 APK 另行下载并阅读第三卷。原 9 张表、3 个媒体文件和旧版 EXE 保持。候选及最终构建范围见[验证记录](VERIFICATION.md)。实体手机、ARM64 运行及游戏安装运行未验收；PDF 使用外部阅读器。
+Windows 0.5.4 对应的主分支源码通过 **1204 项前端单测、249 项 Chromium 回归和 205 项 Windows 原生测试**（另有 4 项默认忽略）。隔离资料库实测覆盖资源表升级、同名分卷保存、来源版本隔离和 TXT 阅读位置恢复。[主分支验证记录](VERIFICATION.md#2026-12-02-主分支源码)
+
+Android 0.5.3 在 API 35 x86_64 模拟器中验证升级保留、EPUB 图文阅读及下载。[Android 0.5.3 验证范围](docs/releases/v0.5.3-usage.md#验证结果与范围)
 
 | 文档 | 内容 |
 | --- | --- |
+| [0.5.4 Windows 使用指南](docs/releases/v0.5.4-usage.md) | 便携升级、作品译名、下载整理与阅读续接 |
 | [11-26 来源筛选与本地接入](docs/research/source-audit-2026-11-26.md) | LetMoe 文件来源、现有真红复核，以及轻小说候选质量与访问边界 |
 | [0.5.3 使用指南](docs/releases/v0.5.3-usage.md) | 插图 EPUB、分卷内读、官方免费游戏与双端验收范围 |
 | [0.5.3 轻小说来源](docs/research/novel-sources-v053.md) | 实际目录、分卷质量、作者检索与下架边界 |
