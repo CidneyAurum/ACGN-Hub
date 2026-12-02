@@ -5,6 +5,7 @@ src-tauri/target/
 .local/
 Incoming/
 Library/
+!/src/infrastructure/library/
 Backups/
 release/
 Data/
