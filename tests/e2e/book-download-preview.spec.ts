@@ -1,6 +1,6 @@
 import type { DownloadTask } from "../../src/domain/download";
 import type { LocalDownloadTask } from "../../src/domain/local-download";
-import type { LocalFileFingerprint } from "../../src/domain/local-viewer";
+import type { LocalFileMetadata } from "../../src/domain/local-viewer";
 import { expect, test } from "./fixtures";
 
 const origin = "https://lnovel.animes.garden";
@@ -23,7 +23,7 @@ const resourceId = (volume: (typeof volumes)[number]) => `lnovel:${origin}:${vol
 const itemTitle = (volume: (typeof volumes)[number]) => `${book} · ${volume.title}`;
 const tasksKey = "acgn-hub.local-download-tasks.v1";
 
-function priorDownload(volume: (typeof volumes)[number], outputFingerprint?: LocalFileFingerprint): LocalDownloadTask {
+function priorDownload(volume: (typeof volumes)[number], outputFingerprint?: LocalFileMetadata): LocalDownloadTask {
   const outputPath = `${outputRoot}\\${volume.vid}.txt`;
   return {
     id: `old-volume-${volume.vid}`, kind: "novel", title: itemTitle(volume), sourceName: "预览测试目录",
@@ -73,8 +73,9 @@ test("整卷下载预览核对同路径文件，部分失败后只补下载未�
     [replacedTask.outputPath, { ...footprint, sizeBytes: 1_200 }],
   ]);
   const fileChecks: Array<{ path: string; allowedRoot: string }> = [];
-  await page.exposeFunction("__e2ePreviewFileCommand", (command: string, input: { targets: typeof fileChecks }) => {
+  await page.exposeFunction("__e2ePreviewFileCommand", (command: string, input: { targets: typeof fileChecks; includeContent?: boolean }) => {
     expect(command).toBe("check_local_media_files");
+    expect(input.includeContent).toBeFalsy();
     fileChecks.push(...input.targets);
     return input.targets.map(({ path }) => files.get(path) ?? null);
   });

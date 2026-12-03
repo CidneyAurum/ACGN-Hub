@@ -6,22 +6,26 @@ import { useLocalDownloadStore } from "@/stores/local-download";
 import { useMediaTitlesStore } from "@/stores/media-titles";
 import { loadSettings, SETTINGS_CHANGED_EVENT } from "@/shared/settings";
 import { isAndroidRuntime } from "@/shared/runtime";
+import ReaderNotes from "@/components/ReaderNotes.vue";
 import { buildViewerSeries, type ViewerSeries, type ViewerSeriesItem } from "@/domain/viewer-series";
 import { canAutoContinueReading, parseEpubDocument, parseNovelText } from "@/domain/novel-reader";
+import { chapterAt, parseReadingLocation, type ReadingLocation, type ReadingNote, type ReadingNoteIdentity } from "@/domain/reading-notes";
 import { createResourceRepository } from "@/infrastructure/database/create-resource-repository";
-import { readerProgressKey, readerProgressWriteKey, rememberRecentReading, type RecentReadingRecord } from "@/domain/recent-reading";
+import { rememberRecentReading, type RecentReadingRecord } from "@/domain/recent-reading";
 import type { ResourceItem } from "@/domain/resource";
 import {
-  clampComicPage, clampVideoPosition, comicPageWindow, localViewerProgressKey, parseLocalViewerProgress, parseLocalViewerResumeExpectation,
-  resolveLocalViewerTarget, writeLocalViewerProgress, type LocalViewerSession, type LocalViewerTarget, type NovelReadingAnchor,
+  clampComicPage, clampVideoPosition, comicPageWindow, encodeLocalViewerResumeExpectation, localViewerProgressKey, parseLocalViewerProgress,
+  parseLocalViewerResumeExpectation, resolveLocalViewerTarget, sameLocalFileFingerprint, writeLocalViewerProgress,
+  type LocalFileFingerprint, type LocalViewerSession, type LocalViewerTarget, type NovelReadingAnchor,
 } from "@/domain/local-viewer";
 import {
-  closeLocalViewer, localViewerPageUrl, localViewerVideoUrl,
+  checkLocalMediaFiles, closeLocalViewer, localViewerPageUrl, localViewerVideoUrl,
   openLocalViewerWithSystem, prepareLocalViewer,
 } from "@/infrastructure/media/local-viewer-service";
 
 const route = useRoute();
 const resumeRoute = computed(() => route.query.resume !== undefined);
+const searchJump = computed(() => route.query.at !== undefined);
 const android = isAndroidRuntime();
 const router = useRouter();
 const downloadStore = useDownloadStore();
@@ -35,6 +39,8 @@ const session = ref<LocalViewerSession>();
 const readingResources = ref<ResourceItem[]>([]);
 const target = ref<LocalViewerTarget>();
 const loading = ref(false);
+const preparing = ref(false);
+const verification = ref<{ bytesRead: number; totalBytes: number }>();
 const error = ref("");
 const actionError = ref("");
 const storageWarning = ref(false);
@@ -63,6 +69,7 @@ const autoCountdown = ref(0);
 const autoTarget = ref<ViewerSeriesItem>();
 const autoCancelled = ref(false);
 const readingInteracted = ref(false);
+const notesOpen = ref(false);
 const chapterChanging = ref(false);
 const videoError = ref("");
 const fullScreen = ref(false);
@@ -71,6 +78,7 @@ const settingsRevision = ref(0);
 const viewerReady = ref(false);
 let generation = 0;
 let disposed = false;
+let preparation: AbortController | undefined;
 let progressKey = "";
 let recentReading: Omit<RecentReadingRecord, "readAt" | "chapter"> | undefined;
 let rememberedPosition: number | undefined;
@@ -80,6 +88,8 @@ let prefetched: HTMLImageElement[] = [];
 let flowObserver: IntersectionObserver | undefined;
 let flowFrame = 0;
 let autoTimer: ReturnType<typeof setInterval> | undefined;
+let autoVerification = 0;
+let autoFingerprint: LocalFileFingerprint | undefined;
 let autoCheckTimer: ReturnType<typeof setTimeout> | undefined;
 let suppressReadingScrollUntil = 0;
 let userReadingInputUntil = 0;
@@ -96,6 +106,12 @@ const kindLabel = computed(() => session.value?.kind === "comic" ? "漫画阅读
 const pageCount = computed(() => session.value?.pageCount ?? 0);
 const novel = computed(() => session.value?.kind === "text" && session.value.epub
   ? parseEpubDocument(session.value.epub) : parseNovelText(session.value?.kind === "text" ? session.value.text ?? "" : ""));
+const noteIdentity = computed<ReadingNoteIdentity | undefined>(() => {
+  const { collection, id } = route.params;
+  const opened = session.value;
+  if (!opened || opened.kind === "video" || (collection !== "local" && collection !== "engine") || typeof id !== "string") return;
+  return { collection, id, kind: opened.kind, contentSha256: opened.contentSha256 };
+});
 function epubImageKey(index: number): string { return `${session.value?.sessionId}:${index}`; }
 function epubImageFailed(event: Event, index: number): void {
   const element = event.currentTarget as HTMLImageElement;
@@ -199,9 +215,11 @@ function imageFinished(key: string, failed: boolean): void {
 }
 
 function cancelAutoContinue(userCancelled = false): void {
+  autoVerification++;
   if (autoTimer) clearInterval(autoTimer);
   autoTimer = undefined; autoCountdown.value = 0;
   autoTarget.value = undefined;
+  autoFingerprint = undefined;
   if (userCancelled) autoCancelled.value = true;
 }
 
@@ -219,7 +237,7 @@ function cancelChangedAutoTarget(): boolean {
 watch(() => series.value.next, cancelChangedAutoTarget);
 
 function continueAutoTarget(): void {
-  if (!cancelChangedAutoTarget()) void navigateUnit(autoTarget.value);
+  if (autoFingerprint && !cancelChangedAutoTarget()) void navigateUnit(autoTarget.value, autoFingerprint);
 }
 
 function atReadingEnd(): boolean {
@@ -253,7 +271,7 @@ function checkAutoContinue(): void {
   if (cancelChangedAutoTarget()) return;
   const next = series.value.next;
   const eligible = canAutoContinueReading({
-    enabled: autoContinue.value, interacted: readingInteracted.value,
+    enabled: autoContinue.value && !notesOpen.value, interacted: readingInteracted.value,
     ready: readingReadyAtEnd(), atEnd: atReadingEnd(), hasNext: Boolean(next), cancelled: autoCancelled.value,
   });
   if (!next || !eligible || chapterChanging.value || document.visibilityState === "hidden") { cancelAutoContinue(); return; }
@@ -268,13 +286,24 @@ function checkAutoContinue(): void {
     }
     return;
   }
-  if (autoTimer) return;
-  const id = session.value?.sessionId;
+  if (autoTarget.value || next.kind === "video") return;
   autoTarget.value = next;
+  void verifyAutoTarget(next, session.value?.sessionId, autoVerification);
+}
+
+async function verifyAutoTarget(next: ViewerSeriesItem, sessionId: string | undefined, request: number): Promise<void> {
+  const checked = await checkLocalMediaFiles([next], true);
+  if (request !== autoVerification || cancelChangedAutoTarget()) return;
+  const fingerprint = checked?.[0];
+  if (!fingerprint) { cancelAutoContinue(true); return; }
+  if (session.value?.sessionId !== sessionId || !atReadingEnd() || !readingReadyAtEnd() || document.visibilityState === "hidden") {
+    cancelAutoContinue(); return;
+  }
+  autoFingerprint = fingerprint;
   autoCountdown.value = 3;
   autoTimer = setInterval(() => {
     if (cancelChangedAutoTarget()) return;
-    if (session.value?.sessionId !== id || !atReadingEnd() || !readingReadyAtEnd() || !autoContinue.value || autoCancelled.value || document.visibilityState === "hidden") { cancelAutoContinue(); return; }
+    if (session.value?.sessionId !== sessionId || !atReadingEnd() || !readingReadyAtEnd() || !autoContinue.value || autoCancelled.value || document.visibilityState === "hidden") { cancelAutoContinue(); return; }
     autoCountdown.value--;
     if (autoCountdown.value <= 0) continueAutoTarget();
   }, 1000);
@@ -282,13 +311,18 @@ function checkAutoContinue(): void {
 
 function readingInput(): void { userReadingInputUntil = Date.now() + 1800; }
 
-async function navigateUnit(item?: ViewerSeriesItem): Promise<void> {
+async function navigateUnit(item?: ViewerSeriesItem, expected?: LocalFileFingerprint): Promise<void> {
   if (!item || chapterChanging.value) return;
   // Rebuild from current stores so a removed or reassigned output cannot be used.
   const latest = series.value.items.find((candidate) => candidate.collection === item.collection && candidate.id === item.id && candidate.path === item.path);
   if (!latest) { actionError.value = "此章节已不在当前作品的已完成下载中，请刷新下载记录。"; return; }
   chapterChanging.value = true; cancelAutoContinue(); savePosition();
-  try { await router.push(latest.route); }
+  try {
+    const query = expected && latest.kind !== "video"
+      ? { ...latest.route.query, resume: encodeLocalViewerResumeExpectation(latest.path, { ...expected, kind: latest.kind }) }
+      : latest.route.query;
+    await router.push({ path: latest.route.path, query });
+  }
   catch (cause) { actionError.value = cause instanceof Error ? cause.message : String(cause); }
   finally { chapterChanging.value = false; }
 }
@@ -322,6 +356,48 @@ function jumpNovelChapter(): void {
   readingInteracted.value = true; cancelAutoContinue();
   current.scrollTop += heading.getBoundingClientRect().top - current.getBoundingClientRect().top - 25;
   rememberTextLayout();
+}
+
+function captureNote(): Pick<ReadingNote, "location" | "chapter" | "excerpt"> | undefined {
+  const opened = session.value;
+  if (opened?.kind === "comic" && pageCount.value && !pageError.value) return { location: { kind: "comic", page: page.value } };
+  const current = textArea.value;
+  if (opened?.kind !== "text" || !current || !novel.value.blocks.length) return;
+  const anchor = captureNovelAnchor(current, Math.max(0, current.scrollHeight - current.clientHeight));
+  let block = "block" in anchor ? anchor.block : anchor.edge === "end" ? novel.value.blocks.length - 1 : 0;
+  let offset = "block" in anchor ? anchor.offset : anchor.edge === "end" ? 1 : 0;
+  const selection = window.getSelection();
+  const selectionNode = selection?.anchorNode;
+  const selectedBlock = selectionNode?.parentElement?.closest<HTMLElement>("[id^=novel-block-]");
+  const selectedIndex = selectedBlock && !selection?.isCollapsed && current.contains(selectedBlock)
+    ? novel.value.blocks.findIndex((entry) => entry.id === selectedBlock.id) : -1;
+  if (selectedIndex >= 0) { block = selectedIndex; offset = 0; }
+  const text = novel.value.blocks[block]?.text ?? "";
+  const start = Math.max(0, Math.min(text.length - 110, Math.floor(text.length * offset) - 20));
+  const excerpt = (selectedIndex >= 0 ? selection?.toString() || text : text.slice(start, start + 180)).trim().slice(0, 180);
+  return { location: { kind: "text", block, offset }, chapter: chapterAt(novel.value, block)?.slice(0, 240), excerpt: excerpt || undefined };
+}
+
+function notesVisibility(open: boolean): void {
+  notesOpen.value = open;
+  if (open) { cancelAutoContinue(); readingInteracted.value = false; userReadingInputUntil = 0; }
+}
+
+function jumpReadingNote(location: ReadingLocation): void {
+  if (location.kind !== session.value?.kind) return;
+  if (location.kind === "comic") {
+    if (location.page < pageCount.value) changePage(location.page);
+    return;
+  }
+  const current = textArea.value;
+  if (!current || !novel.value.blocks[location.block]) return;
+  cancelAutoContinue();
+  readingInteracted.value = false;
+  userReadingInputUntil = 0;
+  positionNovel(current, 0, { block: location.block, offset: location.offset });
+  updateNovelChapter();
+  rememberTextLayout();
+  savePosition();
 }
 
 function updateNovelChapter(): void {
@@ -483,10 +559,10 @@ function sameNovelAnchor(a: NovelReadingAnchor, b: NovelReadingAnchor): boolean 
 function persistPosition(value: number, anchor?: NovelReadingAnchor, initializePage = false): void {
   if (!progressKey) return;
   try {
-    const key = recentReading ? readerProgressWriteKey(localStorage, recentReading) : progressKey;
+    const key = progressKey;
     const unchanged = anchor && savedNovelAnchor ? sameNovelAnchor(anchor, savedNovelAnchor) : value === savedReadingPosition;
     const initialize = initializePage && localStorage.getItem(key) === null;
-    if (recentReading && !initialize && (unchanged || recentReading.kind === "comic" && !readingInteracted.value)) return;
+    if (!initialize && (unchanged || recentReading?.kind === "comic" && !readingInteracted.value)) return;
     if (!writeLocalViewerProgress(localStorage, key, value, anchor)) { storageWarning.value = true; return; }
     savedReadingPosition = value;
     savedNovelAnchor = anchor;
@@ -556,7 +632,8 @@ function savePosition(): void {
   }
   else if (session.value?.kind === "video") {
     const current = video.value;
-    if (current && current.dataset.viewerSession === session.value.sessionId && current.readyState >= 1 && Number.isFinite(current.currentTime)) persistPosition(current.currentTime);
+    if (current && current.dataset.viewerSession === session.value.sessionId && rememberedPosition === undefined &&
+        current.readyState >= 1 && Number.isFinite(current.currentTime)) persistPosition(current.currentTime);
   } else if (session.value?.kind === "text" && textArea.value) {
     const current = textArea.value;
     if (current.dataset.viewerSession !== session.value.sessionId) return;
@@ -574,6 +651,7 @@ function savePosition(): void {
 
 function resetStage(): void {
   cancelAutoContinue();
+  notesOpen.value = false;
   if (autoCheckTimer) clearTimeout(autoCheckTimer);
   autoCheckTimer = undefined;
   if (textSaveTimer) { clearTimeout(textSaveTimer); textSaveTimer = undefined; }
@@ -595,10 +673,27 @@ function releaseSession(): void {
   if (current) void closeLocalViewer(current.sessionId).catch(() => undefined);
 }
 
-const changedResumeFile = "文件已变更，请返回首页重新核对续读记录。";
+function changedResumeFile(): string {
+  return searchJump.value ? "文件已变更，请重新搜索正文或批注。" : "文件已变更，请返回首页重新核对续读记录。";
+}
+
+function cancelPreparation(): void { preparation?.abort(); }
+
+function cancelOpening(): void {
+  if (!preparation) return;
+  cancelPreparation();
+  preparation = undefined;
+  preparing.value = false;
+  verification.value = undefined;
+  generation++;
+  loading.value = false;
+  error.value = "已停止打开文件。";
+}
 
 async function loadViewer(): Promise<void> {
   const request = ++generation;
+  cancelPreparation();
+  preparation = undefined; preparing.value = false; verification.value = undefined;
   savePosition(); resetStage(); releaseSession();
   loading.value = true; error.value = ""; actionError.value = ""; target.value = undefined;
   videoError.value = ""; pageError.value = false; pageLoaded.value = false; pageAttempt.value = 0;
@@ -610,38 +705,63 @@ async function loadViewer(): Promise<void> {
     if (route.params.collection === "engine") await downloadStore.initialize();
     if (disposed || request !== generation) return;
     const expected = parseLocalViewerResumeExpectation(route.query.resume);
+    const readingAt = parseReadingLocation(route.query.at);
+    if (readingAt && !expected) throw new Error("无法核对这条段落入口，请重新搜索。");
     const selected = resolveTarget();
-    if (expected && selected.path !== expected.path) throw new Error(changedResumeFile);
+    if (expected && selected.path !== expected.path) throw new Error(changedResumeFile());
     target.value = selected;
-    const opened = await prepareLocalViewer(selected);
+    const controller = new AbortController();
+    preparation = controller; preparing.value = true;
+    let opened: LocalViewerSession;
+    try {
+      opened = await prepareLocalViewer(selected, { signal: controller.signal, onVerification: (value) => {
+        if (preparation === controller && !controller.signal.aborted) verification.value = value;
+      } });
+    } catch (cause) {
+      if (controller.signal.aborted) throw new Error("已停止打开文件。");
+      throw cause;
+    } finally {
+      if (preparation === controller) { preparation = undefined; preparing.value = false; verification.value = undefined; }
+    }
     if (disposed || request !== generation) { await closeLocalViewer(opened.sessionId).catch(() => undefined); return; }
+    if (controller.signal.aborted) { await closeLocalViewer(opened.sessionId).catch(() => undefined); throw new Error("已停止打开文件。"); }
     // Ownership can change while native preparation is running.
     let latest: LocalViewerTarget;
     try { latest = resolveTarget(); }
     catch (cause) { await closeLocalViewer(opened.sessionId).catch(() => undefined); throw cause; }
     if (latest.path !== selected.path || latest.allowedRoot !== selected.allowedRoot) {
       await closeLocalViewer(opened.sessionId).catch(() => undefined);
-      throw new Error(expected ? changedResumeFile : "成品位置已更新，请重新打开当前下载记录。");
+      throw new Error(expected ? changedResumeFile() : "成品位置已更新，请重新打开当前下载记录。");
     }
-    if (expected && (opened.kind !== expected.kind || opened.sizeBytes !== expected.sizeBytes || opened.modifiedAt !== expected.modifiedAt)) {
+    if (expected && (opened.kind !== expected.kind || !sameLocalFileFingerprint(opened, expected))) {
       await closeLocalViewer(opened.sessionId).catch(() => undefined);
-      throw new Error(changedResumeFile);
+      throw new Error(changedResumeFile());
     }
-    progressKey = localViewerProgressKey(selected.path, opened);
+    if (readingAt && (readingAt.kind !== opened.kind || readingAt.kind === "comic" && readingAt.page >= (opened.pageCount ?? 0))) {
+      await closeLocalViewer(opened.sessionId).catch(() => undefined);
+      throw new Error("原文件中的阅读位置已无法定位，请重新搜索。");
+    }
     const { collection, id } = route.params;
-    if ((collection === "local" || collection === "engine") && typeof id === "string" && opened.kind !== "video") {
-      recentReading = { collection, id, path: selected.path, kind: opened.kind, sizeBytes: opened.sizeBytes, modifiedAt: opened.modifiedAt };
+    if ((collection === "local" || collection === "engine") && typeof id === "string") {
+      progressKey = localViewerProgressKey(selected.path, opened, { collection, id });
+      if (opened.kind !== "video") {
+        recentReading = { collection, id, path: selected.path, kind: opened.kind, sizeBytes: opened.sizeBytes, modifiedAt: opened.modifiedAt,
+          contentSha256: opened.contentSha256 };
+      }
     }
     let savedPosition;
     try {
-      const key = recentReading ? readerProgressKey(localStorage, recentReading) : progressKey;
-      savedPosition = parseLocalViewerProgress(localStorage.getItem(key));
+      if (progressKey) savedPosition = parseLocalViewerProgress(localStorage.getItem(progressKey));
     } catch { /* Reading is still available if progress storage is blocked. */ }
     rememberedPosition = savedPosition?.position;
-    page.value = clampComicPage(rememberedPosition ?? 0, opened.pageCount ?? 1);
+    page.value = clampComicPage(readingAt?.kind === "comic" ? readingAt.page : rememberedPosition ?? 0, opened.pageCount ?? 1);
     if (opened.kind === "comic") savedReadingPosition = page.value;
     requestedPage.value = page.value + 1;
     session.value = opened;
+    if (readingAt?.kind === "text" && !novel.value.blocks[readingAt.block]) {
+      releaseSession();
+      throw new Error("原文件中的阅读位置已无法定位，请重新搜索。");
+    }
     epubImageErrors.value = {}; epubImageAttempts.value = {};
     if (opened.kind === "comic" && comicMode.value === "continuous") {
       loading.value = false;
@@ -653,7 +773,7 @@ async function loadViewer(): Promise<void> {
       await nextTick();
       if (request === generation && textArea.value) {
         const current = textArea.value;
-        positionNovel(current, rememberedPosition ?? 0, savedPosition?.anchor);
+        positionNovel(current, rememberedPosition ?? 0, readingAt?.kind === "text" ? { block: readingAt.block, offset: readingAt.offset } : savedPosition?.anchor);
         novelChapter.value = novel.value.chapters[0]?.id ?? "";
         updateNovelChapter();
         rememberTextLayout();
@@ -735,7 +855,12 @@ function videoMetadata(event: Event): void {
   // Metadata can arrive after a decoder error. Retrying opens a fresh session.
   if (videoError.value) return;
   const position = clampVideoPosition(rememberedPosition, current.duration);
-  if (position !== undefined) { try { current.currentTime = position; } catch { /* Unseekable containers may reject seeking. */ } }
+  if (position !== undefined) {
+    try {
+      current.currentTime = position;
+      savedReadingPosition = position;
+    } catch { /* Unseekable containers may reject seeking. */ }
+  }
   rememberedPosition = undefined;
 }
 
@@ -745,8 +870,13 @@ function videoFailed(event: Event): void {
 }
 
 function videoEnded(event: Event): void {
+  if (event.currentTarget !== video.value || video.value?.dataset.viewerSession !== session.value?.sessionId) return;
   savePosition();
-  if (event.currentTarget === video.value && video.value?.dataset.viewerSession === session.value?.sessionId && autoContinue.value) void navigateUnit(series.value.next);
+  if (autoContinue.value) void navigateUnit(series.value.next);
+}
+
+function videoPaused(event: Event): void {
+  if (event.currentTarget === video.value && video.value?.dataset.viewerSession === session.value?.sessionId) savePosition();
 }
 
 function videoProgress(event: Event): void {
@@ -812,6 +942,7 @@ function pageReturned(event: PageTransitionEvent): void {
 
 function stopViewer(): void {
   swipeStart = undefined; immersive.value = false; fullScreen.value = false;
+  cancelPreparation();
   generation++; savePosition(); resetStage(); releaseSession();
   if (surface.value && document.fullscreenElement === surface.value) void document.exitFullscreen().catch(() => undefined);
 }
@@ -869,7 +1000,8 @@ onBeforeUnmount(() => {
     <header class="viewer-heading">
       <div><p>YOUR LOCAL STORIES</p><h1>{{ session?.title || target?.title || '打开本地作品' }}</h1><span>{{ session ? kindLabel : '从已完成的下载，继续故事' }}</span></div>
       <div class="viewer-heading-actions">
-        <RouterLink to="/downloads">← 返回下载</RouterLink>
+        <RouterLink v-if="searchJump" to="/library/search">← 返回搜索</RouterLink>
+        <RouterLink v-else to="/downloads">← 返回下载</RouterLink>
         <button v-if="!android && (!resumeRoute || session)" type="button" :disabled="!target || openingSystem || loading" @click="openSystem">{{ openingSystem ? '正在打开…' : '系统程序打开 ↗' }}</button>
       </div>
     </header>
@@ -879,19 +1011,34 @@ onBeforeUnmount(() => {
          Removing it exits native fullscreen and loses automatic continuation. -->
     <div v-show="loading || error || session" ref="surface" class="viewer-surface" aria-label="本地阅读器" :aria-busy="loading" :class="[theme, 'surface-' + (session?.kind ?? 'loading'), 'paper-' + paper, { 'is-immersive': immersive }]" @wheel.passive="readingInput" @touchmove.passive="readingInput" @pointerdown="readingInput" @keydown="readingInput">
       <div v-if="(loading || error) && fullScreen" class="viewer-state-actions"><button type="button" @click="toggleFullScreen">退出全屏</button></div>
-      <div v-if="loading" class="viewer-loading" role="status"><span></span><p>正在打开你的本地文件…</p></div>
+      <div v-if="loading" class="viewer-loading" role="status">
+        <span></span>
+        <template v-if="verification">
+          <p>正在校验文件，{{ Math.min(100, Math.floor(100 * verification.bytesRead / Math.max(1, verification.totalBytes))) }}%</p>
+          <progress aria-label="文件内容校验进度" :max="Math.max(1, verification.totalBytes)" :value="verification.bytesRead" />
+        </template>
+        <p v-else>正在打开你的本地文件…</p>
+        <button v-if="preparing" type="button" @click="cancelOpening">取消打开</button>
+      </div>
       <div v-else-if="error" class="viewer-failure" role="alert">
         <span>◇</span><h2>暂时无法打开</h2><p>{{ error }}</p>
         <div>
           <button type="button" @click="loadViewer">重新尝试</button>
-          <RouterLink v-if="resumeRoute" to="/">返回首页</RouterLink>
+          <RouterLink v-if="searchJump" to="/library/search">返回正文搜索</RouterLink>
+          <RouterLink v-else-if="resumeRoute" to="/">返回首页</RouterLink>
           <RouterLink v-else to="/downloads">回到下载中心</RouterLink>
         </div>
       </div>
       <template v-else-if="session">
       <div class="viewer-toolbar" aria-label="观看设置">
         <div class="viewer-toolbar-group"><span>{{ kindLabel }}</span><template v-if="session.kind === 'comic'"><button type="button" :class="{ active: comicMode === 'continuous' }" :aria-pressed="comicMode === 'continuous'" @click="changeComicMode('continuous')">连续滚动</button><button type="button" :class="{ active: comicMode === 'single' }" :aria-pressed="comicMode === 'single'" @click="changeComicMode('single')">单页翻页</button><template v-if="comicMode === 'single'"><button type="button" :class="{ active: fit === 'width' }" :aria-pressed="fit === 'width'" @click="fit = 'width'">适合宽度</button><button type="button" :class="{ active: fit === 'height' }" :aria-pressed="fit === 'height'" @click="fit = 'height'">适合高度</button></template></template><template v-else-if="session.kind === 'text'"><button type="button" :disabled="fontSize <= 14" aria-label="缩小字号" @click="fontSize = Math.max(14, fontSize - 1)">A−</button><span class="viewer-font-size">{{ fontSize }}</span><button type="button" :disabled="fontSize >= 30" aria-label="放大字号" @click="fontSize = Math.min(30, fontSize + 1)">A＋</button></template></div>
-        <div class="viewer-toolbar-group"><button v-if="session.kind !== 'text'" type="button" :aria-pressed="theme === 'light'" @click="theme = theme === 'dark' ? 'light' : 'dark'">{{ theme === 'dark' ? '浅色舞台' : '深色舞台' }}</button><details v-else class="novel-settings"><summary>阅读设置</summary><div><label>行距<select v-model.number="lineHeight" aria-label="小说行距" @change="saveNovelPreferences"><option :value="1.6">紧凑</option><option :value="2">舒适</option><option :value="2.4">宽松</option></select></label><label>纸色<select v-model="paper" aria-label="小说纸色" @change="saveNovelPreferences"><option value="cream">米白</option><option value="sage">护眼</option><option value="night">夜间</option></select></label><label>阅读宽度<select v-model="readingWidth" aria-label="小说阅读宽度" @change="saveNovelPreferences"><option value="comfortable">舒适</option><option value="wide">宽幅</option></select></label></div></details><button type="button" @click="toggleFullScreen">{{ fullScreen ? '退出全屏' : '全屏观看' }}</button></div>
+        <div class="viewer-toolbar-group">
+          <button v-if="session.kind !== 'text'" type="button" :aria-pressed="theme === 'light'" @click="theme = theme === 'dark' ? 'light' : 'dark'">{{ theme === 'dark' ? '浅色舞台' : '深色舞台' }}</button>
+          <details v-else class="novel-settings"><summary>阅读设置</summary><div><label>行距<select v-model.number="lineHeight" aria-label="小说行距" @change="saveNovelPreferences"><option :value="1.6">紧凑</option><option :value="2">舒适</option><option :value="2.4">宽松</option></select></label><label>纸色<select v-model="paper" aria-label="小说纸色" @change="saveNovelPreferences"><option value="cream">米白</option><option value="sage">护眼</option><option value="night">夜间</option></select></label><label>阅读宽度<select v-model="readingWidth" aria-label="小说阅读宽度" @change="saveNovelPreferences"><option value="comfortable">舒适</option><option value="wide">宽幅</option></select></label></div></details>
+          <ReaderNotes v-if="noteIdentity" :identity="noteIdentity" :title="series.currentIndex >= 0 ? seriesTitle : target?.title || session.title"
+            :capture="captureNote" @jump="jumpReadingNote" @visibility="notesVisibility" />
+          <button type="button" @click="toggleFullScreen">{{ fullScreen ? '退出全屏' : '全屏观看' }}</button>
+        </div>
       </div>
       <nav class="viewer-series-toolbar" aria-label="作品阅读顺序">
         <strong :title="seriesTitle">{{ seriesTitle }}</strong><select :value="series.currentIndex" aria-label="作品章节目录" :disabled="series.items.length < 2 || chapterChanging" @change="selectUnit"><option v-for="(item, index) in series.items" :key="item.collection + ':' + item.id + ':' + item.path" :value="index">{{ unitLabel(item) }}</option></select>
@@ -916,7 +1063,7 @@ onBeforeUnmount(() => {
           </section>
         </div>
         <template v-else-if="session.kind === 'video'">
-          <video :key="session.sessionId" ref="video" :data-viewer-session="session.sessionId" :src="videoSource" controls preload="metadata" playsinline @loadedmetadata="videoMetadata" @error="videoFailed" @timeupdate="videoProgress" @pause="savePosition" @ended="videoEnded">当前环境不支持内置视频播放。</video>
+          <video :key="session.sessionId" ref="video" :data-viewer-session="session.sessionId" :src="videoSource" controls preload="metadata" playsinline @loadedmetadata="videoMetadata" @error="videoFailed" @timeupdate="videoProgress" @pause="videoPaused" @ended="videoEnded">当前环境不支持内置视频播放。</video>
           <div v-if="videoError" class="viewer-video-error" role="alert"><p>{{ videoError }}</p><button type="button" :disabled="openingSystem" @click="openSystem">使用系统播放器</button><button type="button" @click="loadViewer">重新读取</button></div>
         </template>
         <article v-else :key="session.sessionId" ref="textArea" :data-viewer-session="session.sessionId" class="viewer-text-scroll" :class="['novel-width-' + readingWidth]" :style="{ fontSize: fontSize + 'px', lineHeight }" tabindex="0" aria-label="小说正文" @scroll.passive="textScrolled">

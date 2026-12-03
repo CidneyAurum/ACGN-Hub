@@ -174,14 +174,16 @@ export const useWorkUpdatesStore = defineStore("work-updates", () => {
     }, signal, canCommit);
   }
 
-  function record(key: string, resources: UnreadWorkUpdate[], sequence: number, signal?: AbortSignal, canCommit?: () => Promise<boolean>): Promise<boolean> {
+  function record(key: string, resources: UnreadWorkUpdate[], sequence: number, signal?: AbortSignal, canCommit?: () => Promise<boolean>,
+    onAdded?: (added: readonly UnreadWorkUpdate[]) => void): Promise<boolean> {
     return commitStorage((current) => {
       if (sequence <= lastCommittedCheck(current, key)) return false;
       const { snapshots, failures } = current;
       const previous = snapshots.get(key);
       const timestamp = Date.now();
       const checkedAt = new Date(Math.max(timestamp, previous ? Date.parse(previous.checkedAt) + 1 : timestamp)).toISOString();
-      snapshots.set(key, { ...updateWorkSnapshot(previous, resources, checkedAt), checkSequence: sequence });
+      const snapshot = updateWorkSnapshot(previous, resources, checkedAt);
+      snapshots.set(key, { ...snapshot, checkSequence: sequence });
       window.localStorage.setItem(storageKey, JSON.stringify([...snapshots]));
       if (failures.delete(key)) {
         try { saveFailures(failures); }
@@ -189,6 +191,7 @@ export const useWorkUpdatesStore = defineStore("work-updates", () => {
           // The success already committed. Its new checkedAt also hides the old failure on reload.
         }
       }
+      if (onAdded) onAdded(snapshot.unread.slice(previous?.unread.length ?? 0));
       return true;
     }, signal, canCommit);
   }

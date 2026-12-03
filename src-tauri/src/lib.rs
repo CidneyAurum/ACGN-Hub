@@ -1,5 +1,4 @@
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -1351,19 +1350,11 @@ fn scan_library_files_impl(
 }
 
 fn sha256_file(path: &std::path::Path) -> Result<String, String> {
-    let mut file =
+    let file =
         std::fs::File::open(path).map_err(|error| format!("打开文件计算哈希失败：{error}"))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 64 * 1024];
-    loop {
-        let count = std::io::Read::read(&mut file, &mut buffer)
-            .map_err(|error| format!("读取文件计算哈希失败：{error}"))?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+    let (_, sha256) = safe_fs::sha256_reader(file)
+        .map_err(|error| format!("读取文件计算哈希失败：{error}"))?;
+    Ok(sha256)
 }
 
 fn collect_organizable_files(
@@ -1595,9 +1586,13 @@ pub fn run() {
             completed_rename::recover_completed_download_renames,
             downloaded_media::open_downloaded_media,
             local_viewer::prepare_local_viewer,
+            local_viewer::begin_local_viewer_preparation,
+            local_viewer::get_local_viewer_preparation_progress,
+            local_viewer::cancel_local_viewer_preparation,
             local_viewer::check_local_media_files,
             local_viewer::close_local_viewer,
             local_backup::save_local_backup,
+            local_backup::save_reading_notes_markdown,
             public_video::inspect_public_video,
             public_video::download_public_video,
             public_video::cancel_public_video,
@@ -1803,6 +1798,7 @@ mod tests {
                 "sizeBytes": metadata.len(),
                 "modifiedAt": metadata.modified().unwrap()
                     .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos().to_string(),
+                "contentSha256": super::sha256_file(path).unwrap(),
             })
         };
         std::fs::write(&source, b"original").unwrap();

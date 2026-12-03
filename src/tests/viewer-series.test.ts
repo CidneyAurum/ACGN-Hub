@@ -181,6 +181,25 @@ describe("viewer series grouping", () => {
     expect(result.next).toBeUndefined();
   });
 
+  it("uses explicit per-file titles to isolate a mixed engine batch even when it has a media ID", () => {
+    const first = `${root}\\纸城 - EP01.mp4`;
+    const other = `${root}\\灯塔 - EP02.mp4`;
+    const unknown = `${root}\\EP03.mp4`;
+    const next = `${root}\\纸城 - EP04.mp4`;
+    const otherFolder = `${root}\\另一版本\\纸城 - EP04.mp4`;
+    const task = engine("batch", [first, other, unknown, next, otherFolder], { mediaId: "anime:paper-city" });
+    const separate = engine("separate", [`${root}\\纸城 - EP05.mp4`], { mediaId: task.mediaId });
+    const grouped = series({ collection: "engine", id: task.id, file: first }, [], [task, separate]);
+    expect(grouped.items.map(({ path }) => path)).toEqual([first, next]);
+    expect(grouped.next?.path).toBe(next);
+    for (const file of [other, unknown]) {
+      const current = series({ collection: "engine", id: task.id, file }, [], [task, separate]);
+      expect(current.items.map(({ path }) => path)).toEqual([file]);
+      expect(current.next).toBeUndefined();
+    }
+    expect(series({ collection: "engine", id: separate.id }, [], [task, separate]).items.map(({ id }) => id)).toEqual([separate.id]);
+  });
+
   it("does not merge bare numbered files from separate tasks or an untrusted directory", () => {
     const first = engine("first", [`${root}\\01.mp4`], { mediaId: undefined });
     const second = engine("second", [`${root}\\02.mp4`], { mediaId: undefined });
@@ -207,11 +226,76 @@ describe("viewer series grouping", () => {
     expect(series({ collection: "local", id: "nodelimiter" }, tasks).items.map((item) => item.id)).toEqual(["nodelimiter"]);
   });
 
+  it("keeps same-title legacy novels in separate folders and recognises Windows aliases for the same folder", () => {
+    const tasks = [
+      local("first", "版本甲\\作品 - 第01卷.txt", { kind: "novel", title: "作品 - 第01卷" }),
+      local("different-edition", "版本乙\\作品 - 第02卷.txt", { kind: "novel", title: "作品 - 第02卷" }),
+      local("same-edition", "unused.txt", {
+        kind: "novel", title: "作品 - 第03卷", outputPath: `${root.toLowerCase().replace(/\\/g, "/")}/版本甲/作品 - 第03卷.txt`,
+      }),
+    ];
+    const result = series({ collection: "local", id: "first" }, tasks);
+    expect(result.items.map(({ id }) => id)).toEqual(["first", "same-edition"]);
+    expect(result.next?.id).toBe("same-edition");
+  });
+
+  it("continues books across folders only with edition evidence, not a shared catalogue work ID alone", () => {
+    const bookEdition = resourceBookEdition({ sourceId: "lnovel:https://fixture.example.test", sourceItemId: "book", metadata: {} });
+    for (const bookKind of ["novel", "manga"] as const) {
+      const ext = bookKind === "novel" ? "txt" : "cbz";
+      const tasks = [1, 2].map((number) => local(`part-${number}`, `文件夹${number}\\改名.${ext}`, {
+        kind: bookKind, reading: { mediaId: "catalogue:book", seriesTitle: "作品", unitNumber: number, unitTitle: `第${number}卷` },
+      }));
+      const current = { collection: "local", id: "part-1" } as const;
+      expect(series(current, tasks).next).toBeUndefined();
+      expect(series(current, tasks.map((task) => ({ ...task, reading: { ...task.reading!, bookEdition } }))).next?.id).toBe("part-2");
+    }
+  });
+
+  it("keeps TXT and EPUB on separate tracks until exact source edition metadata links them", () => {
+    const tasks = [
+      local("first", "作品 - 第01卷.txt", { kind: "novel" }),
+      local("second-epub", "作品 - 第02卷.epub", { kind: "novel" }),
+      local("third", "作品 - 第03卷.txt", { kind: "novel" }),
+    ];
+    const current = { collection: "local", id: "first" } as const;
+    expect(series(current, tasks).items.map(({ id }) => id)).toEqual(["first", "third"]);
+    expect(series(current, tasks).next?.id).toBe("third");
+    const bookEdition = resourceBookEdition({ sourceId: "books:https://fixture.example.test", sourceItemId: "work", metadata: {} });
+    const verified = tasks.map((task, index) => ({ ...task, reading: { mediaId: "catalogue:work", seriesTitle: "作品", unitNumber: index + 1, bookEdition } }));
+    expect(series(current, verified).next?.id).toBe("second-epub");
+  });
+
+  it("leaves continuation to explicit selection when completed tasks share the same registered file", () => {
+    const secondVolume = `${root}\\作品 - Vol.02.txt`;
+    const tasks = [
+      engine("first", [`${root}\\作品 - Vol.01.txt`], { mediaId: "book" }),
+      engine("second", [secondVolume], { mediaId: "book" }),
+      engine("third", [`${root}\\作品 - Vol.03.txt`], { mediaId: "book" }),
+      engine("old-owner", [secondVolume.toLowerCase().replace(/\\/g, "/")], { mediaId: "other-book" }),
+    ];
+    const first = series({ collection: "engine", id: "first" }, [], tasks);
+    expect(first.items.map(({ id }) => id)).toEqual(["first", "second", "third"]);
+    expect(first.next).toBeUndefined();
+    const second = series({ collection: "engine", id: "second" }, [], tasks);
+    expect(second.previous).toBeUndefined();
+    expect(second.next).toBeUndefined();
+    expect(series({ collection: "engine", id: "third" }, [], tasks).previous).toBeUndefined();
+  });
+
   it("keeps differing names and resolution tags out of an unassociated engine batch", () => {
     const files = [`${root}\\Show EP01.mp4`, `${root}\\Show EP02.mp4`, `${root}\\Other EP03.mp4`, `${root}\\Show [1080].mp4`];
     const task = engine("batch", files);
     expect(series({ collection: "engine", id: "batch", file: files[0] }, [], [task]).items.map((item) => item.path)).toEqual(files.slice(0, 2));
     expect(series({ collection: "engine", id: "batch", file: files[2] }, [], [task]).items.map((item) => item.path)).toEqual([files[2]]);
+  });
+
+  it("does not bridge numbered files in separate folders of an unassociated engine batch", () => {
+    const files = [`${root}\\TV\\EP01.mp4`, `${root}\\TV\\EP02.mp4`, `${root}\\OVA\\EP03.mp4`];
+    const task = engine("batch", files);
+    const result = series({ collection: "engine", id: "batch", file: files[1] }, [], [task]);
+    expect(result.items.map(({ path }) => path)).toEqual(files.slice(0, 2));
+    expect(result.next).toBeUndefined();
   });
 
   it("does not bridge season-marked files when authoritative metadata omits a season field", () => {

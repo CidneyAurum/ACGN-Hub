@@ -1,11 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { isTauriRuntime } from "./runtime";
-import { LOCAL_VIEWER_PROGRESS_PREFIX } from "@/domain/local-viewer";
-import { RECENT_READING_KEY } from "@/domain/recent-reading";
+import { LEGACY_VIEWER_PROGRESS_PREFIX, LOCAL_VIEWER_PROGRESS_PREFIX } from "@/domain/local-viewer";
+import { LEGACY_RECENT_READING_KEY, RECENT_READING_KEY } from "@/domain/recent-reading";
 
 export const PORTABLE_ROOT_KEY = "acgn-hub.portable-profile-root.v1";
 const SETTINGS_KEY = "acgn-hub.settings.v1";
-const PROGRESS_PREFIX = LOCAL_VIEWER_PROGRESS_PREFIX;
+const PROGRESS_PREFIXES = [LOCAL_VIEWER_PROGRESS_PREFIX, LEGACY_VIEWER_PROGRESS_PREFIX];
+const READING_RECORDS = [RECENT_READING_KEY, LEGACY_RECENT_READING_KEY];
 const PATH_FIELDS = new Set([
   "downloadDirectory", "incomingDirectory", "libraryDirectory", "obsidianEbookDirectory", "backupDirectory",
   "directory", "outputPath", "path", "allowedRoot", "tempPath", "finalPath", "originalPath",
@@ -14,7 +15,7 @@ const PATH_FIELDS = new Set([
 const ARRAY_FIELDS = new Set(["files", "detectedFiles"]);
 const RECORD_KEYS = [
   SETTINGS_KEY, "acgn-hub.local-download-tasks.v1", "acgn-hub.download-tasks.v1",
-  "acgn-hub.local-files.v1", "acgn-hub.game-installs.v1", "acgn-hub.organization-history.v1", RECENT_READING_KEY,
+  "acgn-hub.local-files.v1", "acgn-hub.game-installs.v1", "acgn-hub.organization-history.v1", ...READING_RECORDS,
 ];
 
 export interface PortableStorage {
@@ -74,11 +75,11 @@ export function planPortableStorageRelocation(storage: PortableStorage, previous
     const raw = storage.getItem(key); if (raw === null) continue;
     let value: unknown;
     try { value = JSON.parse(raw); } catch {
-      if (key === RECENT_READING_KEY) continue;
+      if (READING_RECORDS.includes(key)) continue;
       throw new Error(`便携记录 ${key} 无法读取，原始数据已保留。`);
     }
     if (key === SETTINGS_KEY ? !value || typeof value !== "object" || Array.isArray(value) : !Array.isArray(value)) {
-      if (key === RECENT_READING_KEY) continue;
+      if (READING_RECORDS.includes(key)) continue;
       throw new Error(`便携记录 ${key} 格式无效，原始数据已保留。`);
     }
     const nextValue = relocateRecord(value, previous, current);
@@ -88,12 +89,13 @@ export function planPortableStorageRelocation(storage: PortableStorage, previous
   // retain the old entry; a quota failure never erases the previous position.
   const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index)).filter((key): key is string => !!key);
   for (const key of keys) {
-    if (!key.startsWith(PROGRESS_PREFIX)) continue;
+    const prefix = PROGRESS_PREFIXES.find((candidate) => key.startsWith(candidate));
+    if (!prefix) continue;
     let parts: unknown;
-    try { parts = JSON.parse(key.slice(PROGRESS_PREFIX.length)); } catch { continue; }
+    try { parts = JSON.parse(key.slice(prefix.length)); } catch { continue; }
     if (!Array.isArray(parts) || typeof parts[0] !== "string") continue;
     const path = relocatePortablePath(parts[0], previous, current); if (path === parts[0]) continue;
-    const target = PROGRESS_PREFIX + JSON.stringify([path, ...parts.slice(1)]);
+    const target = prefix + JSON.stringify([path, ...parts.slice(1)]);
     const raw = storage.getItem(key);
     if (raw !== null && storage.getItem(target) === null) changes.push({ key: target, previous: null, next: raw });
   }

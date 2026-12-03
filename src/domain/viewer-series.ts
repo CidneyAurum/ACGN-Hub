@@ -1,6 +1,6 @@
 import type { DownloadTask } from "./download";
 import { legacyBookEdition, resourceBookEdition, validBookEdition } from "./book-reading-edition";
-import { getCompletedDownloadOutputs } from "./download-output";
+import { downloadOutputPathKey, getCompletedDownloadOutputs } from "./download-output";
 import { sourceDisplayNameForReading, type LocalDownloadReading, type LocalDownloadTask } from "./local-download";
 import { getLocalViewerKind, type LocalViewerKind } from "./local-viewer";
 import { resourceBookUnitNumber, type ResourceItem } from "./resource";
@@ -41,6 +41,7 @@ interface Unit { number: number; title: string; kind: "episode" | "chapter" | "v
 interface Identity { seriesTitle: string; unit: Unit }
 interface Candidate {
   item: ViewerSeriesItem;
+  pathKey: string;
   mediaId?: string;
   sourceDisplayName?: SourceDisplayNameIdentity;
   bookEdition?: string;
@@ -62,6 +63,8 @@ function text(value: unknown): string | undefined {
 /** Preserve punctuation, season markers, and simplified/traditional distinctions. */
 function titleKey(value: string): string { return value.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim(); }
 function filename(path: string): string { return path.split(/[\\/]/).pop() ?? path; }
+function fileExtension(path: string): string { return path.slice(path.lastIndexOf(".")).toLowerCase(); }
+function parentDirectoryKey(pathKey: string): string { return pathKey.slice(0, pathKey.lastIndexOf("/")); }
 function stem(value: string): string { return value.replace(/\.(?:cbz|txt|epub|mp4|mkv|webm|m4v|mov|avi|ts)$/i, "").trim(); }
 function finiteUnit(value: unknown): value is number { return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100_000; }
 
@@ -146,6 +149,7 @@ function candidate(item: ViewerSeriesItem, options: { reading?: LocalDownloadRea
   const inferredSeason = unit?.season ?? embedded?.season ?? legacy?.unit.season;
   const batchLabel = unit && options.batchId ? titleKey(stem(filename(item.path)).replace(unit.title, "").replace(/^[\s._-]+|[\s._-]+$/g, "")) : undefined;
   return { item: { ...item, ...(unitNumber !== undefined ? { unitNumber } : {}), ...(unitTitle ? { unitTitle } : {}) },
+    pathKey: downloadOutputPathKey(item.path)!,
     ...(mediaId ? { mediaId } : {}), ...(seriesTitle ? { seriesTitle, seriesKey: titleKey(seriesTitle) } : {}),
     ...(reading?.sourceDisplayName ? { sourceDisplayName: reading.sourceDisplayName } : {}),
     ...(item.kind !== "video" && reading?.bookEdition ? { bookEdition: reading.bookEdition } : {}),
@@ -216,19 +220,31 @@ function collect(input: ViewerSeriesInput): Candidate[] {
   return results;
 }
 
-function compatible(left: Candidate, right: Candidate): boolean {
+function compatible(left: Candidate, right: Candidate, mixedBatches: ReadonlySet<string>): boolean {
   if (left.item.kind !== right.item.kind) return false;
   if (left.unitKind && right.unitKind && (left.unitKind === "volume") !== (right.unitKind === "volume")) return false;
   if (left.bookEdition || right.bookEdition) {
     if (left.bookEdition !== right.bookEdition) return false;
   } else if (left.editionId !== right.editionId) return false;
+  if (left.item.kind === "text" && !left.bookEdition && fileExtension(left.item.path) !== fileExtension(right.item.path)) return false;
   // Local IDs can be reused after a source is pointed at a different catalogue.
   const leftSource = left.sourceDisplayName && sourceDisplayNameKey(left.sourceDisplayName);
   const rightSource = right.sourceDisplayName && sourceDisplayNameKey(right.sourceDisplayName);
   if (leftSource !== rightSource) return false;
+  const sameDirectory = parentDirectoryKey(left.pathKey) === parentDirectoryKey(right.pathKey);
+  // A catalogue work ID is shared by every edition of the book.
+  if (left.item.kind !== "video" && !left.bookEdition && !left.editionId && !sameDirectory) return false;
+  // A media ID assigned to a multi-work download cannot identify its files.
+  // Keep files together only with the same explicit title and directory.
+  if ((left.batchId && mixedBatches.has(left.batchId)) || (right.batchId && mixedBatches.has(right.batchId))) {
+    if (!left.batchId || left.batchId !== right.batchId || !left.seriesKey || left.seriesKey !== right.seriesKey || !sameDirectory) return false;
+  }
   // Never use a same-name/no-ID item as a bridge between distinct works/seasons.
   if (left.mediaId || right.mediaId) return Boolean(left.mediaId && right.mediaId && left.mediaId === right.mediaId && left.season === right.season);
   if (left.season !== right.season) return false;
+  // Without a confirmed owner or source edition, another directory can be a
+  // different series or release even when filenames and chapter numbers match.
+  if (!left.bookEdition && !sameDirectory) return false;
   if (left.seriesKey && right.seriesKey) return left.seriesKey === right.seriesKey;
   // Bare EP01/EP02 in one registered batch is explicit enough for that task
   // only. Untitled files from separate tasks/directories are never grouped.
@@ -265,7 +281,17 @@ export function buildViewerSeries(input: ViewerSeriesInput): ViewerSeries {
   const current = typeof input.current.file === "string" ? matching.find((value) => value.item.path === input.current.file)
     : matching.length === 1 ? matching[0] : undefined;
   if (!current) return empty;
-  const group = all.filter((value) => value === current || compatible(current, value));
+  const pathClaims = new Map<string, number>();
+  const firstBatchNames = new Map<string, string>();
+  const mixedBatches = new Set<string>();
+  for (const { pathKey, batchId, seriesKey } of all) {
+    pathClaims.set(pathKey, (pathClaims.get(pathKey) ?? 0) + 1);
+    if (!batchId || !seriesKey) continue;
+    const firstName = firstBatchNames.get(batchId);
+    if (firstName === undefined) firstBatchNames.set(batchId, seriesKey);
+    else if (firstName !== seriesKey) mixedBatches.add(batchId);
+  }
+  const group = all.filter((value) => value === current || compatible(current, value, mixedBatches));
   group.sort((left, right) => {
     const a = left.item.unitNumber;
     const b = right.item.unitNumber;
@@ -277,12 +303,15 @@ export function buildViewerSeries(input: ViewerSeriesInput): ViewerSeries {
   const currentIndex = group.indexOf(current);
   const items = group.map((value) => value.item);
   const neighbour = (direction: 1 | -1): ViewerSeriesItem | undefined => {
+    if (pathClaims.get(current.pathKey) !== 1) return;
     const currentUnit = current.item.unitNumber;
     for (let index = currentIndex + direction; index >= 0 && index < group.length; index += direction) {
-      const next = group[index].item;
+      const { item: next, pathKey } = group[index];
       // Keep all versions in the explicit file selector, but never continue
       // into another quality/format copy of the volume currently being read.
       if (currentUnit !== undefined && next.unitNumber === currentUnit) continue;
+      // Another record can still point at these bytes under a different unit.
+      if (pathClaims.get(pathKey) !== 1) return;
       // An adjacent unit with two completed files needs an explicit choice.
       // Do not guess a quality or skip over that unit to a later volume.
       if (next.unitNumber !== undefined && group.some((value, other) => other !== index && value.item.unitNumber === next.unitNumber)) return;

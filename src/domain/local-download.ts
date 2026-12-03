@@ -1,4 +1,4 @@
-import type { LocalFileFingerprint } from "./local-viewer";
+import type { LocalFileFingerprint, LocalFileMetadata } from "./local-viewer";
 import { canonicalSourceItemId, catalogueSourceMediaId, isCatalogueSourceMediaId, isSourceDisplayNameIdentity, type SourceDisplayNameIdentity } from "./source-display-name";
 
 export type LocalDownloadKind = "novel" | "manga" | "video";
@@ -37,7 +37,10 @@ export interface LocalDownloadTask {
   sourceName: string;
   directory: string;
   outputPath: string;
-  outputFingerprint?: LocalFileFingerprint;
+  outputFingerprint?: LocalFileMetadata;
+  contentFingerprint?: LocalFileFingerprint;
+  /** An explicitly selected external book. It can be read but never deleted by a download action. */
+  libraryReference?: "imported" | "relinked";
   reading?: LocalDownloadReading;
   cleanupPaths?: LocalDownloadCleanupPath[];
   stage: LocalDownloadStage;

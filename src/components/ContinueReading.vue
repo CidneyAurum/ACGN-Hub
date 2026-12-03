@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
-import { encodeLocalViewerResumeExpectation, LOCAL_VIEWER_PROGRESS_PREFIX } from "@/domain/local-viewer";
-import { collectRecentReading, RECENT_READING_KEY, verifiedRecentReading, type RecentReadingItem } from "@/domain/recent-reading";
+import { encodeLocalViewerResumeExpectation, LOCAL_VIEWER_PROGRESS_PREFIX, type LocalFileFingerprint } from "@/domain/local-viewer";
+import { collectRecentReading, RECENT_READING_KEY, RECENT_READING_LIMIT, verifiedRecentReading, type RecentReadingItem } from "@/domain/recent-reading";
 import { checkLocalMediaFiles } from "@/infrastructure/media/local-viewer-service";
 import { loadSettings, SETTINGS_CHANGED_EVENT } from "@/shared/settings";
 import { useDownloadStore } from "@/stores/download";
@@ -29,8 +29,24 @@ async function refresh(): Promise<void> {
       configuredRoots: [settings.libraryDirectory, settings.incomingDirectory, settings.downloadDirectory].filter(Boolean),
     });
     if (!candidates.length) { items.value = []; return; }
-    const checked = await checkLocalMediaFiles(candidates);
-    if (request === refreshId) items.value = checked ? verifiedRecentReading(candidates, checked) : [];
+    const metadata = await checkLocalMediaFiles(candidates);
+    if (request !== refreshId) return;
+    const plausible = candidates.filter((candidate, index) => {
+      const file = metadata?.[index];
+      return file && candidate.positions.some((position) => position.sizeBytes === file.sizeBytes && position.modifiedAt === file.modifiedAt);
+    });
+    const fingerprints: Array<LocalFileFingerprint | null> = [];
+    let verified: RecentReadingItem[] = [];
+    // Avoid hashing the entire history on every visit to Home. A resume click
+    // checks the selected file's content again in its newly opened session.
+    for (let index = 0; index < plausible.length && verified.length < RECENT_READING_LIMIT; index += RECENT_READING_LIMIT) {
+      const batch = plausible.slice(index, index + RECENT_READING_LIMIT);
+      const checked = await checkLocalMediaFiles(batch, true);
+      if (request !== refreshId) return;
+      fingerprints.push(...(checked ?? batch.map(() => null)));
+      verified = verifiedRecentReading(plausible.slice(0, fingerprints.length), fingerprints);
+    }
+    items.value = verified;
   } catch {
     if (request === refreshId) items.value = [];
   }

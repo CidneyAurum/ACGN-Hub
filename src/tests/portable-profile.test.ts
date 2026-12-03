@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { inferLegacyPortableRoot, planPortableStorageRelocation, PORTABLE_ROOT_KEY, preparePortableProfile, relocatePortablePath, type PortableStorage } from "@/shared/portable-profile";
-import { RECENT_READING_KEY } from "@/domain/recent-reading";
+import { localViewerProgressKey } from "@/domain/local-viewer";
+import { LEGACY_RECENT_READING_KEY, RECENT_READING_KEY } from "@/domain/recent-reading";
 
 class MemoryStorage implements PortableStorage {
   readonly values = new Map<string, string>();
@@ -61,6 +62,7 @@ describe("portable profile relocation", () => {
   it("moves settings, generated outputs, ownership and reading positions together", async () => {
     const storage = fixture();
     const path = oldRoot + "\\Files\\Library\\小说.txt";
+    const nextPath = newRoot + "\\Files\\Library\\小说.txt";
     const progress = "acgn-hub.viewer-progress.v1:" + JSON.stringify([path, "text", 2048, "date"]);
     const relocatedProgress = "acgn-hub.viewer-progress.v1:" + JSON.stringify([newRoot + "\\Files\\Library\\小说.txt", "text", 2048, "date"]);
     const replacementProgress = "acgn-hub.viewer-progress.v1:" + JSON.stringify([path, "text", 2100, "later"]);
@@ -71,7 +73,9 @@ describe("portable profile relocation", () => {
     ];
     storage.setItem(progress, "4096");
     storage.setItem(replacementProgress, "0.32");
-    storage.setItem(RECENT_READING_KEY, JSON.stringify(bookmarks));
+    const verifiedBookmarks = bookmarks.map((record) => ({ ...record, contentSha256: "ab".repeat(32) }));
+    storage.setItem(LEGACY_RECENT_READING_KEY, JSON.stringify(bookmarks));
+    storage.setItem(RECENT_READING_KEY, JSON.stringify(verifiedBookmarks));
     storage.setItem("acgn-hub.source-configs.v1", "public source configuration remains byte-for-byte unchanged");
     const databaseCalls: string[] = [];
     await preparePortableProfile(storage, newRoot, async (previous) => { databaseCalls.push(previous); });
@@ -82,7 +86,8 @@ describe("portable profile relocation", () => {
     expect(storage.getItem(relocatedProgress)).toBe("4096");
     expect(storage.getItem(replacementProgress)).toBe("0.32");
     expect(storage.getItem(relocatedReplacement)).toBe("0.32");
-    expect(JSON.parse(storage.getItem(RECENT_READING_KEY)!)).toEqual(bookmarks.map((record) => ({ ...record, path: newRoot + "\\Files\\Library\\小说.txt" })));
+    expect(JSON.parse(storage.getItem(LEGACY_RECENT_READING_KEY)!)).toEqual(bookmarks.map((record) => ({ ...record, path: nextPath })));
+    expect(JSON.parse(storage.getItem(RECENT_READING_KEY)!)).toEqual(verifiedBookmarks.map((record) => ({ ...record, path: nextPath })));
     expect(storage.getItem(PORTABLE_ROOT_KEY)).toBe(newRoot);
     expect(storage.getItem("acgn-hub.source-configs.v1")).toBe("public source configuration remains byte-for-byte unchanged");
     await preparePortableProfile(storage, newRoot, async () => { throw new Error("must not migrate twice"); });
@@ -90,7 +95,8 @@ describe("portable profile relocation", () => {
 
   it("relocates a task's scoped paragraph anchor without rewriting it or another task's position", () => {
     const storage = fixture();
-    const key = (root: string, id: string) => "acgn-hub.viewer-progress.v1:" + JSON.stringify([`${root}\\Files\\Library\\小说.txt`, "text", 2048, "date", "local", id]);
+    const key = (root: string, id: string) => localViewerProgressKey(`${root}\\Files\\Library\\小说.txt`,
+      { kind: "text", sizeBytes: 2048, modifiedAt: "date", contentSha256: "ab".repeat(32) }, { collection: "local", id });
     const anchor = '{"position":0.4,"anchor":{"block":12,"offset":0.2}}';
     storage.setItem(key(oldRoot, "one"), anchor);
     storage.setItem(key(oldRoot, "two"), "0.1");

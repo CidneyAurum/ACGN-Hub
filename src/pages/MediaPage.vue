@@ -3,17 +3,19 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 import type { Media, MediaDetails } from "@/domain/media";
 import { applyReviewedMediaTitle, exactTitleKey, mediaTitleVariants } from "@/domain/media-titles";
-import { inferSourceDisplayTitle, sourceDisplayTitleOptions } from "@/domain/source-title-evidence";
+import { inferSourceDisplayTitle, sourceAuthorEvidence, sourceDisplayTitleEvidence, sourceDisplayTitleOptions } from "@/domain/source-title-evidence";
 import { LocalMediaIndex } from "@/infrastructure/metadata/search-matcher";
 import { BangumiProvider } from "@/infrastructure/metadata/bangumi-provider";
 import { VndbProvider } from "@/infrastructure/metadata/vndb-provider";
 import { useMediaLibraryStore } from "@/stores/media-library";
-import { useMediaTitlesStore } from "@/stores/media-titles";
+import { useMediaTitlesStore, type RejectedSourceCandidate } from "@/stores/media-titles";
 import { useConfirmedSourceWorksStore } from "@/stores/confirmed-source-works";
 import { displayNameCatalogueProviderId, sourceDisplayNameForMedia } from "@/domain/source-display-name";
 import { sourceEndpointRevision } from "@/domain/exact-source-work";
 import { bookDownloadOutput } from "@/domain/book-download-output";
+import { buildBookEditionGroups } from "@/domain/book-edition-matrix";
 import { resourceBookEdition } from "@/domain/book-reading-edition";
+import { collectRecentReading } from "@/domain/recent-reading";
 import { matchesConfirmedSourceWork, supportsConfirmedSourceWork, type ConfirmedSourceWork } from "@/domain/confirmed-source-work";
 import { followedWorkSources } from "@/application/followed-work-sources";
 import { useWorkUpdatePreferencesStore } from "@/stores/work-update-preferences";
@@ -40,10 +42,11 @@ import { useSearchSessionStore } from "@/stores/search-session";
 import { useLocalDownloadStore } from "@/stores/local-download";
 import { sourceDescription } from "@/infrastructure/sources/source-availability";
 import { DEFAULT_RESOURCE_SOURCE_CONFIGS } from "@/infrastructure/sources/default-sources";
-import { discoverResources, getResourceWarnings, loadSourceItemResources } from "@/application/resource-discovery";
+import { discoverResources, getResourceWarnings, loadSourceItemResources, type SourceCandidate } from "@/application/resource-discovery";
 import { getSourceCapability, getSourcePriority, sourcePlatformUnavailableReason, sourceSupportsType } from "@/infrastructure/sources/source-catalog";
 import SubjectHero from "@/components/SubjectHero.vue";
 import SubjectResourcePanel from "@/components/SubjectResourcePanel.vue";
+import BookEditionPanel from "@/components/BookEditionPanel.vue";
 import { useTrackingStore, type TrackingStatus } from "@/stores/tracking";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { downloadPublicVideo } from "@/infrastructure/video/tauri-public-video-service";
@@ -93,6 +96,8 @@ const editingTitle = ref(false);
 const preferredTitle = ref("");
 const titleError = ref("");
 const titleSaving = ref(false);
+const titleBasis = computed(() => media.value && mediaTitles.titleBasis(media.value));
+const titleBasisLabels = { preferred: "你保存的显示名称", reviewed: "已核对的作品译名", suggested: "多个独立来源一致采用的译名", catalogue: "作品资料原有名称" };
 
 function editTitle(): void {
   preferredTitle.value = displayMedia.value?.title ?? "";
@@ -118,6 +123,21 @@ async function writeDisplayTitle(reset: boolean): Promise<void> {
     if (current()) titleError.value = cause instanceof Error ? cause.message : reset ? "无法恢复默认名称" : "无法保存显示名称";
   } finally { if (current()) titleSaving.value = false; }
 }
+
+async function changeIgnoredTitle(title: string, ignore: boolean): Promise<void> {
+  const target = media.value;
+  if (!target || titleSaving.value) return;
+  const generation = loadGeneration;
+  const isCurrent = () => loadGeneration === generation && media.value?.id === target.id;
+  titleSaving.value = true;
+  titleError.value = "";
+  try {
+    await mediaTitles.ignoreSourceTitle(target, title, ignore);
+    if (isCurrent() && ignore && exactTitleKey(preferredTitle.value) === exactTitleKey(title)) preferredTitle.value = mediaTitles.displayTitle(target);
+  } catch (cause) {
+    if (isCurrent()) titleError.value = cause instanceof Error ? cause.message : "无法保存译名选择。";
+  } finally { if (isCurrent()) titleSaving.value = false; }
+}
 const details = ref<MediaDetails>();
 const detailsError = ref("");
 const loading = ref(false);
@@ -129,6 +149,11 @@ const resourceLoading = ref(false);
 const resourceSearchRequested = ref(false);
 const resourceError = ref("");
 const resourceNotice = ref("");
+const reviewCandidates = ref<Array<RejectedSourceCandidate & { evidence: string }>>([]);
+const reviewingSource = ref(false);
+const sourceReviewFeedback = ref("");
+const bookDownloadFeedback = ref("");
+const bindingLookupFailures = ref(new Set<string>());
 const removingBinding = ref("");
 const focusedResourceId = ref("");
 const completedLocalTaskId = ref("");
@@ -274,9 +299,10 @@ const bindingRecords = computed(() => {
   if (!media.value) return [];
   return confirmedSourceWorks.list(media.value.id).map((binding) => {
     const config = sourceStore.configs.find((current) => current.id === binding.configId);
-    const status = !config || !matchesConfirmedSourceWork(binding, config) ? "来源地址已变更，请重新绑定"
-      : !config.enabled ? "来源未启用" : "";
-    return { binding, revision: confirmedSourceWorks.revisionFor(binding), name: config?.name ?? binding.configType, status };
+    const status = !config ? "来源配置已删除" : !matchesConfirmedSourceWork(binding, config) ? "来源地址已变更，请重新绑定"
+      : !config.enabled ? "来源未启用" : bindingLookupFailures.value.has(binding.configId) ? "已绑定的来源条目读取失败，可重新核对" : "";
+    return { binding, revision: confirmedSourceWorks.revisionFor(binding), name: config?.name ?? binding.configType, status,
+      rebindLocation: bindingLocation.value && { ...bindingLocation.value, query: { ...bindingLocation.value.query, ...(config ? { sourceId: config.id } : {}), provider: binding.configType } } };
   });
 });
 const bindingIds = computed(() => new Map(bindingRecords.value.map(({ binding, revision }) => [
@@ -289,6 +315,7 @@ watch(bindingIds, (next, previous) => {
 const visibleResources = computed(() => {
   const isGalgame = media.value?.type === "visual_novel";
   return resources.value.filter((resource) => {
+    if (!resourceIncluded(resource)) return false;
     if (resourceSourceFilter.value && resourceSourceFilter.value !== "all" && resource.sourceId !== resourceSourceFilter.value && resource.sourceId !== "manual") return false;
     if (resourceProtocol.value !== "all" && resource.protocol !== resourceProtocol.value) return false;
     if (isGalgame && !matchesGalgameResource(resource, galgameFilters.value)) return false;
@@ -298,6 +325,72 @@ const visibleResources = computed(() => {
     return focusedFirst || (isGalgame ? compareGalgameResources(left, right) : resourceLanguageScore(right) - resourceLanguageScore(left));
   });
 });
+const bookKind = computed(() => media.value?.type === "novel" || media.value?.type === "manga" ? media.value.type : undefined);
+const bookEditions = computed(() => !media.value || !bookKind.value ? [] : buildBookEditionGroups({
+  mediaId: media.value.id, kind: bookKind.value,
+  resources: resources.value.filter(resourceIncluded).map((resource) => ({ resource, sourceName: sourceNamesView.value[resource.id] ?? resource.sourceId,
+    config: resourceSourceConfigs.get(resource.id) ?? findSourceConfig(resource.sourceId) })),
+  localTasks: localDownloadStore.tasks, engineTasks: downloadStore.tasks,
+  ownedLocalOutput: localDownloadStore.ownedOutputPath, configuredRoots: bookConfiguredRoots(),
+}));
+const availableReviewCandidates = computed(() => {
+  const ignored = new Set(media.value ? mediaTitles.ignoredSourceCandidates(media.value).map(({ key }) => key) : []);
+  return reviewCandidates.value.filter(({ key }) => !ignored.has(key));
+});
+
+function bookConfiguredRoots(): string[] {
+  const { libraryDirectory, incomingDirectory, downloadDirectory } = loadSettings();
+  return [libraryDirectory, incomingDirectory, downloadDirectory].filter(Boolean);
+}
+
+function bookReadingHistory() {
+  return collectRecentReading({ storage: localStorage, localTasks: localDownloadStore.tasks, engineTasks: downloadStore.tasks,
+    ownedLocalOutput: localDownloadStore.ownedOutputPath, configuredRoots: bookConfiguredRoots() });
+}
+
+function sourceCandidateDecisionKey(config: SourceConfig, sourceItemId: string): string {
+  return JSON.stringify([config.type, config.id, sourceEndpointRevision(config), sourceItemId]);
+}
+
+function catalogueCandidate(target: Media, { config, candidate, warnings }: SourceCandidate) {
+  const author = sourceAuthorEvidence(target, candidate.raw);
+  const evidence = warnings[0] || (author === "agree" ? "作者信息一致" : author === "conflict" ? "作者信息有差异" : "名称或别名匹配，需核对版本");
+  return { key: sourceCandidateDecisionKey(config, candidate.sourceItemId),
+    title: candidate.title.trim().replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 160),
+    sourceName: config.name.trim().replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 160) || config.type,
+    sourceItemId: candidate.sourceItemId, evidence };
+}
+
+function isIgnoredSourceCandidate(target: Media, config: SourceConfig, sourceItemId: string): boolean {
+  const binding = confirmedSourceWorks.find(target.id, config);
+  if (binding?.sourceItemId === sourceItemId) return false;
+  const key = sourceCandidateDecisionKey(config, sourceItemId);
+  return mediaTitles.ignoredSourceCandidates(target).some((item) => item.key === key);
+}
+
+function resourceIncluded(item: ResourceItem): boolean {
+  const target = media.value;
+  if (!target || exactSource.value || updateScope.value) return true;
+  const config = resourceSourceConfigs.get(item.id) ?? findSourceConfig(item.sourceId);
+  return !config || !isIgnoredSourceCandidate(target, config, item.sourceItemId);
+}
+
+async function changeIgnoredCandidate(candidate: RejectedSourceCandidate, ignore: boolean): Promise<void> {
+  const target = media.value;
+  if (!target || reviewingSource.value || resourceLoading.value || addingResourceId.value || batchAdding.value) return;
+  const generation = loadGeneration;
+  const isCurrent = () => loadGeneration === generation && media.value?.id === target.id;
+  reviewingSource.value = true;
+  sourceReviewFeedback.value = "";
+  try {
+    await mediaTitles.ignoreSourceCandidate(target, candidate, ignore);
+    if (!isCurrent()) return;
+    if (ignore) selectedResourceIds.value = selectedResourceIds.value.filter((id) => resources.value.some((item) => item.id === id && resourceIncluded(item)));
+    sourceReviewFeedback.value = ignore ? "已忽略这个来源候选。" : "已恢复候选，可重新检索。";
+  } catch (cause) {
+    if (isCurrent()) sourceReviewFeedback.value = cause instanceof Error ? cause.message : "无法保存候选选择。";
+  } finally { if (isCurrent()) reviewingSource.value = false; }
+}
 const activeVersionResources = computed(() => visibleResources.value.filter((resource) => resourceWorkFilter.value === "all" || `${resource.sourceId}:${resource.sourceItemId}` === resourceWorkFilter.value));
 const allVisibleSelected = computed(() =>
   activeVersionResources.value.some((resource) => resource.metadata.downloadMode !== "external_link") && activeVersionResources.value.filter((resource) => resource.metadata.downloadMode !== "external_link").every((resource) => selectedResourceIds.value.includes(resource.id)),
@@ -338,6 +431,11 @@ async function load(): Promise<void> {
   resourceSearchRequested.value = false;
   resourceError.value = "";
   resourceNotice.value = "";
+  sourceReviewFeedback.value = "";
+  reviewingSource.value = false;
+  reviewCandidates.value = [];
+  bookDownloadFeedback.value = "";
+  bindingLookupFailures.value = new Set();
   removingBinding.value = "";
   focusedResourceId.value = "";
   completedLocalTaskId.value = "";
@@ -414,6 +512,10 @@ async function loadDetails(targetId: string, generation: number): Promise<void> 
 
 async function initializeDetailSections(targetMedia: Media, generation: number): Promise<void> {
   const searchGeneration = resourceSearchGeneration;
+  if (targetMedia.type === "novel" || targetMedia.type === "manga") {
+    localDownloadStore.initialize();
+    void downloadStore.initialize().catch(() => undefined);
+  }
   await Promise.allSettled([
     sourceStore.initialize(),
     initializeResourceRepository(),
@@ -591,19 +693,27 @@ async function loadResources(targetMedia: Media): Promise<void> {
       });
       const result = await discoverResources({ media: { ...targetMedia, aliases: names }, keyword,
         aliases: standardLookup ? names : [],
-        mediaType: targetMedia.type, sources: configs, confirmedSourceWorks: confirmed });
+        mediaType: targetMedia.type, sources: configs, confirmedSourceWorks: confirmed,
+        ignoreCandidate: ({ config, candidate }) => isIgnoredSourceCandidate(targetMedia, config, candidate.sourceItemId) });
+      if (current()) {
+        const eligible = result.candidates.filter(({ config, candidate }) => currentSource(config, versions.get(config.id))
+          && /^[\p{L}\p{N}._-]{1,160}$/u.test(candidate.sourceItemId)).map((candidate) => catalogueCandidate(targetMedia, candidate));
+        reviewCandidates.value = [...new Map(eligible.filter(({ key, title }) => key.length <= 2_048 && title).map((item) => [item.key, item])).values()];
+      }
       if (current() && standardLookup) {
         const sourceIsCurrent = (config: SourceConfig) => currentSource(config, versions.get(config.id));
         const comparedSources = configs.filter(sourceIsCurrent);
-        const related = result.candidates.filter(({ config }) => sourceIsCurrent(config));
+        const related = result.candidates.filter(({ config, candidate }) => sourceIsCurrent(config) && !isIgnoredSourceCandidate(targetMedia, config, candidate.sourceItemId));
         const known = applyReviewedMediaTitle(targetMedia);
         const sourceTitles = sourceDisplayTitleOptions(known, related);
         const suggested = result.skippedAmbiguous ? undefined : inferSourceDisplayTitle(known, related);
         const completeComparison = !confirmed.length && selectedSource === "all" && !result.searchFailures.length &&
           comparedSources.length === configs.length &&
           new Set(configs.map((config) => config.type)).size >= 2;
-        const evidenceIsCurrent = () => current() && resourceSourceFilter.value === selectedSource && comparedSources.every(sourceIsCurrent);
-        void mediaTitles.rememberSources(targetMedia.id, sourceTitles, suggested, completeComparison, evidenceIsCurrent).then(() => {
+        const evidenceIsCurrent = () => current() && resourceSourceFilter.value === selectedSource && comparedSources.every(sourceIsCurrent)
+          && related.every(({ config, candidate }) => !isIgnoredSourceCandidate(targetMedia, config, candidate.sourceItemId));
+        const evidence = suggested ? sourceDisplayTitleEvidence(known, related, suggested) : [];
+        void mediaTitles.rememberSources(targetMedia.id, sourceTitles, suggested, completeComparison, evidenceIsCurrent, evidence).then(() => {
           if (evidenceIsCurrent() && sourceTitles.some((name) => name !== known.title)) new LocalMediaIndex().remember([targetMedia]);
         }).catch(() => { /* A storage failure must not discard the resource results. */ });
       }
@@ -618,6 +728,7 @@ async function loadResources(targetMedia: Media): Promise<void> {
     const seen = new Set(retained.map(resourceDedupeKey));
     for (const item of found) {
       if (!currentSource(item.config, versions.get(item.config.id))) continue;
+      if (!scope && !exactSource.value && isIgnoredSourceCandidate(targetMedia, item.config, item.resource.sourceItemId)) continue;
       if (seen.has(resourceDedupeKey(item.resource))) continue;
       seen.add(resourceDedupeKey(item.resource));
       resources.value.push(item.resource);
@@ -631,6 +742,11 @@ async function loadResources(targetMedia: Media): Promise<void> {
       resourceWarnings.value[item.resource.id] = getResourceWarnings(item.resource, item.warnings);
     }
     const currentFailures = failures.filter((failure) => currentSource(failure.config, versions.get(failure.config.id)));
+    const refreshedBindings = new Set(configs.map(({ id }) => id));
+    bindingLookupFailures.value = new Set([
+      ...[...bindingLookupFailures.value].filter((id) => !refreshedBindings.has(id)),
+      ...currentFailures.filter(({ config }) => confirmedSourceWorks.find(targetMedia.id, config)).map(({ config }) => config.id),
+    ]);
     const changedSources = configs.some((config) => !currentSource(config, versions.get(config.id)));
     resourceError.value = [changedSources ? "部分来源配置已更改，相关旧资源已移除，请重新搜索。" : "",
       ...currentFailures.map((failure) => `${failure.config.name}：${failure.message}`)].filter(Boolean).join("\n");
@@ -702,6 +818,20 @@ function openResources(): void {
   requestAnimationFrame(() => document.getElementById("subject-resources")?.scrollIntoView({ behavior: "smooth", block: "start" }));
   if (!resourceSearchRequested.value && (updateScope.value || resourceSourceOptions.value.some((option) => option.config.enabled))) void requestResourceSearch();
 }
+
+function searchBookEditions(): void {
+  if (resourceLoading.value || !media.value) return;
+  if (!exactSource.value) resourceSourceFilter.value = "all";
+  openResources();
+  if (!resourceLoading.value && resourceSourceOptions.value.some(({ config }) => config.enabled)) void requestResourceSearch();
+}
+
+async function downloadEditionVolume(resource: ResourceItem): Promise<void> {
+  const generation = loadGeneration;
+  bookDownloadFeedback.value = "";
+  const result = await addResource(resource);
+  if (loadGeneration === generation) bookDownloadFeedback.value = result.status === "accepted" ? "已加入下载，可在下载中心查看。" : result.message;
+}
 type ResourceDownloadResult = { status: "accepted" } | { status: "failed" | "cancelled" | "registered"; message: string };
 
 class ResourceSourceChangedError extends Error {
@@ -717,7 +847,7 @@ async function addResource(resource: ResourceItem, batch = false): Promise<Resou
   const bindingVersion = resourceBindingVersions.get(resource.id);
   const dependsOnSource = resourceSourceConfigs.has(resource.id) || !isStandaloneLink(resource);
   const assertCurrentResource = () => {
-    if (generation !== loadGeneration || media.value?.id !== targetMedia.id || !resources.value.some((item) => item === resource)
+    if (generation !== loadGeneration || media.value?.id !== targetMedia.id || !resources.value.some((item) => item === resource) || !resourceIncluded(resource)
       || dependsOnSource && (!sourceConfig || !currentSource(sourceConfig, sourceVersion))) {
       throw new ResourceSourceChangedError();
     }
@@ -1187,11 +1317,19 @@ function isAbsoluteWindowsPath(value: string): boolean {
         </template>
       </SubjectHero>
       <form v-if="editingTitle" class="card display-title-form" aria-label="选择显示名称" :aria-busy="titleSaving" @submit.prevent="writeDisplayTitle(false)">
+        <p v-if="titleBasis" class="title-evidence">当前依据：{{ titleBasisLabels[titleBasis.kind] }}<template v-if="titleBasis.sources.length">（{{ titleBasis.sources.join('、') }}）</template></p>
         <label for="preferred-work-title">偏好的名称</label>
         <input id="preferred-work-title" v-model="preferredTitle" maxlength="160" :disabled="titleSaving" required />
         <div v-if="titleOptions.length > 1" class="form-footer" aria-label="已知名称">
           <button v-for="option in titleOptions" :key="option" type="button" class="ghost-button" :aria-pressed="preferredTitle === option" :disabled="titleSaving" @click="preferredTitle = option">{{ option }}</button>
         </div>
+        <details v-if="mediaTitles.sourceTitleOptions(media).length || mediaTitles.ignoredSourceTitles(media).length" class="title-corrections">
+          <summary>纠正来源译名</summary>
+          <ul>
+            <li v-for="option in mediaTitles.sourceTitleOptions(media)" :key="'off:' + option"><span>{{ option }}</span><button type="button" class="ghost-button" :disabled="titleSaving" @click="changeIgnoredTitle(option, true)">忽略译名</button></li>
+            <li v-for="option in mediaTitles.ignoredSourceTitles(media)" :key="'on:' + option"><span>{{ option }}（已忽略）</span><button type="button" class="ghost-button" :disabled="titleSaving" @click="changeIgnoredTitle(option, false)">恢复候选译名</button></li>
+          </ul>
+        </details>
         <div class="form-footer">
           <button type="submit" class="primary-button" :disabled="titleSaving">保存显示名称</button>
           <button v-if="mediaTitles.hasPreferred(media)" type="button" class="ghost-button" :disabled="titleSaving" @click="writeDisplayTitle(true)">使用默认名称</button>
@@ -1200,19 +1338,37 @@ function isAbsoluteWindowsPath(value: string): boolean {
       </form>
       <p v-if="saveError || library.error || media.metadata.sourceSaveError" class="subject-inline-error" role="alert">{{ saveError || library.error || media.metadata.sourceSaveError }}；这不会影响当前作品的资料浏览。</p>
       <p v-if="metadataNotice" class="subject-inline-note">{{ metadataNotice }}</p>
+      <BookEditionPanel v-if="bookKind && !updateScope" :key="media.id" :groups="bookEditions" :kind="bookKind" :busy="resourceLoading || !!addingResourceId || batchAdding"
+        :readings="bookReadingHistory" :feedback="bookDownloadFeedback" @search="searchBookEditions" @download="downloadEditionVolume" />
       <SubjectResourcePanel :media-id="media.id" :media-type="media.type" v-if="resourcePanelOpen || resources.length" v-model:source="resourceSourceFilter" v-model:work="resourceWorkFilter" v-model:keyword="sourceSearchKeyword" v-model:filter="resourceQuery" v-model:protocol="resourceProtocol" v-model:galgame-filters="galgameFilters" v-model:manual-url="manualResourceUrl" v-model:manual-title="manualResourceTitle" :options="resourceSourceOptions" :resources="visibleResources" :total-count="resources.length" :selected="selectedResourceIds" :book-retry-ids="bookRetryIds.length ? bookRetryIds : undefined" :loading="resourceLoading" :queried="resourceSearchRequested" :error="resourceError" :notice="resourceNotice" :adding="addingResourceId" :batch-adding="batchAdding" :source-names="sourceNamesView" :group-titles="resourceGroupTitles" :warnings="resourceWarnings" :manual-adding="manualAdding" :exact="!!exactSource" :update-scope="!!updateScope" :focused-resource-id="focusedResourceId" @search="requestResourceSearch" @enable="enableSourceAndSearch" @add="addResource" @batch="addSelectedResources" @confirm-book-download="addSelectedResources" @toggle="toggleResource" @toggle-all="toggleAllVisible" @manual="addManualResource">
         <template #update-scope><RouterLink :to="allResourcesLocation">查看全部资源</RouterLink></template>
         <template #confirmed-sources>
           <div v-if="bindingLocation || bindingRecords.length" class="subject-source-bindings">
             <RouterLink v-if="bindingLocation" :to="bindingLocation" @click="rememberBindingTarget">绑定来源作品</RouterLink>
-            <div v-for="{ binding, revision, name, status } in bindingRecords" :key="binding.configId">
+            <div v-for="{ binding, revision, name, status, rebindLocation } in bindingRecords" :key="binding.configId">
               <span>已绑定：{{ name }} · {{ binding.title }}</span>
               <small v-if="status">{{ status }}</small>
+              <RouterLink v-if="status && rebindLocation" :to="rebindLocation" @click="rememberBindingTarget">重新绑定 {{ name }}</RouterLink>
               <button type="button" class="ghost-button" :disabled="resourceLoading || !!removingBinding" @click="removeSourceBinding(binding, revision)">{{ removingBinding === binding.configId ? '正在解除…' : '解除绑定' }}</button>
             </div>
             <small v-if="bindingRecords.some(({ status }) => !status)">已绑定来源按作品 ID 查询，可重新绑定以更改所选条目。</small>
             <p v-if="confirmedSourceWorks.error" class="error-message" role="status">{{ confirmedSourceWorks.error }}</p>
           </div>
+          <details v-if="!exactSource && (availableReviewCandidates.length || mediaTitles.ignoredSourceCandidates(media).length)" class="subject-source-review">
+            <summary>核对来源候选</summary>
+            <ul aria-label="当前候选作品">
+              <li v-for="candidate in availableReviewCandidates" :key="candidate.key">
+                <span>{{ candidate.sourceName }} · {{ candidate.title }}</span>
+                <small>{{ candidate.sourceItemId ? `作品 ID ${candidate.sourceItemId} · ` : '' }}{{ candidate.evidence }}</small>
+                <button type="button" class="ghost-button" :aria-label="'忽略来源候选 ' + candidate.sourceName + ' ' + candidate.title" :disabled="reviewingSource || resourceLoading || !!addingResourceId || batchAdding" @click="changeIgnoredCandidate(candidate, true)">这个候选不属于此作品</button>
+              </li>
+              <li v-for="candidate in mediaTitles.ignoredSourceCandidates(media)" :key="candidate.key">
+                <span>{{ candidate.sourceName }} · {{ candidate.title }}（已忽略）</span><small v-if="candidate.sourceItemId">作品 ID {{ candidate.sourceItemId }}</small>
+                <button type="button" class="ghost-button" :disabled="reviewingSource || resourceLoading || !!addingResourceId || batchAdding" @click="changeIgnoredCandidate(candidate, false)">恢复候选</button>
+              </li>
+            </ul>
+            <p v-if="sourceReviewFeedback" role="status">{{ sourceReviewFeedback }}</p>
+          </details>
         </template>
       </SubjectResourcePanel>
       <div v-if="completedLocalTaskId && localDownloadStore.ownedOutputPath(completedLocalTaskId)" class="form-footer"><span class="success-message">下载完成，已可离线观看</span><RouterLink class="primary-button" :to="'/viewer/local/' + encodeURIComponent(completedLocalTaskId)">{{ media.type === 'anime' ? '立即播放' : '立即阅读' }}</RouterLink></div>
@@ -1231,6 +1387,13 @@ function isAbsoluteWindowsPath(value: string): boolean {
 .subject-source-bindings>a{width:fit-content;color:#775394}
 .subject-source-bindings>div{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
 .subject-source-bindings small{color:#81677f}
+.title-evidence{font-size:.85rem;margin:0;color:var(--muted,#756582)}
+.title-corrections,.subject-source-review{font-size:.85rem}
+.subject-source-review{margin-bottom:1rem}
+.title-corrections>summary,.subject-source-review>summary{cursor:pointer}
+.title-corrections ul,.subject-source-review ul{list-style:none;display:grid;gap:.35rem;padding:0;margin:.55rem 0}
+.title-corrections li,.subject-source-review li{display:flex;align-items:center;flex-wrap:wrap;gap:.5rem .75rem}
+.subject-source-review small{color:var(--muted,#756582)}
 .subject-extra-actions{display:flex;align-items:center;flex-wrap:wrap;gap:4px 16px}
 .subject-title-button,.subject-updates-link{padding:4px 0;border:0;background:none;color:#675383;text-decoration:underline;text-underline-offset:3px;font:inherit;font-size:12px;cursor:pointer}
 .display-title-form{margin-bottom:24px;display:grid;gap:10px}

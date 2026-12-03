@@ -4,7 +4,7 @@ import type { Media, MediaType } from "./media";
 import { exactTitleKey } from "./media-titles";
 
 export interface SourceTitleCandidate {
-  config: { type: string; url: string };
+  config: { type: string; url: string; name?: string };
   candidate: {
     sourceItemId: string;
     title: string;
@@ -23,7 +23,7 @@ const workCatalogues: ReadonlyMap<string, MediaType> = new Map([
   ["vndb_release", "visual_novel"], ["itch_freeware", "visual_novel"],
 ]);
 
-interface Evidence { family: string; host: string; workId: string; title: string; key: string }
+interface Evidence { family: string; host: string; workId: string; title: string; key: string; sourceName: string }
 
 const otherEdition = /同人|合集|插[画畫]集|衍生|番外|外[传傳]|(?:第\s*)[\d一二三四五六七八九十]+\s*[卷巻季期]|[（(]\s*(?:第\s*)?\d+\s*(?:卷|巻)?\s*[）)]\s*$|\bvol(?:ume)?\.?\s*\d+|\b(?:demo|trial|fanbook)\b/iu;
 const mismatch = /同人|合集|衍生|番外|外[传傳]|不同作品|可能属于|不属于|身份不|匹配不/iu;
@@ -74,6 +74,11 @@ export function sourceDisplayTitleOptions(media: Media, candidates: readonly Sou
   return [...new Map(evidence.map(({ title }) => [exactTitleKey(title), title])).values()];
 }
 
+export function sourceDisplayTitleEvidence(media: Media, candidates: readonly SourceTitleCandidate[], title: string): string[] {
+  const key = consensusTitleKey(title);
+  return [...new Set(titleEvidence(media, candidates).evidence.filter((entry) => entry.key === key).map(({ sourceName }) => sourceName))];
+}
+
 /** Use an alternative automatically only when separate catalogues agree. */
 export function inferSourceDisplayTitle(media: Media, candidates: readonly SourceTitleCandidate[]): string | undefined {
   const { evidence, ambiguous } = titleEvidence(media, candidates);
@@ -110,7 +115,7 @@ function titleEvidence(media: Media, candidates: readonly SourceTitleCandidate[]
     const declaredAliases = [...(candidate.aliases ?? []), ...names(detail?.originalTitle)].map(exactTitleKey);
     if (!known.has(key) && (!original || !declaredAliases.includes(original) || author !== "agree")) continue;
     const namesFromFamily = families.get(family) ?? [];
-    namesFromFamily.push({ family, host, workId: candidate.sourceItemId, title, key });
+    namesFromFamily.push({ family, host, workId: candidate.sourceItemId, title, key, sourceName: config.name ?? family });
     families.set(family, namesFromFamily);
   }
   // An ambiguous catalogue cannot supply a name, and its competing matches

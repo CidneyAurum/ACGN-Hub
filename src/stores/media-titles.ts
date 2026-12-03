@@ -10,10 +10,25 @@ import { repositoryStorageKeys, watchRepositoryChanges, withRepositoryWriteLock 
 import { useSourceConfigStore } from "./source-config";
 
 const storageKey = repositoryStorageKeys["media-titles"];
-interface TitleRecord { preferred?: string; suggested?: string; sourceTitles: string[] }
+export interface RejectedSourceCandidate { key: string; title: string; sourceName: string; sourceItemId?: string }
+interface TitleRecord {
+  preferred?: string;
+  suggested?: string;
+  sourceTitles: string[];
+  suggestionSources?: string[];
+  rejectedSources?: RejectedSourceCandidate[];
+  rejectedTitles?: string[];
+}
 interface BackupResult { added: number; kept: number; missingCatalogues?: number; legacySourceNames?: number }
 type TitleTarget = string | Pick<Media, "id" | "metadata">;
 const titleKey = (target: TitleTarget): string => typeof target === "string" ? target : displayNameKey(target);
+
+function sourceCandidateDecision(value: unknown): value is RejectedSourceCandidate {
+  if (!value || typeof value !== "object") return false;
+  const { key, title, sourceName, sourceItemId } = value as Partial<RejectedSourceCandidate>;
+  return typeof key === "string" && key.length > 0 && key.length <= 2_048 && validDisplayName(title) && validDisplayName(sourceName) &&
+    (sourceItemId === undefined || typeof sourceItemId === "string" && /^[\p{L}\p{N}._-]{1,160}$/u.test(sourceItemId));
+}
 
 function readTitles(strict = false): Map<string, TitleRecord> {
   try {
@@ -30,9 +45,15 @@ function readTitles(strict = false): Map<string, TitleRecord> {
         throw new Error("显示名称记录无效");
       }
       const sourceTitles = Array.isArray(value.sourceTitles) ? value.sourceTitles.filter(validDisplayName).slice(0, 12) : [];
+      const suggestionSources = Array.isArray(value.suggestionSources) ? value.suggestionSources.filter(validDisplayName).slice(0, 12) : [];
+      const rejectedTitles = Array.isArray(value.rejectedTitles) ? value.rejectedTitles.filter(validDisplayName).slice(0, 40) : [];
+      const rejectedSources = Array.isArray(value.rejectedSources) ? value.rejectedSources.filter(sourceCandidateDecision).slice(0, 300) : [];
       result.set(id, { sourceTitles,
         ...(validDisplayName(value.preferred) ? { preferred: value.preferred } : {}),
-        ...(validDisplayName(value.suggested) && sourceTitles.includes(value.suggested) ? { suggested: value.suggested } : {}) });
+        ...(validDisplayName(value.suggested) && sourceTitles.includes(value.suggested) ? { suggested: value.suggested } : {}),
+        ...(suggestionSources.length ? { suggestionSources } : {}),
+        ...(rejectedTitles.length ? { rejectedTitles } : {}),
+        ...(rejectedSources.length ? { rejectedSources } : {}) });
     }
     return result;
   } catch {
@@ -60,7 +81,7 @@ export const useMediaTitlesStore = defineStore("media-titles", () => {
       const previous = current.get(id);
       const next = change(previous);
       if (JSON.stringify(next) === JSON.stringify(previous)) { records.value = current; return; }
-      if (next && (next.preferred || next.suggested || next.sourceTitles.length)) current.set(id, next);
+      if (next && (next.preferred || next.suggested || next.sourceTitles.length || next.rejectedSources?.length || next.rejectedTitles?.length)) current.set(id, next);
       else current.delete(id);
       persist(current);
     });
@@ -109,17 +130,60 @@ export const useMediaTitlesStore = defineStore("media-titles", () => {
   }
 
   function resetPreferred(target: TitleTarget): Promise<void> {
-    return update(titleKey(target), (previous) => previous?.preferred ? { sourceTitles: previous.sourceTitles, suggested: previous.suggested } : previous);
+    return update(titleKey(target), (previous) => previous?.preferred ? { ...previous, preferred: undefined } : previous);
   }
 
-  function rememberSources(id: string, options: string[], suggested: string | undefined, completeComparison: boolean, isCurrent?: () => boolean): Promise<void> {
+  function rememberSources(id: string, options: string[], suggested: string | undefined, completeComparison: boolean,
+    isCurrent?: () => boolean, sourcesForSuggestion: string[] = []): Promise<void> {
     return update(id, (previous) => {
       if (!options.length && !previous) return undefined;
+      const rejectedKeys = new Set(previous?.rejectedTitles?.map(exactTitleKey));
+      const allowed = (name: string) => validDisplayName(name) && !rejectedKeys.has(exactTitleKey(name));
       const nextSuggestion = completeComparison ? suggested : previous?.suggested;
       const sourceTitles = [...new Set([...(suggested ? [suggested] : []), ...(previous?.suggested ? [previous.suggested] : []),
-        ...options, ...(previous?.sourceTitles ?? [])].filter(validDisplayName))].slice(0, 12);
-      return { sourceTitles, preferred: previous?.preferred, suggested: nextSuggestion };
+        ...options, ...(previous?.sourceTitles ?? [])].filter(allowed))].slice(0, 12);
+      const next = nextSuggestion && sourceTitles.includes(nextSuggestion) ? nextSuggestion : undefined;
+      const suggestionSources = !next ? undefined : completeComparison
+        ? [...new Set(sourcesForSuggestion.filter(validDisplayName))] : previous?.suggestionSources;
+      return { ...previous, sourceTitles, suggested: next, suggestionSources };
     }, isCurrent);
+  }
+
+  function titleBasis(media: Media): { kind: "preferred" | "reviewed" | "suggested" | "catalogue"; sources: string[] } {
+    const record = records.value.get(titleKey(media));
+    if (record?.preferred) return { kind: "preferred", sources: [] };
+    if (applyReviewedMediaTitle(media) !== media) return { kind: "reviewed", sources: [] };
+    if (record?.suggested) return { kind: "suggested", sources: record.suggestionSources ?? [] };
+    return { kind: "catalogue", sources: [] };
+  }
+
+  function ignoreSourceTitle(target: TitleTarget, title: string, ignore: boolean): Promise<void> {
+    if (!validDisplayName(title)) throw new Error("来源名称无效");
+    return update(titleKey(target), (previous) => {
+      const current = previous ?? { sourceTitles: [] };
+      const key = exactTitleKey(title);
+      const rejectedTitles = (current.rejectedTitles ?? []).filter((name) => exactTitleKey(name) !== key);
+      if (!ignore) return { ...current, rejectedTitles };
+      if (rejectedTitles.length >= 40) throw new Error("已忽略 40 个译名，请先恢复不再需要忽略的记录");
+      const removedSuggestion = current.suggested && exactTitleKey(current.suggested) === key;
+      return { ...current, sourceTitles: current.sourceTitles.filter((name) => exactTitleKey(name) !== key),
+        rejectedTitles: [...rejectedTitles, title],
+        ...(removedSuggestion ? { suggested: undefined, suggestionSources: undefined } : {}) };
+    });
+  }
+
+  function ignoreSourceCandidate(target: TitleTarget, candidate: RejectedSourceCandidate, ignore: boolean): Promise<void> {
+    if (!sourceCandidateDecision(candidate)) throw new Error("来源候选记录无效");
+    return update(titleKey(target), (previous) => {
+      const current = previous ?? { sourceTitles: [] };
+      const rejectedSources = (current.rejectedSources ?? []).filter(({ key }) => key !== candidate.key);
+      if (!ignore) return { ...current, rejectedSources };
+      if (rejectedSources.length >= 300) throw new Error("已忽略 300 个来源候选，请先恢复不再需要忽略的记录");
+      const { key, title, sourceName, sourceItemId } = candidate;
+      return { ...current, rejectedSources: [...rejectedSources, { key, title, sourceName, ...(sourceItemId ? { sourceItemId } : {}) }],
+        sourceTitles: current.sourceTitles.filter((title) => exactTitleKey(title) !== exactTitleKey(candidate.title)),
+        suggested: undefined, suggestionSources: undefined };
+    });
   }
 
   function exportBackup(): { text: string; count: number; omitted: number } {
@@ -181,5 +245,9 @@ export const useMediaTitlesStore = defineStore("media-titles", () => {
   onScopeDispose(watchRepositoryChanges("media-titles", () => { records.value = readTitles(); }));
 
   return { apply, recognized, displayTitle, displayTitleForId, titleRevision, findMatchingMediaIds, setPreferred, resetPreferred, rememberSources, exportBackup, previewBackup, importBackup,
+    titleBasis, ignoreSourceTitle, ignoreSourceCandidate,
+    sourceTitleOptions: (target: TitleTarget) => records.value.get(titleKey(target))?.sourceTitles ?? [],
+    ignoredSourceTitles: (target: TitleTarget) => records.value.get(titleKey(target))?.rejectedTitles ?? [],
+    ignoredSourceCandidates: (target: TitleTarget) => records.value.get(titleKey(target))?.rejectedSources ?? [],
     hasPreferred: (target: TitleTarget) => !!records.value.get(titleKey(target))?.preferred };
 });

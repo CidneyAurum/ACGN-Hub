@@ -5,6 +5,7 @@ import { RouterLink, RouterView, useRoute, useRouter } from "vue-router";
 import AppIcon from "@/components/AppIcon.vue";
 import BrandMark from "@/components/BrandMark.vue";
 import LegacyImportNotice from "@/components/LegacyImportNotice.vue";
+import WorkUpdateDigest from "@/components/WorkUpdateDigest.vue";
 import { searchLinkLocation } from "@/router/search-link-location";
 import { useDownloadStore } from "@/stores/download";
 import { useRuntimeStore } from "@/stores/runtime";
@@ -37,8 +38,20 @@ const toolNav = [
   { path: "/games", label: "Galgame 工具", icon: "games" },
 ];
 const activeCount = computed(() => downloads.tasks.filter((task) => ["queued", "downloading"].includes(task.state)).length);
-const pageTitle = computed(() => route.path.startsWith("/viewer/") ? "本地阅读与播放" : route.path.startsWith("/media/") ? "作品详情" : route.path === "/search" ? "搜索" : route.path === "/settings" ? "设置" : [...mainNav, ...toolNav].find((item) => item.path === route.path)?.label ?? "发现");
-const navPath = computed(() => route.path.startsWith("/viewer/") ? "/downloads" : route.path === "/search" || route.path.startsWith("/media/") ? "/" : route.path);
+const pageTitle = computed(() => {
+  if (route.path.startsWith("/viewer/")) return "本地阅读与播放";
+  if (route.path.startsWith("/media/")) return "作品详情";
+  if (route.path === "/library/search") return "离线正文搜索";
+  if (route.path === "/search") return "搜索";
+  if (route.path === "/settings") return "设置";
+  return [...mainNav, ...toolNav].find((item) => item.path === route.path)?.label ?? "发现";
+});
+const navPath = computed(() => {
+  if (route.path.startsWith("/viewer/")) return "/downloads";
+  if (route.path.startsWith("/library/")) return "/library";
+  if (route.path === "/search" || route.path.startsWith("/media/")) return "/";
+  return route.path;
+});
 const toolsOpen = ref(false);
 watch(() => route.fullPath, () => { pageError.value = ""; mobileMenu.value?.close(); if (toolNav.some((item) => item.path === route.path)) toolsOpen.value = true; });
 function openMobileMenu(): void { if (!mobileMenu.value?.open) mobileMenu.value?.showModal(); }
@@ -99,6 +112,7 @@ onUnmounted(() => { stopped = true; if (timer) clearTimeout(timer); window.remov
         <template v-else>
           <div v-if="runtime.startupError" class="app-data-notice"><AppIcon name="warning" :size="16" /><span>{{ runtime.startupError }}</span><button @click="runtime.initialize()">重试读取</button></div>
           <LegacyImportNotice />
+          <WorkUpdateDigest mode="notice" />
           <section v-if="pageError" class="app-recovery" role="alert"><h1>这个页面暂时没能打开</h1><p>{{ pageError }}</p><div><button class="primary-button" @click="pageError = ''">重新加载页面</button><RouterLink class="ghost-button" to="/">返回发现</RouterLink></div></section>
           <RouterView v-else />
         </template>

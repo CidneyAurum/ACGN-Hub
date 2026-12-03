@@ -4,7 +4,11 @@ import type { LocalDownloadTask } from "./local-download";
 import type { EpubDocument } from "./novel-reader";
 
 export type LocalViewerKind = "comic" | "video" | "text";
-export interface LocalFileFingerprint { sizeBytes: number; modifiedAt: string }
+export interface LocalFileMetadata { sizeBytes: number; modifiedAt: string }
+export interface LocalFileFingerprint extends LocalFileMetadata { contentSha256: string }
+type ReadingMoveStamp = LocalFileMetadata & { contentSha256?: string };
+export interface ReadingMoveFingerprint { before: ReadingMoveStamp; after: ReadingMoveStamp }
+export interface ViewerProgressOwner { collection: "local" | "engine"; id: string }
 
 export interface LocalViewerTarget {
   path: string;
@@ -25,7 +29,7 @@ export interface LocalViewerSession extends LocalFileFingerprint {
 const MAX_RESUME_PATH_LENGTH = 32_768;
 const MAX_RESUME_TIMESTAMP_LENGTH = 128;
 // JSON string escapes use at most six characters per UTF-16 code unit.
-const MAX_RESUME_QUERY_LENGTH = (MAX_RESUME_PATH_LENGTH + MAX_RESUME_TIMESTAMP_LENGTH) * 6 + 64;
+const MAX_RESUME_QUERY_LENGTH = (MAX_RESUME_PATH_LENGTH + MAX_RESUME_TIMESTAMP_LENGTH) * 6 + 128;
 const RESUME_UNAVAILABLE = "此续读入口已失效，请返回首页重新核对。";
 const RESUME_CONTROL_CHARACTER = /\p{Cc}/u;
 
@@ -36,10 +40,18 @@ export function getLocalViewerKind(path: string): LocalViewerKind | undefined {
   return undefined;
 }
 
+export function isLocalFileHash(value: unknown): value is string {
+  return typeof value === "string" && value.length === 64 && /^[0-9a-f]+$/.test(value);
+}
+
+export function sameLocalFileFingerprint(left: LocalFileFingerprint, right: LocalFileFingerprint): boolean {
+  return left.sizeBytes === right.sizeBytes && left.modifiedAt === right.modifiedAt && left.contentSha256 === right.contentSha256;
+}
+
 export function encodeLocalViewerResumeExpectation(
-  path: string, fingerprint: Pick<LocalViewerSession, "kind" | "sizeBytes" | "modifiedAt">,
+  path: string, fingerprint: LocalFileFingerprint & { kind: "comic" | "text" },
 ): string {
-  return JSON.stringify([path, fingerprint.kind, fingerprint.sizeBytes, fingerprint.modifiedAt]);
+  return JSON.stringify([path, fingerprint.kind, fingerprint.sizeBytes, fingerprint.modifiedAt, fingerprint.contentSha256]);
 }
 
 /** The query records an expectation. Only the current task can authorize a file. */
@@ -49,15 +61,16 @@ export function parseLocalViewerResumeExpectation(query: unknown): (LocalFileFin
   let value: unknown;
   try { value = JSON.parse(query); }
   catch { throw new Error(RESUME_UNAVAILABLE); }
-  if (!Array.isArray(value) || value.length !== 4) throw new Error(RESUME_UNAVAILABLE);
-  const [path, kind, sizeBytes, modifiedAt] = value;
+  if (!Array.isArray(value) || value.length !== 5) throw new Error(RESUME_UNAVAILABLE);
+  const [path, kind, sizeBytes, modifiedAt, contentSha256] = value;
   if (typeof path !== "string" || !path.trim() || path.length > MAX_RESUME_PATH_LENGTH || path.includes("\0") ||
       (kind !== "comic" && kind !== "text") || getLocalViewerKind(path) !== kind ||
       typeof sizeBytes !== "number" || !Number.isSafeInteger(sizeBytes) || sizeBytes <= 0 ||
-      typeof modifiedAt !== "string" || !modifiedAt.trim() || modifiedAt.length > MAX_RESUME_TIMESTAMP_LENGTH || RESUME_CONTROL_CHARACTER.test(modifiedAt)) {
+      typeof modifiedAt !== "string" || !modifiedAt.trim() || modifiedAt.length > MAX_RESUME_TIMESTAMP_LENGTH || RESUME_CONTROL_CHARACTER.test(modifiedAt) ||
+      !isLocalFileHash(contentSha256)) {
     throw new Error(RESUME_UNAVAILABLE);
   }
-  return { path, kind, sizeBytes, modifiedAt };
+  return { path, kind, sizeBytes, modifiedAt, contentSha256 };
 }
 
 /** Routes identify a task; only its current, registered output can grant a path. */
@@ -101,12 +114,14 @@ export function resolveLocalViewerTarget(input: {
 }
 
 export interface ViewerProgressStorage { getItem(key: string): string | null; setItem(key: string, value: string): void }
-export const LOCAL_VIEWER_PROGRESS_PREFIX = "acgn-hub.viewer-progress.v1:";
+export const LEGACY_VIEWER_PROGRESS_PREFIX = "acgn-hub.viewer-progress.v1:";
+export const LOCAL_VIEWER_PROGRESS_PREFIX = "acgn-hub.viewer-progress.v2:";
 export type NovelReadingAnchor = { edge: "start" | "end" } | { block: number; offset: number };
 
 /** A replaced file must never inherit another file's reading position. */
-export function localViewerProgressKey(path: string, session: Pick<LocalViewerSession, "sizeBytes" | "modifiedAt" | "kind">): string {
-  return LOCAL_VIEWER_PROGRESS_PREFIX + JSON.stringify([path, session.kind, session.sizeBytes, session.modifiedAt]);
+export function localViewerProgressKey(path: string, session: LocalFileFingerprint & { kind: LocalViewerKind }, owner?: ViewerProgressOwner): string {
+  const identity = [path, session.kind, session.sizeBytes, session.modifiedAt, session.contentSha256];
+  return LOCAL_VIEWER_PROGRESS_PREFIX + JSON.stringify(owner ? [...identity, owner.collection, owner.id] : identity);
 }
 
 export function parseLocalViewerProgress(raw: string | null): { position: number; anchor?: NovelReadingAnchor } | undefined {

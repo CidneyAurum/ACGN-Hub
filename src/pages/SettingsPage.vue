@@ -18,12 +18,15 @@ import { useMediaTitlesStore } from "@/stores/media-titles";
 import { useConfirmedSourceWorksStore } from "@/stores/confirmed-source-works";
 import { useSourceConfigStore } from "@/stores/source-config";
 import { useWorkUpdatesStore } from "@/stores/work-updates";
+import { profileBackupMaxBytes } from "@/domain/profile-backup";
+import { useProfileBackupStore } from "@/stores/profile-backup";
 
 const settings = ref(loadSettings());
 const mediaTitles = useMediaTitlesStore();
 const confirmedWorks = useConfirmedSourceWorksStore();
 const sources = useSourceConfigStore();
 const workUpdates = useWorkUpdatesStore();
+const profileBackup = useProfileBackupStore();
 const android = isAndroidRuntime();
 const licenseText = thirdPartyNotices + "\n\nAndroid components: Apache License 2.0\n" + androidComponentLicense;
 const secret = ref(loadSessionSecret());
@@ -202,6 +205,12 @@ function restoreSaved(): void {
       <p v-if="!android" class="hint">aria2 单文件完成后，按关联作品、可靠集数和原扩展名在当前目录改名；重名不覆盖。多文件请在下载中心逐项预览；qBittorrent 请在其客户端改名以保留做种。</p>
     </section>
     <SourceBindingManager />
+    <LocalBackupPanel
+      name="完整资料" qualify-text-labels merge-existing
+      description="一次导出收藏和进度、显示名称、来源绑定、追更记录、可校验的阅读位置以及书签笔记。恢复预览按项目显示新增、保留和冲突。阅读位置按已登记文件的内容校验恢复。媒体文件、来源凭据和下载任务需单独保管。"
+      file-name="acgn-hub-profile-backup.json" :max-bytes="profileBackupMaxBytes"
+      :export-backup="profileBackup.exportBackup" :preview-backup="profileBackup.previewBackup" :import-backup="profileBackup.importBackup"
+    />
     <LocalBackupPanel
       name="显示名称"
       description="迁移手动设置的名称。来源作品需在目标设备配置同一目录，备份只记录目录指纹和作品编号。导入时保留本机已有的选择。"

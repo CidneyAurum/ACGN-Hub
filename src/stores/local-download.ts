@@ -1,7 +1,10 @@
 import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import type { LocalDownloadKind, LocalDownloadStage, LocalDownloadTask } from "@/domain/local-download";
-import type { LocalFileFingerprint } from "@/domain/local-viewer";
+import { getLocalViewerKind, sameLocalFileFingerprint, type LocalFileMetadata } from "@/domain/local-viewer";
+import { bookContentKey, bookExtension, bookReadingMetadata, FILE_REVIEW_LIMIT, isBookFile, isBookFingerprint, referencedBookContentKeys,
+  type BookImportDraft, type BookRepairMatch } from "@/domain/local-book-library";
+import { registeredBookFingerprint, replayRelinkedBookProgress } from "@/domain/recent-reading";
 import { checkLocalMediaFiles } from "@/infrastructure/media/local-viewer-service";
 import { isTauriRuntime, newId, nowIso } from "@/shared/runtime";
 import { invoke } from "@tauri-apps/api/core";
@@ -19,12 +22,14 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
   const cleaningPaths = new Set<string>();
   let initialized = false;
   let storageWritable = false;
+  let persistedText: string | null = null;
 
   function initialize(): void {
     if (initialized) return;
     initialized = true;
     try {
-      const saved: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]");
+      persistedText = localStorage.getItem(STORAGE_KEY);
+      const saved: unknown = JSON.parse(persistedText ?? "[]");
       if (!Array.isArray(saved) || !saved.every(isLocalDownloadTask) || new Set(saved.map((task) => task.id)).size !== saved.length) {
         throw new Error("记录包含无效字段、重复 ID 或不是列表");
       }
@@ -34,6 +39,8 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
             ...task,
             outputFingerprint: task.stage === "completed" && isOutputFingerprint(task.outputFingerprint)
               ? task.outputFingerprint : undefined,
+            contentFingerprint: task.stage === "completed" && isBookFingerprint(task.contentFingerprint)
+              ? task.contentFingerprint : undefined,
             ...(isActive(task.stage) ? { stage: "failed" as const, error: "上次任务未能确认完成，文件可能已经生成。请先检查记录中的输出路径，再决定是否重新下载。", updatedAt: nowIso() } : {}),
             // Older versions registered the final path before creating it.
             // Failed/interrupted records cannot prove that they own a file.
@@ -79,6 +86,9 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
     if (requestedPaths.some((path) => [...cleaningPaths].some((cleaning) => pathsOverlap(pathKey(path), cleaning))) ||
       tasks.value.some((task) => runningIds.value.has(task.id) && pathKey(task.outputPath) === outputKey)) {
       throw new Error("相同输出路径还有任务正在生成或清理，请等待当前步骤结束后重试。");
+    }
+    if (tasks.value.some((task) => task.libraryReference && pathKey(task.outputPath) === outputKey)) {
+      throw new Error("该路径已登记在本地书架中。请更换输出路径，或先移除原有书架登记。");
     }
     const timestamp = nowIso();
     const task: LocalDownloadTask = {
@@ -169,16 +179,119 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
       if (!isOutputFingerprint(fingerprint) || fingerprintChecks.get(outputKey) !== check ||
         ownedOutputPath(task.id) !== task.outputPath || !storageWritable) return;
       // An optional update must not overwrite history modified by another window.
-      if (localStorage.getItem(STORAGE_KEY) !== JSON.stringify(tasks.value)) return;
+      if (localStorage.getItem(STORAGE_KEY) !== persistedText) return;
       const { sizeBytes, modifiedAt } = fingerprint;
       const next = tasks.value.map((item) => item.id === task.id ? { ...item, outputFingerprint: { sizeBytes, modifiedAt } } : item);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      const text = JSON.stringify(next);
+      localStorage.setItem(STORAGE_KEY, text);
+      persistedText = text;
       tasks.value = next;
     } catch {
       // Completing the file and storing its optional verification data are independent.
     } finally {
       if (fingerprintChecks.get(outputKey) === check) fingerprintChecks.delete(outputKey);
     }
+  }
+
+  function currentStoredTasks(): void {
+    assertWritable();
+    if (localStorage.getItem(STORAGE_KEY) !== persistedText) {
+      throw new Error("文件记录已在另一个窗口更新，重新打开书架后再确认。");
+    }
+  }
+
+  function pathAlreadyRegistered(path: string, exceptId?: string): boolean {
+    const key = pathKey(path);
+    return tasks.value.some((task) => task.id !== exceptId && pathKey(task.outputPath) === key &&
+      (runningIds.value.has(task.id) || task.stage === "completed" &&
+        (task.libraryReference || task.cleanupPaths?.some((entry) => pathKey(entry.path) === key))));
+  }
+
+  async function importBooks(drafts: readonly BookImportDraft[]): Promise<string[]> {
+    initialize();
+    assertWritable();
+    if (!drafts.length || drafts.length > FILE_REVIEW_LIMIT) throw new Error("请选择本次要导入的书籍。");
+    const checked = await checkLocalMediaFiles(drafts, true);
+    if (!checked || checked.length !== drafts.length) throw new Error("无法复核书籍内容，未保存导入记录。");
+    currentStoredTasks();
+    const paths = new Set<string>();
+    const knownContents = referencedBookContentKeys(tasks.value);
+    const date = nowIso();
+    const imported = drafts.map((draft, index): LocalDownloadTask => {
+      const path = pathKey(draft.path);
+      const kind = getLocalViewerKind(draft.path);
+      const fingerprint = checked[index];
+      if ((kind !== "comic" && kind !== "text") || !fingerprint || !sameLocalFileFingerprint(draft.fingerprint, fingerprint)) {
+        throw new Error("文件自预览后已变更，请重新挑选文件。");
+      }
+      const contentKey = bookContentKey(draft.path, fingerprint);
+      if (paths.has(path) || knownContents.has(contentKey) || pathAlreadyRegistered(draft.path) ||
+          [...cleaningPaths].some((cleaning) => pathsOverlap(path, cleaning))) {
+        throw new Error("其中有文件已经登记、内容重复或正被其它任务处理，请重新预览。");
+      }
+      paths.add(path);
+      knownContents.add(contentKey);
+      const reading = bookReadingMetadata(draft);
+      return {
+        id: newId(), kind: kind === "comic" ? "manga" : "novel",
+        title: reading.unitTitle ? reading.seriesTitle + " · " + reading.unitTitle : reading.seriesTitle,
+        sourceName: "本地导入", directory: draft.allowedRoot, outputPath: draft.path, reading,
+        outputFingerprint: { sizeBytes: fingerprint.sizeBytes, modifiedAt: fingerprint.modifiedAt },
+        contentFingerprint: fingerprint, libraryReference: "imported",
+        stage: "completed", completedUnits: 1, totalUnits: 1, createdAt: date, updatedAt: date,
+      };
+    });
+    persist([...imported, ...tasks.value]);
+    for (const task of imported) settlements.set(task.id, true);
+    return imported.map(({ id }) => id);
+  }
+
+  async function relinkBooks(matches: readonly BookRepairMatch[]): Promise<void> {
+    initialize();
+    assertWritable();
+    if (!matches.length || matches.length > FILE_REVIEW_LIMIT) throw new Error("请选择已匹配到文件的书籍。");
+    const oldFiles = matches.map((match) => {
+      const task = tasks.value.find(({ id }) => id === match.taskId);
+      if (!task || task.stage !== "completed" || task.outputPath !== match.path ||
+          ownedOutputPath(task.id) !== task.outputPath || cleanupInFlight.has(task.id)) {
+        throw new Error("原登记发生变化，请重新预览。");
+      }
+      return { path: task.outputPath, allowedRoot: task.directory };
+    });
+    const [oldStatus, newStatus] = await Promise.all([
+      checkLocalMediaFiles(oldFiles), checkLocalMediaFiles(matches.map(({ destination }) => destination), true),
+    ]);
+    if (!oldStatus || !newStatus) throw new Error("无法复核新旧位置，未更改登记。");
+    currentStoredTasks();
+    const replacements = new Map<string, LocalDownloadTask>();
+    const destinations = new Set<string>();
+    for (const [index, match] of matches.entries()) {
+      const task = tasks.value.find(({ id }) => id === match.taskId);
+      const fingerprint = newStatus[index];
+      const from = task && registeredBookFingerprint(localStorage, task);
+      const path = pathKey(match.destination.path);
+      if (!task || !from || !fingerprint || oldStatus[index] !== null || replacements.has(task.id) ||
+          task.outputPath !== match.path || ownedOutputPath(task.id) !== task.outputPath || cleanupInFlight.has(task.id) ||
+          path === pathKey(match.path) || destinations.has(path) || pathAlreadyRegistered(match.destination.path, task.id) ||
+          [...cleaningPaths].some((cleaning) => pathsOverlap(path, cleaning)) ||
+          !sameLocalFileFingerprint(match.destination.fingerprint, fingerprint) ||
+          !sameLocalFileFingerprint(match.before, from) ||
+          !isBookFile(match.path) || bookExtension(match.path) !== bookExtension(match.destination.path) ||
+          bookContentKey(match.path, from) !== bookContentKey(match.destination.path, fingerprint)) {
+        throw new Error("有文件重新出现、内容变化或新路径已登记，请重新预览。");
+      }
+      destinations.add(path);
+      replacements.set(task.id, { ...task, directory: match.destination.allowedRoot, outputPath: match.destination.path,
+        outputFingerprint: { sizeBytes: fingerprint.sizeBytes, modifiedAt: fingerprint.modifiedAt },
+        contentFingerprint: fingerprint, libraryReference: task.libraryReference ?? "relinked",
+        cleanupPaths: undefined, updatedAt: nowIso() });
+    }
+    for (const match of matches) {
+      const result = replayRelinkedBookProgress(localStorage, match.taskId, match.path, match.destination.path,
+        { before: match.before, after: match.destination.fingerprint });
+      if (result === "retry") throw new Error("阅读进度暂时无法保存，原文件登记仍保留。");
+    }
+    persist(tasks.value.map((task) => replacements.get(task.id) ?? task));
   }
 
   async function fail(id: string, error: string): Promise<void> {
@@ -231,6 +344,7 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
         // Always read the latest ownership, never a UI snapshot captured before
         // a newer same-path download or an earlier successful cleanup.
         const task = tasks.value.find((value) => value.id === id);
+        if (task?.libraryReference) return;
         const item = task?.cleanupPaths?.[0];
         if (!item) return;
         const key = pathKey(item.path);
@@ -258,13 +372,18 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
     return tasks.value.some((task) => task.id !== id && runningIds.value.has(task.id) && pathsOverlap(pathKey(task.outputPath), key));
   }
   function hasOtherOwner(id: string, key: string): boolean {
-    return tasks.value.some((task) => task.id !== id && task.cleanupPaths?.some((item) => pathsOverlap(pathKey(item.path), key)));
+    return tasks.value.some((task) => task.id !== id && (
+      task.libraryReference && pathsOverlap(pathKey(task.outputPath), key) ||
+      task.cleanupPaths?.some((item) => pathsOverlap(pathKey(item.path), key))
+    ));
   }
   function ownedOutputPath(id: string): string | undefined {
     const task = tasks.value.find((value) => value.id === id);
     if (!task || task.stage !== "completed") return;
     const key = pathKey(task.outputPath);
-    if (!task.cleanupPaths?.some((item) => pathKey(item.path) === key) || hasOtherWriter(id, key) || hasOtherOwner(id, key) || cleaningPaths.has(key)) return;
+    const ownsPath = task.libraryReference ? isBookFingerprint(task.contentFingerprint) && isBookFile(task.outputPath)
+      : task.cleanupPaths?.some((item) => pathKey(item.path) === key);
+    if (!ownsPath || hasOtherWriter(id, key) || hasOtherOwner(id, key) || cleaningPaths.has(key)) return;
     return task.outputPath;
   }
 
@@ -275,7 +394,9 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
   function persist(next = tasks.value): void {
     assertWritable();
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      const text = JSON.stringify(next);
+      localStorage.setItem(STORAGE_KEY, text);
+      persistedText = text;
       tasks.value = next;
     } catch (cause) {
       storageWritable = false;
@@ -295,7 +416,9 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
     initialize();
     if (!persistencePending.value) { assertWritable(); return; }
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks.value));
+      const text = JSON.stringify(tasks.value);
+      localStorage.setItem(STORAGE_KEY, text);
+      persistedText = text;
       storageWritable = true;
       persistencePending.value = false;
       error.value = "";
@@ -323,6 +446,7 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
       localStorage.setItem(backupKey, raw);
       if (localStorage.getItem(backupKey) !== raw) throw new Error("无法验证备份");
       localStorage.setItem(STORAGE_KEY, "[]");
+      persistedText = "[]";
       tasks.value = [];
       storageWritable = true;
       initialized = true;
@@ -334,7 +458,7 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
     }
   }
 
-  return { tasks: computed(() => [...tasks.value].sort((a, b) => b.createdAt.localeCompare(a.createdAt))), error, persistencePending, retryPersistence, initialize, create, update, complete, fail, isCancelled, ownedOutputPath, isRunning: (id: string) => runningIds.value.has(id), cancel, remove, exportRawRecords, backupAndRebuild };
+  return { tasks: computed(() => [...tasks.value].sort((a, b) => b.createdAt.localeCompare(a.createdAt))), error, persistencePending, retryPersistence, initialize, create, update, complete, fail, isCancelled, ownedOutputPath, isRunning: (id: string) => runningIds.value.has(id), cancel, remove, importBooks, relinkBooks, exportRawRecords, backupAndRebuild };
 });
 
 /** App-generated paths may differ in Windows case/slashes/verbatim spelling. */
@@ -348,9 +472,9 @@ function isActive(stage: LocalDownloadStage): boolean {
   return stage === "preparing" || stage === "downloading" || stage === "packaging";
 }
 
-function isOutputFingerprint(value: unknown): value is LocalFileFingerprint {
+function isOutputFingerprint(value: unknown): value is LocalFileMetadata {
   if (!value || typeof value !== "object") return false;
-  const fingerprint = value as Partial<LocalFileFingerprint>;
+  const fingerprint = value as Partial<LocalFileMetadata>;
   return typeof fingerprint.sizeBytes === "number" && Number.isSafeInteger(fingerprint.sizeBytes) && fingerprint.sizeBytes > 0 &&
     typeof fingerprint.modifiedAt === "string" && !!fingerprint.modifiedAt && fingerprint.modifiedAt.length <= 128;
 }
@@ -364,6 +488,8 @@ function isLocalDownloadTask(value: unknown): value is LocalDownloadTask {
     ["preparing", "downloading", "packaging", "completed", "failed", "cancelled"].includes(task.stage ?? "") &&
     [task.completedUnits, task.totalUnits].every((item) => typeof item === "number" && Number.isFinite(item) && item >= 0) &&
     [task.detail, task.error].every((item) => item === undefined || typeof item === "string") &&
+    (task.libraryReference === undefined || ((task.libraryReference === "imported" || task.libraryReference === "relinked") &&
+      task.stage === "completed" && isBookFile(task.outputPath!) && isBookFingerprint(task.contentFingerprint))) &&
     (task.reading === undefined || (task.reading && typeof task.reading === "object" && !Array.isArray(task.reading)
       && typeof task.reading.seriesTitle === "string" && task.reading.seriesTitle.trim().length > 0
       && [task.reading.mediaId, task.reading.resourceId, task.reading.editionId, task.reading.unitTitle].every((item) => item === undefined || typeof item === "string")

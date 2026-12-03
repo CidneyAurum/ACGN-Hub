@@ -1,8 +1,10 @@
 import type { Page } from "@playwright/test";
+import { createHash } from "node:crypto";
 import type { DownloadTask } from "../../src/domain/download";
 import type { LocalDownloadTask } from "../../src/domain/local-download";
 import type { ResourceItem } from "../../src/domain/resource";
 import { localViewerProgressKey, parseLocalViewerProgress, type LocalFileFingerprint, type LocalViewerSession } from "../../src/domain/local-viewer";
+import { READING_NOTES_STORAGE_KEY, type ReadingNote } from "../../src/domain/reading-notes";
 import { test, expect } from "./fixtures";
 
 const directory = "D:\\ACGN-E2E\\Incoming";
@@ -12,6 +14,8 @@ const videoSessionId = "23456789abcdef0123456789abcdef01";
 const chapterOneSessionId = "3456789abcdef0123456789abcdef012";
 const chapterTwoSessionId = "456789abcdef0123456789abcdef0123";
 const modifiedAt = "2026-10-31T08:00:00Z";
+const contentSha256 = "a".repeat(64);
+function contentHash(content: string): string { return createHash("sha256").update(content).digest("hex"); }
 interface NativeRequest { path: string; allowedRoot: string; preferSystem?: boolean }
 interface ViewerSimulation {
   prepared: NativeRequest[];
@@ -21,6 +25,7 @@ interface ViewerSimulation {
   prepare(request: NativeRequest): Promise<LocalViewerSession>;
   readable: Map<string, LocalFileFingerprint>;
   checked: string[][];
+  contentChecked: string[][];
   brokenImages: Set<string>;
   imageSizes: Array<{ width: number; height: number }>;
 }
@@ -40,11 +45,15 @@ function engineTask(id: string, files: string[]): DownloadTask {
 }
 
 function comicSession(id = comicSessionId): LocalViewerSession {
-  return { sessionId: id, kind: "comic", title: "固定漫画 - 第01话", pageCount: 3, sizeBytes: 1200, modifiedAt };
+  return { sessionId: id, kind: "comic", title: "固定漫画 - 第01话", pageCount: 3, sizeBytes: 1200, modifiedAt, contentSha256 };
 }
 
-function localTaskProgressKey(task: LocalDownloadTask, fingerprint: Pick<LocalViewerSession, "kind" | "sizeBytes" | "modifiedAt">): string {
-  return localViewerProgressKey(task.outputPath, fingerprint).slice(0, -1) + `,"local",${JSON.stringify(task.id)}]`;
+function ownedProgressKey(path: string, fingerprint: Pick<LocalViewerSession, "kind" | keyof LocalFileFingerprint>, collection: "local" | "engine", id: string): string {
+  return localViewerProgressKey(path, fingerprint, { collection, id });
+}
+
+function localTaskProgressKey(task: LocalDownloadTask, fingerprint: Pick<LocalViewerSession, "kind" | keyof LocalFileFingerprint>): string {
+  return ownedProgressKey(task.outputPath, fingerprint, "local", task.id);
 }
 
 async function seedTasks(page: Page, local: LocalDownloadTask[] = [], engine: DownloadTask[] = []): Promise<void> {
@@ -60,18 +69,24 @@ async function seedTasks(page: Page, local: LocalDownloadTask[] = [], engine: Do
  */
 async function simulateViewer(page: Page): Promise<ViewerSimulation> {
   const simulation: ViewerSimulation = {
-    prepared: [], closed: [], opened: [], images: [], brokenImages: new Set(), readable: new Map(), checked: [],
+    prepared: [], closed: [], opened: [], images: [], brokenImages: new Set(), readable: new Map(), checked: [], contentChecked: [],
     imageSizes: Array.from({ length: 3 }, () => ({ width: 480, height: 720 })),
     prepare: async () => comicSession(),
   };
-  await page.exposeFunction("__e2eLocalViewerCommand", async (command: string, input: NativeRequest & { sessionId?: string; targets?: NativeRequest[] }) => {
+  await page.exposeFunction("__e2eLocalViewerCommand", async (command: string, input: NativeRequest & { sessionId?: string; targets?: NativeRequest[]; includeContent?: boolean }) => {
     if (command === "prepare_local_viewer") { simulation.prepared.push(input); return simulation.prepare(input); }
     if (command === "close_local_viewer") { simulation.closed.push(input.sessionId!); return; }
     if (command === "open_downloaded_media") { simulation.opened.push(input); return; }
     if (command === "check_local_media_files") {
       const paths = input.targets!.map(({ path }) => path);
       simulation.checked.push(paths);
-      return paths.map((path) => simulation.readable.get(path) ?? null);
+      if (input.includeContent) simulation.contentChecked.push(paths);
+      return paths.map((path) => {
+        const file = simulation.readable.get(path);
+        if (!file) return null;
+        const { sizeBytes, modifiedAt, contentSha256 } = file;
+        return { sizeBytes, modifiedAt, ...(input.includeContent ? { contentSha256 } : {}) };
+      });
     }
     throw new Error("Unexpected viewer native command: " + command);
   });
@@ -123,7 +138,18 @@ async function simulateViewer(page: Page): Promise<ViewerSimulation> {
       wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
       wav.writeUInt32LE(8_000, 24); wav.writeUInt32LE(16_000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
       wav.write("data", 36); wav.writeUInt32LE(samples * 2, 40);
-      return route.fulfill({ status: 200, contentType: "audio/wav", body: wav, headers: { "Cache-Control": "no-store" } });
+      const headers = { "Cache-Control": "no-store", "Accept-Ranges": "bytes" };
+      const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range ?? "");
+      if (range) {
+        const start = Number(range[1]);
+        const end = range[2] ? Math.min(Number(range[2]), wav.length - 1) : wav.length - 1;
+        if (start >= wav.length || end < start) {
+          return route.fulfill({ status: 416, headers: { ...headers, "Content-Range": `bytes */${wav.length}` } });
+        }
+        return route.fulfill({ status: 206, contentType: "audio/wav", body: wav.subarray(start, end + 1),
+          headers: { ...headers, "Content-Range": `bytes ${start}-${end}/${wav.length}` } });
+      }
+      return route.fulfill({ status: 200, contentType: "audio/wav", body: wav, headers });
     }
     throw new Error("Unexpected local viewer fixture URL: " + url.pathname);
   });
@@ -141,7 +167,7 @@ test("an author-authorized TXT queues in the books directory and opens in the re
   const books = "D:\\ACGN-E2E\\Books";
   const direct = "https://huggingface.co/datasets/asd567557275/chinese_novel/resolve/be27e745bf43ba34e18bd1f6fff1b42feaee1c40/%E5%85%A8%E6%9B%B8.txt";
   const viewer = await simulateViewer(page);
-  viewer.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title, sizeBytes: 128, modifiedAt,
+  viewer.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title, sizeBytes: 128, modifiedAt, contentSha256,
     text: "序章 測試標題\n測試正文。\n\n間章之一 測試導覽\n測試間章正文。" });
   await page.addInitScript(({ books, directory }) => localStorage.setItem("acgn-hub.settings.v1", JSON.stringify({
     obsidianEbookDirectory: books, incomingDirectory: directory, autoRenameDownloads: false,
@@ -197,7 +223,7 @@ test("downloaded EPUB uses its own chapter directory, renders illustrations and 
     { text: "到家之后", heading: true }, { text: "最后的正文", heading: false }],
     chapters: [{ title: "月下相遇", blockIndex: 0 }, { title: "到家之后", blockIndex: 4 }], imageCount: 1 };
   simulation.prepare = async (request) => ({ sessionId: request.path === firstPath ? chapterOneSessionId : chapterTwoSessionId,
-    kind: "text", title: "图文小说", sizeBytes: 3000, modifiedAt, epub: doc });
+    kind: "text", title: "图文小说", sizeBytes: 3000, modifiedAt, contentSha256, epub: doc });
   await page.goto("/#/viewer/engine/epub1");
   await expect(page.getByRole("combobox", { name: "小说章节目录", exact: true }).locator("option")).toHaveText(["月下相遇", "到家之后"]);
   await expect(page.getByRole("combobox", { name: "作品章节目录", exact: true }).locator("option")).toHaveText(["来源分卷1", "来源分卷2"]);
@@ -232,7 +258,7 @@ test("same-named volumes show their saved order and next volume opens the right 
   }, { volumes, mediaId });
   const viewer = await simulateViewer(page);
   viewer.prepare = async (request) => ({ sessionId: request.path === first.path ? chapterOneSessionId : chapterTwoSessionId,
-    kind: "text", title: "岛上故事", sizeBytes: 100, modifiedAt, text: "第一章 正文\n固定测试正文。" });
+    kind: "text", title: "岛上故事", sizeBytes: 100, modifiedAt, contentSha256, text: "第一章 正文\n固定测试正文。" });
   await page.goto(`/#/viewer/engine/${first.id}`);
   const units = page.getByRole("combobox", { name: "作品章节目录", exact: true });
   await expect(units.locator("option")).toHaveText(["海岛篇 · 第 1 卷", "海岛篇 · 第 2 卷"]);
@@ -272,7 +298,7 @@ test("legacy TXT downloads continue within the resource's source edition of the 
     const { marker, chapter } = volumes[index];
     const text = ["第一章 开篇", `${marker}的正文。`.repeat(350), chapter, "清晨的浪声涌向岸边。".repeat(350)].join("\n\n");
     const session: LocalViewerSession = { sessionId: [novelSessionId, chapterOneSessionId, chapterTwoSessionId][index],
-      kind: "text", title: task.title, sizeBytes: Buffer.byteLength(text), modifiedAt, text };
+      kind: "text", title: task.title, sizeBytes: Buffer.byteLength(text), modifiedAt, contentSha256: contentHash(text), text };
     native.readable.set(task.outputPath, session);
     return [task.outputPath, session] as const;
   }));
@@ -484,36 +510,39 @@ test("offline work headings use the chosen name without a library entry or renam
   expect(await page.evaluate(() => JSON.parse(localStorage.getItem("acgn-hub.media-library.v1") ?? "[]"))).toEqual([]);
 });
 
-test("opening a reassigned comic directly starts it independently of the previous download", async ({ page }) => {
+test("opening a reassigned comic ignores the previous owner's progress and keeps unverified legacy data", async ({ page }) => {
   const task = localTask("new-same-file-owner", "manga", "共用输出 - 第01话.cbz");
   const previousId = "removed-same-file-owner";
   const native = await simulateViewer(page);
   const opened = comicSession();
-  const legacyKey = localViewerProgressKey(task.outputPath, opened);
+  const legacyKey = "acgn-hub.viewer-progress.v1:" + JSON.stringify([task.outputPath, opened.kind, opened.sizeBytes, opened.modifiedAt, "local", task.id]);
+  const previousOwnerKey = ownedProgressKey(task.outputPath, opened, "local", previousId);
   const newOwnerKey = localTaskProgressKey(task, opened);
   await seedTasks(page, [task]);
-  await page.addInitScript(({ path, previousId, legacyKey, sizeBytes, modifiedAt }) => {
+  await page.addInitScript(({ path, previousId, previousOwnerKey, legacyKey, sizeBytes, modifiedAt, contentSha256 }) => {
     localStorage.setItem("acgn-hub.viewer-comic-mode.v1", "single");
     localStorage.setItem(legacyKey, "2");
+    localStorage.setItem(previousOwnerKey, "2");
     localStorage.setItem("acgn-hub.recent-reading.v1", JSON.stringify([{
-      collection: "local", id: previousId, path, kind: "comic", sizeBytes, modifiedAt, readAt: 1,
+      collection: "local", id: previousId, path, kind: "comic", sizeBytes, modifiedAt, contentSha256, readAt: 1,
     }]));
-  }, { path: task.outputPath, previousId, legacyKey, sizeBytes: opened.sizeBytes, modifiedAt: opened.modifiedAt });
+  }, { path: task.outputPath, previousId, previousOwnerKey, legacyKey, sizeBytes: opened.sizeBytes, modifiedAt: opened.modifiedAt, contentSha256: opened.contentSha256 });
 
   await page.goto(`/#/viewer/local/${task.id}`);
   await expectComicPage(page, 1);
   await page.getByRole("button", { name: "下一页 →", exact: true }).click();
   await expectComicPage(page, 2);
-  await expect.poll(() => page.evaluate((keys) => keys.map((key) => localStorage.getItem(key)), [legacyKey, newOwnerKey])).toEqual(["2", "1"]);
+  await expect.poll(() => page.evaluate((keys) => keys.map((key) => localStorage.getItem(key)), [legacyKey, previousOwnerKey, newOwnerKey]))
+    .toEqual(["2", "2", "1"]);
   expect(native.prepared.map(({ path }) => path)).toEqual([task.outputPath]);
   await page.reload();
   await expectComicPage(page, 2);
 });
 
-test("home rejects a comic replaced after its continue-reading link appears", async ({ page }) => {
+test("home rejects a replaced comic with the same size and modification time and opens the replacement at page one", async ({ page }) => {
   const saved = localTask("home-replaced-comic", "manga", "旧纸城 - 第01话.cbz");
   const original = comicSession();
-  const replaced = { ...comicSession(chapterOneSessionId), sizeBytes: 1400 };
+  const replaced = { ...comicSession(chapterOneSessionId), contentSha256: "b".repeat(64) };
   const reopened = { ...replaced, sessionId: chapterTwoSessionId };
   const originalProgressKey = localTaskProgressKey(saved, original);
   const replacedProgressKey = localTaskProgressKey(saved, replaced);
@@ -544,10 +573,10 @@ test("home rejects a comic replaced after its continue-reading link appears", as
     .toEqual(["1", null]);
 
   simulation.readable.set(saved.outputPath, replaced);
-  const previousChecks = simulation.checked.length;
+  const previousChecks = simulation.contentChecked.length;
   await failure.getByRole("link", { name: "返回首页", exact: true }).click();
   await expect(page).toHaveURL(/#\/$/);
-  await expect.poll(() => simulation.checked.slice(previousChecks)).toContainEqual([saved.outputPath]);
+  await expect.poll(() => simulation.contentChecked.slice(previousChecks)).toContainEqual([saved.outputPath]);
   await expect(shelf).toHaveCount(0);
 
   simulation.prepare = async () => reopened;
@@ -562,10 +591,10 @@ test("home keeps a novel's progress when native preparation rejects a changing f
   const saved = localTask("home-prepare-retry", "novel", "长路物语.txt");
   const text = "原始正文，长路通向海岸。".repeat(800);
   const original: LocalViewerSession = { sessionId: novelSessionId, kind: "text", title: saved.title,
-    sizeBytes: Buffer.byteLength(text), modifiedAt, text };
+    sizeBytes: Buffer.byteLength(text), modifiedAt, contentSha256: contentHash(text), text };
   const changed = { ...original, sizeBytes: original.sizeBytes + 10 };
-  const originalKey = localViewerProgressKey(saved.outputPath, original);
-  const changedKey = localViewerProgressKey(saved.outputPath, changed);
+  const originalKey = localTaskProgressKey(saved, original);
+  const changedKey = localTaskProgressKey(saved, changed);
   const nativeChange = "本地文件在打开时发生变化，请重新打开";
   const simulation = await simulateViewer(page);
   simulation.readable.set(saved.outputPath, original);
@@ -595,18 +624,21 @@ test("home keeps a novel's progress when native preparation rejects a changing f
   expect(simulation.prepared).toEqual(Array(2).fill({ path: saved.outputPath, allowedRoot: directory }));
 });
 
-test("home restores a novel's own chapter when the original file returns to a shared path", async ({ page }) => {
+test("home restores a novel's own chapter when the original bytes return after a same-size replacement", async ({ page }) => {
   const saved = localTask("home-restored-novel", "novel", "纸窗物语.txt");
   const originalChapter = "第二章 夜航";
   const replacementChapter = "第三章 晴湾";
-  const originalText = ["第一章 长夜", "初版正文，记下窗外的星光。".repeat(150), originalChapter,
+  const originalBody = ["第一章 长夜", "初版正文，记下窗外的星光。".repeat(150), originalChapter,
     "船帆消失在夜色里。".repeat(150), "第三章 靠岸", "港口渐渐亮起灯火。".repeat(150)].join("\n\n");
-  const replacementText = ["第一章 晨风", "新版正文，记下山谷的风声。".repeat(150), "第二章 越岭",
+  const replacementBody = ["第一章 晨风", "新版正文，记下山谷的风声。".repeat(150), "第二章 越岭",
     "山路转过峡谷。".repeat(150), replacementChapter, "海湾映着晴空。".repeat(200)].join("\n\n");
+  const sizeBytes = Math.max(Buffer.byteLength(originalBody), Buffer.byteLength(replacementBody));
+  const originalText = originalBody + "\n".repeat(sizeBytes - Buffer.byteLength(originalBody));
+  const replacementText = replacementBody + "\n".repeat(sizeBytes - Buffer.byteLength(replacementBody));
   const original: LocalViewerSession = { sessionId: novelSessionId, kind: "text", title: saved.title,
-    sizeBytes: Buffer.byteLength(originalText), modifiedAt, text: originalText };
+    sizeBytes, modifiedAt, contentSha256: contentHash(originalText), text: originalText };
   const replacement: LocalViewerSession = { ...original, sessionId: chapterOneSessionId,
-    sizeBytes: Buffer.byteLength(replacementText), modifiedAt: "2026-10-31T10:00:00Z", text: replacementText };
+    contentSha256: contentHash(replacementText), text: replacementText };
   const simulation = await simulateViewer(page);
   simulation.prepare = async () => original;
   simulation.readable.set(saved.outputPath, original);
@@ -660,7 +692,7 @@ test("completed TXT is rendered as plain text and preserves an internal reading 
   const saved = localTask("novel-completed", "novel", "固定轻小说 - 第一卷.txt");
   const text = "第一章\n<script>window.__viewerInjected = true</script>\n<img src=x onerror=window.__viewerInjected=true>\n这是下载完成的正文。";
   const simulation = await simulateViewer(page);
-  simulation.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title: saved.title, sizeBytes: 320, modifiedAt, text });
+  simulation.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title: saved.title, sizeBytes: 320, modifiedAt, contentSha256: contentHash(text), text });
   await seedTasks(page, [saved]);
   await page.goto("/#/downloads");
   await localRow(page, saved.title).getByRole("button", { name: "阅读小说", exact: true }).click();
@@ -686,7 +718,7 @@ test("multi-file engine viewing requires a registered safe file and offers syste
   const simulation = await simulateViewer(page);
   const retrySessionId = "56789abcdef0123456789abcdef01234";
   simulation.prepare = async () => ({ sessionId: simulation.prepared.length === 1 ? videoSessionId : retrySessionId,
-    kind: "video", title: "EP02.mp4", sizeBytes: 16044, modifiedAt });
+    kind: "video", title: "EP02.mp4", sizeBytes: 16044, modifiedAt, contentSha256 });
   await page.route(`**/__e2e-local-viewer/${videoSessionId}/video`, (route) => route.fulfill({
     status: 200, contentType: "video/mp4", body: Buffer.from("invalid MP4"), headers: { "Cache-Control": "no-store" },
   }));
@@ -723,6 +755,69 @@ test("multi-file engine viewing requires a registered safe file and offers syste
     await expect(page.locator("video")).toHaveCount(0);
   }
   expect(simulation.prepared).toEqual(Array(2).fill({ path: files[1], allowedRoot: directory }));
+});
+
+test("a different download task cannot inherit video progress even when it opens the same path and bytes", async ({ page }) => {
+  const path = `${directory}\\共享视频.mp4`;
+  const previous = engineTask("previous-video-owner", [path]);
+  const current = engineTask("current-video-owner", [path]);
+  const opened: LocalViewerSession = { sessionId: videoSessionId, kind: "video", title: "共享视频.mp4",
+    sizeBytes: 16044, modifiedAt, contentSha256 };
+  const simulation = await simulateViewer(page);
+  simulation.prepare = async () => ({ ...opened, sessionId: simulation.prepared.length === 1 ? videoSessionId : chapterTwoSessionId });
+  const previousKey = ownedProgressKey(path, opened, "engine", previous.id);
+  await seedTasks(page, [], [previous, current]);
+  await page.addInitScript((key) => localStorage.setItem(key, "0.55"), previousKey);
+
+  await page.goto(`/#/viewer/engine/${previous.id}`);
+  const video = page.locator("video");
+  await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.currentTime)).toBeCloseTo(0.55, 2);
+
+  await page.evaluate((id) => { location.hash = `/viewer/engine/${id}`; }, current.id);
+  await expect(video).toHaveAttribute("data-viewer-session", chapterTwoSessionId);
+  await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.readyState)).toBeGreaterThanOrEqual(1);
+  await expect(video).toHaveJSProperty("currentTime", 0);
+  expect(await page.evaluate((key) => localStorage.getItem(key), previousKey)).toBe("0.55");
+});
+
+test("leaving an idle video tab keeps the newer playback position saved by another tab", async ({ page, context, baseURL }) => {
+  const path = `${directory}\\双窗口视频.mp4`;
+  const saved = engineTask("shared-video-position", [path]);
+  const opened: LocalViewerSession = { sessionId: videoSessionId, kind: "video", title: "双窗口视频.mp4",
+    sizeBytes: 16044, modifiedAt, contentSha256 };
+  const key = ownedProgressKey(path, opened, "engine", saved.id);
+  const location = `/#/viewer/engine/${saved.id}`;
+  const second = await context.newPage();
+  const currentTime = (reader: Page) => reader.locator("video").evaluate((video: HTMLVideoElement) => video.currentTime);
+  const back = (reader: Page) => reader.getByRole("link", { name: "← 返回下载", exact: true });
+  const storedPosition = () => page.evaluate((progressKey) => Number(localStorage.getItem(progressKey)), key);
+
+  try {
+    await second.route("**/*", (route) => new URL(route.request().url()).origin === new URL(baseURL!).origin ? route.continue() : route.abort());
+    const olderReader = await simulateViewer(page);
+    const newerReader = await simulateViewer(second);
+    olderReader.prepare = async () => opened;
+    newerReader.prepare = async () => ({ ...opened, sessionId: chapterTwoSessionId });
+    await seedTasks(page, [], [saved]);
+    await seedTasks(second, [], [saved]);
+    await page.addInitScript((progressKey) => localStorage.setItem(progressKey, "0.2"), key);
+    await page.goto(location);
+    await second.goto(location);
+    await expect.poll(() => currentTime(page)).toBeCloseTo(0.2, 2);
+    await expect.poll(() => currentTime(second)).toBeCloseTo(0.2, 2);
+
+    await second.locator("video").evaluate((video: HTMLVideoElement) => { video.currentTime = 0.75; });
+    await expect.poll(() => currentTime(second)).toBeCloseTo(0.75, 2);
+    await back(second).click();
+    await expect.poll(storedPosition).toBeCloseTo(0.75, 2);
+    await expect.poll(() => currentTime(page)).toBeCloseTo(0.2, 2);
+
+    await back(page).click();
+    await expect.poll(() => olderReader.closed).toContain(videoSessionId);
+    expect(await storedPosition()).toBeCloseTo(0.75, 2);
+  } finally {
+    await second.close();
+  }
 });
 
 test("old same-path completed history cannot enter the reader or prepare a native session", async ({ page }) => {
@@ -773,7 +868,7 @@ test("a damaged page can be retried without advancing saved reading progress", a
   await expectComicPage(page, 1);
   await page.getByRole("button", { name: "下一页 →", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("第 2 页读取失败");
-  const stored = await page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith("acgn-hub.viewer-progress.v1:")).map((key) => localStorage.getItem(key)));
+  const stored = await page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith("acgn-hub.viewer-progress.v2:")).map((key) => localStorage.getItem(key)));
   expect(stored).toEqual(["0"]);
   simulation.brokenImages.clear();
   await page.getByRole("button", { name: "重试这一页", exact: true }).click();
@@ -792,7 +887,7 @@ test("a late preparation result is closed after rapid route changes and never re
   const pending = new Promise<void>((resolve) => { release = resolve; });
   simulation.prepare = async (request) => {
     if (request.path === slow.outputPath) { await pending; return comicSession(); }
-    return { sessionId: novelSessionId, kind: "text", title: novel.title, sizeBytes: 12, modifiedAt, text: "当前轻小说正文" };
+    return { sessionId: novelSessionId, kind: "text", title: novel.title, sizeBytes: 12, modifiedAt, contentSha256, text: "当前轻小说正文" };
   };
   await seedTasks(page, [slow, novel]);
   await page.goto("/#/viewer/local/slow-comic");
@@ -843,7 +938,7 @@ test("long TXT keeps late chapters selectable and follows scrolling back across 
   ].join("\n\n"));
   const text = chapters.join("\n\n");
   const simulation = await simulateViewer(page);
-  simulation.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title: saved.title, sizeBytes: text.length, modifiedAt, text });
+  simulation.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title: saved.title, sizeBytes: text.length, modifiedAt, contentSha256: contentHash(text), text });
   await seedTasks(page, [saved]);
   await page.goto("/#/viewer/local/long-txt");
   const contents = page.getByRole("combobox", { name: "小说章节目录", exact: true });
@@ -872,7 +967,7 @@ for (const mode of ["native", "webview-fallback"] as const) {
       const next = request.path === second.outputPath;
       if (next) await preparing;
       return { sessionId: next ? chapterTwoSessionId : chapterOneSessionId, kind: "text", title: next ? second.title : first.title,
-        sizeBytes: 1000, modifiedAt, text: `第一章\n${next ? "第二卷正文" : "第一卷正文"}\n${"这是小说正文。".repeat(120)}` };
+        sizeBytes: 1000, modifiedAt, contentSha256, text: `第一章\n${next ? "第二卷正文" : "第一卷正文"}\n${"这是小说正文。".repeat(120)}` };
     };
     await seedTasks(page, [first, second]);
     await page.goto("/#/viewer/local/fullscreen-novel-1");
@@ -973,9 +1068,11 @@ test("completed chapters auto-continue only within the same work and leave unrel
     reading: { mediaId: "media-series-b", seriesTitle: "星河物语", unitTitle: "第2话", unitNumber: 2 },
   });
   const simulation = await simulateViewer(page);
+  const secondChapter = { ...comicSession(chapterTwoSessionId), title: "星海物语 · 第2话", pageCount: 1, sizeBytes: 100 };
   simulation.prepare = async (request) => request.path === first.outputPath
-    ? { sessionId: chapterOneSessionId, kind: "comic", title: "星海物语 · 第1话", pageCount: 1, sizeBytes: 100, modifiedAt }
-    : { sessionId: chapterTwoSessionId, kind: "comic", title: "星海物语 · 第2话", pageCount: 1, sizeBytes: 100, modifiedAt };
+    ? { sessionId: chapterOneSessionId, kind: "comic", title: "星海物语 · 第1话", pageCount: 1, sizeBytes: 100, modifiedAt, contentSha256 }
+    : secondChapter;
+  simulation.readable.set(second.outputPath, secondChapter);
   await seedTasks(page, [first, second, unrelated]);
   await page.goto("/#/viewer/local/series-chapter-1");
   await expect(page.getByRole("heading", { name: "星海物语 · 第1话", exact: true })).toBeVisible();
@@ -991,7 +1088,7 @@ test("completed chapters auto-continue only within the same work and leave unrel
   await page.mouse.wheel(0, 1200);
   await expect(page.getByRole("status")).toContainText(/秒后继续/);
   await expect(page.getByRole("heading", { name: "星海物语 · 第2话", exact: true })).toBeVisible({ timeout: 7000 });
-  await expect(page).toHaveURL(/#\/viewer\/local\/series-chapter-2$/);
+  await expect(page).toHaveURL(/#\/viewer\/local\/series-chapter-2\?resume=/);
   await expect(page.getByRole("heading", { name: "星河物语", exact: false })).toHaveCount(0);
   await page.getByRole("button", { name: "自动接续已开启", exact: true }).click();
   await expect(page.getByRole("button", { name: "自动接续已关闭", exact: true })).toBeVisible();
@@ -1013,7 +1110,7 @@ test("plain-text novel exposes chapter navigation, reading controls and restores
     "第三章 远航", "这是第三章正文。".repeat(100),
   ].join("\n\n");
   const simulation = await simulateViewer(page);
-  simulation.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title: saved.title, sizeBytes: text.length, modifiedAt, text });
+  simulation.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title: saved.title, sizeBytes: text.length, modifiedAt, contentSha256: contentHash(text), text });
   await seedTasks(page, [saved]);
   await page.goto("/#/viewer/local/novel-reader");
   const body = page.getByRole("article", { name: "小说正文", exact: true });
@@ -1030,7 +1127,7 @@ test("plain-text novel exposes chapter navigation, reading controls and restores
   await contents.selectOption({ label: "第三章 远航" });
   await expect.poll(() => body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
   await expect.poll(async () => parseLocalViewerProgress(await page.evaluate(() => {
-    const key = Object.keys(localStorage).find((entry) => entry.startsWith("acgn-hub.viewer-progress.v1:"));
+    const key = Object.keys(localStorage).find((entry) => entry.startsWith("acgn-hub.viewer-progress.v2:"));
     return key ? localStorage.getItem(key) : null;
   }))?.position ?? 0).toBeGreaterThan(0);
   await page.getByRole("link", { name: "← 返回下载", exact: true }).click();
@@ -1046,7 +1143,7 @@ test("leaving an idle reader tab keeps the newer position saved by another tab",
   const saved = localTask("shared-novel-position", "novel", "两扇窗.txt");
   const chapters = ["第一章 起点", "第二章 山路", "第三章 海岸"];
   const text = chapters.flatMap((title, index) => [title, `第${index + 1}章的正文段落。`.repeat(280)]).join("\n\n");
-  const fingerprint = { sizeBytes: Buffer.byteLength(text), modifiedAt, kind: "text" as const };
+  const fingerprint = { sizeBytes: Buffer.byteLength(text), modifiedAt, contentSha256: contentHash(text), kind: "text" as const };
   const key = localTaskProgressKey(saved, fingerprint);
   const location = "/#/viewer/local/" + saved.id;
   const second = await context.newPage();
@@ -1087,7 +1184,7 @@ test("changing text size and reading width keeps the same paragraph at the readi
     "第二章 海图", "桌上摊开一张泛黄的海图。", marker.repeat(8), "她折好了装满标记的那张图。",
     "第三章 出航", ...Array.from({ length: 8 }, (_, index) => `远航第${index + 1}段。${"微风吹过高高的帆布。".repeat(15)}`),
   ].join("\n\n");
-  const fingerprint = { sizeBytes: Buffer.byteLength(text), modifiedAt, kind: "text" as const };
+  const fingerprint = { sizeBytes: Buffer.byteLength(text), modifiedAt, contentSha256: contentHash(text), kind: "text" as const };
   const key = localTaskProgressKey(saved, fingerprint);
   const simulation = await simulateViewer(page);
   simulation.prepare = async () => ({ sessionId: novelSessionId, title: saved.title, ...fingerprint, text });
@@ -1144,7 +1241,7 @@ test("a Gutenberg-style contents list does not duplicate Roman body chapters or 
   ].join("\n");
   const simulation = await simulateViewer(page);
   simulation.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title: saved.title,
-    sizeBytes: Buffer.byteLength(text), modifiedAt, text });
+    sizeBytes: Buffer.byteLength(text), modifiedAt, contentSha256: contentHash(text), text });
   await seedTasks(page, [saved]);
   await page.goto("/#/viewer/local/roman-chapter-reader");
   const body = page.getByRole("article", { name: "小说正文", exact: true });
@@ -1162,7 +1259,7 @@ test("a Gutenberg-style contents list does not duplicate Roman body chapters or 
   await expect(secondHeading).toBeInViewport();
   await expect(contents.locator("option:checked")).toHaveText(labels[1]);
   await expect.poll(async () => parseLocalViewerProgress(await page.evaluate(() => {
-    const key = Object.keys(localStorage).find((entry) => entry.startsWith("acgn-hub.viewer-progress.v1:"));
+    const key = Object.keys(localStorage).find((entry) => entry.startsWith("acgn-hub.viewer-progress.v2:"));
     return key ? localStorage.getItem(key) : null;
   }))?.position ?? 0).toBeGreaterThan(0);
   await page.getByRole("link", { name: "← 返回下载", exact: true }).click();
@@ -1180,7 +1277,7 @@ for (const mode of ["native", "webview-fallback"] as const) {
     const saved = localTask("short-final-chapter", "novel", "星海物语 - 第一卷.txt");
     const text = ["第一章 启程", "旅程中的正文。".repeat(800), "第二章 尾声", "终点的短篇正文。"].join("\n\n");
     const simulation = await simulateViewer(page);
-    simulation.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title: saved.title, sizeBytes: text.length, modifiedAt, text });
+    simulation.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title: saved.title, sizeBytes: text.length, modifiedAt, contentSha256: contentHash(text), text });
     await seedTasks(page, [saved]);
     await page.goto("/#/viewer/local/short-final-chapter");
     const contents = page.getByRole("combobox", { name: "小说章节目录", exact: true });
@@ -1256,9 +1353,11 @@ test("a short final comic page auto-continues only after reading and supports ca
   });
   const simulation = await simulateViewer(page);
   simulation.imageSizes = [{ width: 600, height: 900 }, { width: 600, height: 900 }, { width: 1200, height: 100 }];
+  const secondChapter = { ...comicSession(chapterTwoSessionId), title: second.title };
   simulation.prepare = async (request) => request.path === first.outputPath
     ? { ...comicSession(chapterOneSessionId), title: first.title }
-    : { ...comicSession(chapterTwoSessionId), title: second.title };
+    : secondChapter;
+  simulation.readable.set(second.outputPath, secondChapter);
   await seedTasks(page, [first, second]);
   await page.goto("/#/viewer/local/short-page-series-1");
   const stage = page.locator('[aria-label="漫画阅读区域"]');
@@ -1283,9 +1382,13 @@ test("novel end continuation waits for reading, can be cancelled and never repea
     reading: { mediaId: "short-novel-series", seriesTitle: "星海物语", unitTitle: "第2卷", unitNumber: 2 },
   });
   const simulation = await simulateViewer(page);
-  simulation.prepare = async (request) => ({ sessionId: request.path === first.outputPath ? chapterOneSessionId : chapterTwoSessionId,
-    kind: "text", title: request.path === first.outputPath ? first.title : second.title, sizeBytes: 1000, modifiedAt,
-    text: ["第一章 启程", "旅程中的正文。".repeat(300), "第二章 尾声", "终点的短篇正文。"].join("\n\n") });
+  const novel = ["第一章 启程", "旅程中的正文。".repeat(300), "第二章 尾声", "终点的短篇正文。"].join("\n\n");
+  const secondVolume: LocalViewerSession = { sessionId: chapterTwoSessionId, kind: "text", title: second.title,
+    sizeBytes: Buffer.byteLength(novel), modifiedAt, contentSha256: contentHash(novel), text: novel };
+  simulation.prepare = async (request) => request.path === first.outputPath
+    ? { ...secondVolume, sessionId: chapterOneSessionId, title: first.title }
+    : secondVolume;
+  simulation.readable.set(second.outputPath, secondVolume);
   await seedTasks(page, [first, second]);
   await page.goto("/#/viewer/local/short-novel-series-1");
   await page.getByRole("combobox", { name: "小说章节目录", exact: true }).selectOption({ label: "第二章 尾声" });
@@ -1305,7 +1408,49 @@ test("novel end continuation waits for reading, can be cancelled and never repea
   await page.mouse.wheel(0, -300);
   await page.mouse.wheel(0, 1000);
   await expect(page.getByRole("status")).toContainText(/秒后继续/);
-  await expect(page).toHaveURL(/#\/viewer\/local\/short-novel-series-2$/, { timeout: 7000 });
+  await expect(page).toHaveURL(/#\/viewer\/local\/short-novel-series-2\?resume=/, { timeout: 7000 });
+});
+
+test("automatic continuation rejects a next volume replaced during countdown with the same size and time", async ({ page }) => {
+  const seriesTitle = "潮声档案";
+  const first = localTask("replacement-countdown-1", "novel", `${seriesTitle} - 第1卷.txt`, {
+    reading: { mediaId: "replacement-countdown", seriesTitle, unitTitle: "第1卷", unitNumber: 1 },
+  });
+  const second = localTask("replacement-countdown-2", "novel", `${seriesTitle} - 第2卷.txt`, {
+    reading: { mediaId: "replacement-countdown", seriesTitle, unitTitle: "第2卷", unitNumber: 2 },
+  });
+  const text = ["第一章 启程", "第一卷阅读正文。".repeat(300), "第二章 尾声", "原卷到这里结束。"].join("\n\n");
+  const target = "第一章 下一卷\n\n原始正文。";
+  const changedTarget = "第一章 另一卷\n\n替换正文。";
+  expect(Buffer.byteLength(changedTarget)).toBe(Buffer.byteLength(target));
+  const firstVolume: LocalViewerSession = { sessionId: chapterOneSessionId, kind: "text", title: first.title,
+    sizeBytes: Buffer.byteLength(text), modifiedAt, contentSha256: contentHash(text), text };
+  const originalTarget: LocalViewerSession = { sessionId: chapterTwoSessionId, kind: "text", title: second.title,
+    sizeBytes: Buffer.byteLength(target), modifiedAt, contentSha256: contentHash(target), text: target };
+  const replacement: LocalViewerSession = { ...originalTarget, contentSha256: contentHash(changedTarget), text: changedTarget };
+  let secondVolume = originalTarget;
+  const simulation = await simulateViewer(page);
+  simulation.prepare = async ({ path }) => path === first.outputPath ? firstVolume : secondVolume;
+  simulation.readable.set(second.outputPath, originalTarget);
+  await seedTasks(page, [first, second]);
+  await page.goto(`/#/viewer/local/${first.id}`);
+
+  const body = page.getByRole("article", { name: "小说正文", exact: true });
+  await expect(body).toContainText("原卷到这里结束");
+  await page.getByRole("combobox", { name: "小说章节目录", exact: true }).selectOption({ label: "第二章 尾声" });
+  await expect(page.locator(".viewer-auto-next")).toContainText("第2卷");
+  await expect(body).toContainText("原卷到这里结束");
+  expect(simulation.contentChecked).toContainEqual([second.outputPath]);
+  secondVolume = replacement;
+  simulation.readable.set(second.outputPath, replacement);
+
+  await expect(page.getByRole("alert")).toContainText("文件已变更", { timeout: 7000 });
+  await expect(body).toHaveCount(0);
+  await expect.poll(() => simulation.closed).toContain(originalTarget.sessionId);
+  const keys = [localTaskProgressKey(first, firstVolume), localTaskProgressKey(second, originalTarget), localTaskProgressKey(second, replacement)];
+  const [firstPosition, originalPosition, replacementPosition] = await page.evaluate((entries) => entries.map((key) => localStorage.getItem(key)), keys);
+  expect(parseLocalViewerProgress(firstPosition)?.position).toBeGreaterThan(0);
+  expect([originalPosition, replacementPosition]).toEqual([null, null]);
 });
 
 test("a running continuation countdown is cancelled when its target download is removed", async ({ page }) => {
@@ -1322,9 +1467,12 @@ test("a running continuation countdown is cancelled when its target download is 
   simulation.prepare = async ({ path }) => {
     const task = tasks.find(({ outputPath }) => outputPath === path);
     if (!task) throw new Error(`Unexpected TXT output: ${path}`);
-    return { sessionId: task.id === first.id ? chapterOneSessionId : chapterTwoSessionId, kind: "text", title: task.title, sizeBytes: 1000, modifiedAt,
+    return { sessionId: task.id === first.id ? chapterOneSessionId : chapterTwoSessionId, kind: "text", title: task.title, sizeBytes: 1000, modifiedAt, contentSha256,
       text: ["第一章 启程", "海风推动航船。".repeat(300), "第二章 尾声", "抵达了岸边。"].join("\n\n") };
   };
+  const nextFingerprint = { sizeBytes: 1000, modifiedAt, contentSha256 };
+  simulation.readable.set(removed.outputPath, nextFingerprint);
+  simulation.readable.set(next.outputPath, nextFingerprint);
   await seedTasks(page, tasks);
   await page.goto(`/#/viewer/local/${first.id}`);
   const countdown = page.locator(".viewer-auto-next");
@@ -1351,7 +1499,125 @@ test("a running continuation countdown is cancelled when its target download is 
   await page.mouse.wheel(0, 1500);
   await expect(countdown).toContainText("第3卷");
   await countdown.getByRole("button", { name: "立即继续", exact: true }).click();
-  await expect(page).toHaveURL(new RegExp(`#/viewer/local/${next.id}$`));
+  await expect(page).toHaveURL(new RegExp(`#/viewer/local/${next.id}\\?resume=`));
   await expect(page.getByRole("heading", { name: next.title, exact: true })).toBeVisible();
   expect(simulation.prepared.map(({ path }) => path)).toEqual([first.outputPath, next.outputPath]);
+});
+
+test("reader keeps multiple versioned bookmarks and exports their Markdown", async ({ page }) => {
+  test.skip(process.env.E2E_PREVIEW === "1", "The native viewer boundary uses development modules.");
+  const task = localTask("paragraph-bookmarks", "novel", "灯塔.txt");
+  const chapters = ["第一章 港口", "第二章 岔路", "第三章 灯塔"];
+  const original = chapters.flatMap((heading, index) => [heading, `这是第${index + 1}章的段落。`.repeat(220)]).join("\n\n");
+  let text = original;
+  const simulation = await simulateViewer(page);
+  simulation.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title: task.title,
+    sizeBytes: Buffer.byteLength(text), modifiedAt, contentSha256: contentHash(text), text });
+  await seedTasks(page, [task]);
+  const url = `/#/viewer/local/${task.id}`;
+  await page.goto(url);
+  const contents = page.getByRole("combobox", { name: "小说章节目录", exact: true });
+  const toggle = page.locator(".reader-notes summary");
+  const panel = page.locator(".notes-panel");
+  async function saveNote(note: string) {
+    await panel.getByRole("button", { name: "标记当前段落" }).click();
+    await panel.getByRole("textbox", { name: "批注（可留空）" }).fill(note);
+    await panel.getByRole("button", { name: "保存书签" }).click();
+    await expect(panel.getByText(note, { exact: true })).toBeVisible();
+  }
+  await expect(contents).toBeVisible();
+  await toggle.click();
+  await saveNote("第一个标记");
+  await toggle.click();
+  await contents.selectOption({ label: chapters[1] });
+  await toggle.click();
+  await saveNote("第二个标记");
+  await expect(panel.locator("li")).toHaveCount(2);
+  const firstBookmark = panel.locator("li").filter({ hasText: "第一个标记" });
+  await firstBookmark.getByRole("button", { name: chapters[0], exact: true }).click();
+  await expect(contents.locator("option:checked")).toHaveText(chapters[0]);
+  const pending = page.waitForEvent("download");
+  await panel.getByRole("button", { name: "导出 Markdown" }).click();
+  expect((await pending).suggestedFilename()).toBe("acgn-hub-reading-notes.md");
+  const markdown = await panel.getByRole("textbox", { name: "Markdown 文本" }).inputValue();
+  expect(markdown).toContain("## 第一章 港口");
+  expect(markdown).toContain("第二个标记");
+  await page.reload();
+  await toggle.click();
+  await expect(panel.locator("li")).toHaveCount(2);
+
+  text = original.replace("港口", "车站");
+  expect(Buffer.byteLength(original)).toBe(Buffer.byteLength(text));
+  await page.reload();
+  await expect(contents.locator("option:checked")).toHaveText("第一章 车站");
+  await toggle.click();
+  await expect(panel.getByText("为当前段落或页面添加书签。")).toBeVisible();
+  expect(await page.evaluate((key) => JSON.parse(localStorage.getItem(key)!).length, READING_NOTES_STORAGE_KEY)).toBe(2);
+});
+
+test("offline book search links to exact paragraphs and keeps notes from replaced files separate", async ({ page }) => {
+  test.skip(process.env.E2E_PREVIEW === "1", "The native viewer boundary uses development modules.");
+  const task = localTask("offline-book-search", "novel", "手稿.txt");
+  const bodyMarker = "窗外闪过青色信号。";
+  const original = ["第一章 港口", "正文第一段。".repeat(230), "第二章 山路", "正文中间段。".repeat(140), bodyMarker,
+    "第三章 黎明", "正文第三段。".repeat(230)].join("\n\n");
+  let text = original;
+  const simulation = await simulateViewer(page);
+  simulation.prepare = async () => ({ sessionId: novelSessionId, kind: "text", title: task.title,
+    sizeBytes: Buffer.byteLength(text), modifiedAt, contentSha256: contentHash(text), text });
+  await page.route(/\/src\/pages\/BookSearchPage\.vue(?:\?.*)?$/, async (route) => {
+    if (new URL(route.request().url()).searchParams.has("vue")) return route.continue();
+    const response = await route.fetch();
+    const source = await response.text();
+    const boundary = /import\s*\{[^}]*\bisTauriRuntime\b[^}]*\}\s*from\s*["'][^"']+["'];?/;
+    if (!boundary.test(source)) throw new Error("BookSearchPage runtime boundary import changed");
+    await route.fulfill({ response, body: source.replace(boundary, "const isTauriRuntime = () => true;") });
+  });
+  const note: ReadingNote = { noteId: "book-search-note", collection: "local", id: task.id, kind: "text", title: task.title,
+    contentSha256: contentHash(original), chapter: "第二章 山路", location: { kind: "text", block: 4, offset: 0 },
+    note: "青色信号可能是水手暗号", createdAt: 1, updatedAt: 1 };
+  await seedTasks(page, [task]);
+  await page.addInitScript(({ key, notes }) => localStorage.setItem(key, JSON.stringify(notes)), { key: READING_NOTES_STORAGE_KEY, notes: [note] });
+  await page.goto("/#/library/search");
+  const results = page.locator(".search-results li");
+  await page.getByRole("searchbox", { name: "关键词" }).fill("青色信号");
+  await page.getByRole("button", { name: "搜索", exact: true }).click();
+  await expect(results).toHaveCount(2);
+  await expect.poll(() => simulation.closed).toContain(novelSessionId);
+  const textResult = results.filter({ hasText: bodyMarker }).getByRole("link");
+  await textResult.click();
+  await expect(page.getByText(bodyMarker, { exact: true })).toBeInViewport();
+  await expect(page.getByRole("combobox", { name: "小说章节目录" }).locator("option:checked")).toHaveText("第二章 山路");
+  await page.getByRole("link", { name: "← 返回搜索" }).click();
+  await page.getByRole("searchbox", { name: "关键词" }).fill("青色信号");
+  await page.getByRole("button", { name: "搜索", exact: true }).click();
+  await expect(results).toHaveCount(2);
+  text = original.replace("青色", "金色");
+  expect(Buffer.byteLength(original)).toBe(Buffer.byteLength(text));
+  await textResult.click();
+  await expect(page.getByText("文件已变更，请重新搜索正文或批注。", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: "返回正文搜索", exact: true }).click();
+  await page.getByRole("searchbox", { name: "关键词" }).fill("青色信号");
+  await page.getByRole("button", { name: "搜索", exact: true }).click();
+  await expect(page.getByRole("region", { name: "原文件暂不可用的批注" })).toContainText(note.note);
+  await expect(results).toHaveCount(0);
+});
+
+test("cancel opening retires a pending reader session and allows a clean retry", async ({ page }) => {
+  test.skip(process.env.E2E_PREVIEW === "1", "The native viewer boundary uses development modules.");
+  const task = localTask("cancel-verification", "manga", "可取消的卷.cbz");
+  const simulation = await simulateViewer(page);
+  let release!: (opened: LocalViewerSession) => void;
+  const pending = new Promise<LocalViewerSession>((resolve) => { release = resolve; });
+  simulation.prepare = async () => simulation.prepared.length === 1 ? pending : comicSession(chapterTwoSessionId);
+  await seedTasks(page, [task]);
+  await page.goto(`/#/viewer/local/${task.id}`);
+  await expect.poll(() => simulation.prepared.length).toBe(1);
+  await page.getByRole("button", { name: "取消打开", exact: true }).click();
+  await expect(page.getByText("已停止打开文件。", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "重新尝试", exact: true }).click();
+  await expect(page.locator(".viewer-comic-page, .viewer-flow-page img").first()).toBeVisible();
+  release(comicSession(chapterOneSessionId));
+  await expect.poll(() => simulation.closed).toEqual([chapterOneSessionId]);
+  await expect(page.getByText("已停止打开文件。", { exact: true })).toHaveCount(0);
 });

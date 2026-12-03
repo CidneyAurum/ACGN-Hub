@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import WorkUpdateDigest from "@/components/WorkUpdateDigest.vue";
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { foldUnambiguousHanTitle, isHanTitleVariant } from "@/domain/han-title-variants";
@@ -123,6 +124,7 @@ function timeLabel(value: string): string {
     <p v-else-if="scan.status === 'finished'" role="status">检查结束，已处理 {{ scan.checked }} 个绑定来源。</p>
     <p v-if="checkingWork" class="updates-check-scope">本轮检查「{{ checkingWork.title }}」</p>
     <p v-if="scan.loadError" class="error-message" role="alert">{{ scan.loadError }}</p>
+    <WorkUpdateDigest v-if="!workScoped" mode="panel" />
     <div v-if="scopedListings.length || (!workScoped && pausedListings.length)" class="updates-filters">
       <div v-if="!workScoped && activeListings.length" class="updates-search">
         <input v-model="query" type="search" aria-label="搜索追更作品" placeholder="搜索追更作品" />

@@ -4,6 +4,7 @@ import { followedWorkSources, type FollowedSource } from "@/application/followed
 import { loadSourceItemResources } from "@/application/resource-discovery";
 import type { Media } from "@/domain/media";
 import { workUpdateFailureMessage, workUpdateListing } from "@/domain/work-updates";
+import { createWorkUpdateDigest, type DigestFinding, type WorkUpdateDigest } from "@/domain/work-update-digest";
 import { withRequestTimeout } from "@/infrastructure/metadata/abortable-request";
 import { createWorkUpdateProviderFactory } from "@/infrastructure/sources/create-work-update-provider";
 import { anySignal, disposeAbortSignal } from "@/shared/abort-signals";
@@ -69,9 +70,11 @@ export const useWorkUpdateCheckStore = defineStore("work-update-check", () => {
       current.source.config.url === config.url && current.source.config.token === config.token;
   }
 
-  async function checkSource(target: CheckTarget, factory: ReturnType<typeof createWorkUpdateProviderFactory>, runSignal: AbortSignal): Promise<void> {
+  async function checkSource(target: CheckTarget, factory: ReturnType<typeof createWorkUpdateProviderFactory>, runSignal: AbortSignal,
+    digest?: DigestFinding[]): Promise<void> {
     if (!isCurrent(target)) return;
     const { media, source } = target;
+    const location = { mediaId: media.id, title: media.title, source: source.config.name };
     const changed = new AbortController();
     const signal = anySignal([runSignal, changed.signal]);
     const stopWatching = watch(() => isCurrent(target), (current) => { if (!current) changed.abort(); }, { flush: "sync" });
@@ -90,10 +93,15 @@ export const useWorkUpdateCheckStore = defineStore("work-update-check", () => {
       }, factory));
       if (signal.aborted) return;
       if (!resources.length) throw new Error("目录未返回可检查的章节或分卷。");
-      await updates.record(source.key, workUpdateListing(source.binding, resources), sequence, signal, canCommit);
+      await updates.record(source.key, workUpdateListing(source.binding, resources), sequence, signal, canCommit, digest && ((added) => {
+        if (added.length) digest.push({ ...location, names: added.slice(0, 12).map(({ title }) => title.slice(0, 200)), added: added.length, failed: false });
+      }));
     } catch (error) {
       if (signal.aborted || sequence === undefined) return;
-      try { await updates.recordFailure(source.key, workUpdateFailureMessage(error), sequence, signal, canCommit); }
+      try {
+        const committed = await updates.recordFailure(source.key, workUpdateFailureMessage(error), sequence, signal, canCommit);
+        if (committed) digest?.push({ ...location, names: [], added: 0, failed: true });
+      }
       catch { /* The updates store reports failures to persist the history. */ }
     } finally {
       stopWatching();
@@ -101,7 +109,9 @@ export const useWorkUpdateCheckStore = defineStore("work-update-check", () => {
     }
   }
 
-  async function runCheck({ retryFailed, mediaId, sourceKey }: { retryFailed?: boolean; mediaId?: string; sourceKey?: string }): Promise<void> {
+  async function runCheck({ retryFailed, mediaId, sourceKey, digest }: {
+    retryFailed?: boolean; mediaId?: string; sourceKey?: string; digest?: DigestFinding[];
+  }): Promise<number | undefined> {
     if (active) return;
     const controller = new AbortController();
     active = controller;
@@ -123,12 +133,13 @@ export const useWorkUpdateCheckStore = defineStore("work-update-check", () => {
       const worker = async () => {
         while (queue.length && !controller.signal.aborted) {
           const target = queue.shift()!;
-          if (!revoked.has(target)) await checkSource(target, factory, controller.signal);
+          if (!revoked.has(target)) await checkSource(target, factory, controller.signal, digest);
           if (!controller.signal.aborted) checked.value++;
         }
       };
       try { await Promise.all(Array.from({ length: Math.min(parallelChecks, queue.length) }, worker)); }
       finally { stopWatchingQueue(); }
+      if (!controller.signal.aborted && active === controller && total.value) return checked.value;
     } finally {
       if (active === controller) {
         active = undefined;
@@ -138,18 +149,24 @@ export const useWorkUpdateCheckStore = defineStore("work-update-check", () => {
     }
   }
 
-  function check(retryFailed = false): Promise<void> {
-    return runCheck({ retryFailed });
+  async function check(retryFailed = false): Promise<void> {
+    await runCheck({ retryFailed });
   }
 
-  function checkWork(mediaId: string): Promise<void> {
-    return mediaId ? runCheck({ mediaId }) : Promise.resolve();
+  async function checkDigest(): Promise<WorkUpdateDigest | undefined> {
+    if (active) return;
+    const findings: DigestFinding[] = [];
+    const completed = await runCheck({ digest: findings });
+    if (completed !== undefined) return createWorkUpdateDigest(completed, findings, Date.now());
   }
 
-  function retrySource(key: string): Promise<void> {
+  async function checkWork(mediaId: string): Promise<void> {
+    if (mediaId) await runCheck({ mediaId });
+  }
+
+  async function retrySource(key: string): Promise<void> {
     const target = byKey.value.get(key);
-    if (!target || !updates.findFailure(key)) return Promise.resolve();
-    return runCheck({ retryFailed: true, mediaId: target.media.id, sourceKey: key });
+    if (target && updates.findFailure(key)) await runCheck({ retryFailed: true, mediaId: target.media.id, sourceKey: key });
   }
 
   async function setWorkPaused(mediaId: string, paused: boolean): Promise<void> {
@@ -174,5 +191,5 @@ export const useWorkUpdateCheckStore = defineStore("work-update-check", () => {
 
   onScopeDispose(stop);
   return { followed, activeFollowed, pausedWorks, canCheck, checked, total, status, checkingWorkId, failures, failureTimes, hasFailures,
-    initializing, loadError, initialize, isPaused: preferences.isPaused, setWorkPaused, markActiveRead, check, checkWork, retrySource, stop };
+    initializing, loadError, initialize, isPaused: preferences.isPaused, setWorkPaused, markActiveRead, check, checkDigest, checkWork, retrySource, stop };
 });

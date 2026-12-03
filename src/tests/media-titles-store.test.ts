@@ -22,6 +22,39 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllGlobals());
 
+it("retains evidence and remembers a dismissed source title per work across new searches and restarts", async () => {
+  const titles = useMediaTitlesStore();
+  const suggestion = "来源补充译名";
+  const evidence = ["轻小说来源", "插图目录"];
+  await titles.rememberSources(book.id, [suggestion], suggestion, true, undefined, evidence);
+  await titles.rememberSources(second.id, [suggestion], suggestion, true, undefined, evidence);
+  expect(titles.titleBasis(book)).toEqual({ kind: "suggested", sources: evidence });
+  await titles.ignoreSourceTitle(book, suggestion, true);
+  await titles.rememberSources(book.id, [suggestion], suggestion, true, undefined, evidence);
+
+  const restored = useMediaTitlesStore(createPinia());
+  expect(restored.titleBasis(book)).toEqual({ kind: "catalogue", sources: [] });
+  expect(restored.recognized(book).aliases).not.toContain(suggestion);
+  expect(restored.ignoredSourceTitles(book)).toEqual([suggestion]);
+  expect(restored.displayTitle(second)).toBe(suggestion);
+  await restored.ignoreSourceTitle(book, suggestion, false);
+  await restored.rememberSources(book.id, [suggestion], suggestion, true, undefined, evidence);
+  expect(restored.titleBasis(book)).toEqual({ kind: "suggested", sources: evidence });
+});
+
+it("restores work-scoped candidate rejection without erasing a manually set display name", async () => {
+  const titles = useMediaTitlesStore();
+  const candidate = { key: JSON.stringify(["lnovel", "a", "rev1", "101"]), title: "来源中的作品", sourceName: "目录 A" };
+  await titles.setPreferred(book, "我确定的名称");
+  await titles.ignoreSourceCandidate(book, candidate, true);
+  const restored = useMediaTitlesStore(createPinia());
+  expect(restored.ignoredSourceCandidates(book)).toEqual([candidate]);
+  expect(restored.ignoredSourceCandidates(second)).toEqual([]);
+  expect(restored.displayTitle(book)).toBe("我确定的名称");
+  await restored.ignoreSourceCandidate(book, candidate, false);
+  expect(restored.ignoredSourceCandidates(book)).toEqual([]);
+});
+
 it("keeps the last confirmed default during partial comparisons and updates it only on a complete round", async () => {
   const titles = useMediaTitlesStore();
   await titles.rememberSources(book.id, ["目录译名"], "目录译名", false);

@@ -47,12 +47,12 @@ describe("current local viewing targets", () => {
 });
 
 describe("local reading resume expectations", () => {
-  const fingerprint = { kind: "comic" as const, sizeBytes: 104_857, modifiedAt: "fixture-file-version-1" };
+  const fingerprint = { kind: "comic" as const, sizeBytes: 104_857, modifiedAt: "fixture-file-version-1", contentSha256: "ab".repeat(32) };
   const path = localTask.outputPath;
   const valid = encodeLocalViewerResumeExpectation(path, fingerprint);
   const stale = "此续读入口已失效，请返回首页重新核对。";
 
-  it("keeps ordinary routes optional and round-trips a reading file's exact metadata", () => {
+  it("keeps ordinary routes optional and round-trips a reading file's exact fingerprint", () => {
     expect(parseLocalViewerResumeExpectation(undefined)).toBeUndefined();
     expect(parseLocalViewerResumeExpectation(valid)).toEqual({ path, ...fingerprint });
     const book = { ...fingerprint, kind: "text" as const, modifiedAt: "1793400000000000001" };
@@ -62,20 +62,23 @@ describe("local reading resume expectations", () => {
 
   it("rejects duplicate query parameters, absent values and malformed shapes", () => {
     for (const query of [null, "", [valid], [valid, valid], "{", "null", "[]", JSON.stringify({ path, ...fingerprint }),
-      JSON.stringify([path, fingerprint.kind, fingerprint.sizeBytes, fingerprint.modifiedAt, "extra"])]) {
+      JSON.stringify([path, fingerprint.kind, fingerprint.sizeBytes, fingerprint.modifiedAt, fingerprint.contentSha256, "extra"])]) {
       expect(() => parseLocalViewerResumeExpectation(query)).toThrow(stale);
     }
   });
 
-  it("rejects unsupported kinds and invalid paths, sizes or modification times", () => {
-    const { kind, sizeBytes, modifiedAt } = fingerprint;
+  it("rejects unsupported kinds and invalid paths, sizes, modification times or digests", () => {
+    const { kind, sizeBytes, modifiedAt, contentSha256 } = fingerprint;
     for (const values of [
       ["", kind, sizeBytes, modifiedAt], ["X".repeat(32_769) + ".cbz", kind, sizeBytes, modifiedAt], ["bad\0file.cbz", kind, sizeBytes, modifiedAt],
       [path, "text", sizeBytes, modifiedAt], ["wrong.zip", kind, sizeBytes, modifiedAt], ["video.mp4", "video", sizeBytes, modifiedAt],
       [path, kind, 0, modifiedAt], [path, kind, -1, modifiedAt], [path, kind, 1.5, modifiedAt], [path, kind, Number.MAX_SAFE_INTEGER + 1, modifiedAt],
       [path, kind, sizeBytes, ""], [path, kind, sizeBytes, "t".repeat(129)], [path, kind, sizeBytes, "\u007f"],
     ]) {
-      expect(() => parseLocalViewerResumeExpectation(JSON.stringify(values))).toThrow(stale);
+      expect(() => parseLocalViewerResumeExpectation(JSON.stringify([...values, contentSha256]))).toThrow(stale);
+    }
+    for (const hash of [undefined, null, "ab", "x".repeat(64), "FF".repeat(32)]) {
+      expect(() => parseLocalViewerResumeExpectation(JSON.stringify([path, kind, sizeBytes, modifiedAt, hash]))).toThrow(stale);
     }
   });
 
@@ -96,12 +99,15 @@ describe("local reading position", () => {
     expect(parseLocalViewerProgress('{"position":1,"anchor":{"edge":"end"}}')).toEqual({ position: 1, anchor: { edge: "end" } });
   });
 
-  it("separates same-path replacement files by size and precise modification time", () => {
-    const identity = { kind: "comic" as const, sizeBytes: 100, modifiedAt: "1793400000000000000" };
+  it("separates same-path same-metadata replacement files and task owners", () => {
+    const identity = { kind: "comic" as const, sizeBytes: 100, modifiedAt: "1793400000000000000", contentSha256: "ab".repeat(32) };
     const first = localViewerProgressKey(localTask.outputPath, identity);
     expect(localViewerProgressKey(localTask.outputPath, identity)).toBe(first);
     expect(localViewerProgressKey(localTask.outputPath, { ...identity, sizeBytes: 101 })).not.toBe(first);
     expect(localViewerProgressKey(localTask.outputPath, { ...identity, modifiedAt: "1793400000000000001" })).not.toBe(first);
+    expect(localViewerProgressKey(localTask.outputPath, { ...identity, contentSha256: "cd".repeat(32) })).not.toBe(first);
+    expect(localViewerProgressKey(localTask.outputPath, identity, { collection: "local", id: localTask.id })).not.toBe(
+      localViewerProgressKey(localTask.outputPath, identity, { collection: "engine", id: localTask.id }));
     expect(localViewerProgressKey(localTask.outputPath + "x", identity)).not.toBe(first);
   });
 

@@ -2,9 +2,9 @@
 
 为喜欢的故事留一个位置。面向 Windows 与 Android 的动画、漫画、轻小说与 Galgame 收藏工作台，将作品发现、资源检索、下载整理和离线阅读放在一起。
 
-**[Windows x64 · 0.5.4](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.4)** · **[Android · 0.5.3](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.3)** · [English](README.en.md)
+**[Windows x64 · 0.5.5](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.5)** · **[Android · 0.5.3](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.3)** · [English](README.en.md)
 
-**Windows 0.5.4 改善作品译名、书架追更、下载整理和阅读续接。** 小说按段落恢复阅读位置，续卷时核对同一作品的已下载来源与版本。[Windows 0.5.4 使用指南](docs/releases/v0.5.4-usage.md)
+**Windows 0.5.5 新增本地书架、缺卷与版本面板、离线正文搜索、书签批注、追更摘要和资料备份。** 阅读器按文件内容区分续读位置，避免替换文件沿用旧进度。[Windows 0.5.5 使用指南](docs/releases/v0.5.5-usage.md)
 
 **Android 0.5.3 支持带插图的轻小说 EPUB 和作者官方免费游戏来源。** 内置阅读器可查看 EPUB 的正文、插图和目录。[Android 0.5.3 使用指南](docs/releases/v0.5.3-usage.md)
 
@@ -37,7 +37,7 @@
 
 ## 下载与首次启动
 
-下载 **Windows x64 便携 ZIP**，完整解压到可写目录后运行 `START-PORTABLE.cmd`。便携目录中的 EXE 也会通过 `ACGN-HUB-PORTABLE` 标记使用同一个 `Data`。升级前请退出旧版，备份 `Data` 并整体复制到新版目录。[Windows 0.5.4 下载](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.4)
+下载 **Windows x64 便携 ZIP**，完整解压到可写目录后运行 `START-PORTABLE.cmd`。便携目录中的 EXE 也会通过 `ACGN-HUB-PORTABLE` 标记使用同一个 `Data`。升级前请退出旧版，备份 `Data` 并整体复制到新版目录。[Windows 0.5.5 下载](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.5)
 
 需要 Microsoft Edge WebView2 Runtime；普通使用无需安装 Node.js、Rust 或独立 aria2。NSIS 安装包作为另一种分发方式提供。Windows 发布架构为 x64。
 
@@ -161,12 +161,13 @@ powershell -NoProfile -File .\src-tauri\scripts\build-android.ps1 -CompactDebug
 
 ## 验证与文档
 
-Windows 0.5.4 对应的主分支源码通过 **1204 项前端单测、249 项 Chromium 回归和 205 项 Windows 原生测试**（另有 4 项默认忽略）。隔离资料库实测覆盖资源表升级、同名分卷保存、来源版本隔离和 TXT 阅读位置恢复。[主分支验证记录](VERIFICATION.md#2026-12-02-主分支源码)
+Windows 0.5.5 的开发验证通过 **1,230 项前端单测、259 项 Chromium 回归和 209 项 Windows 原生测试**（另有 4 项默认忽略）。隔离资料库实测涵盖文件替换后的续读隔离、书签批注、离线结果定位与取消大文件校验。[验证记录](VERIFICATION.md#2026-12-03-书架阅读与资料管理开发版)
 
 Android 0.5.3 在 API 35 x86_64 模拟器中验证升级保留、EPUB 图文阅读及下载。[Android 0.5.3 验证范围](docs/releases/v0.5.3-usage.md#验证结果与范围)
 
 | 文档 | 内容 |
 | --- | --- |
+| [0.5.5 Windows 使用指南](docs/releases/v0.5.5-usage.md) | 便携升级、本地书架与找回、书签批注、离线搜索和资料备份 |
 | [0.5.4 Windows 使用指南](docs/releases/v0.5.4-usage.md) | 便携升级、作品译名、下载整理与阅读续接 |
 | [11-26 来源筛选与本地接入](docs/research/source-audit-2026-11-26.md) | LetMoe 文件来源、现有真红复核，以及轻小说候选质量与访问边界 |
 | [0.5.3 使用指南](docs/releases/v0.5.3-usage.md) | 插图 EPUB、分卷内读、官方免费游戏与双端验收范围 |

@@ -2,9 +2,9 @@
 
 A library for anime, manga, light novels and visual novels on Windows and Android. Discover works, compare sources, manage downloads and read your offline collection in one place.
 
-**[Windows x64 · 0.5.4](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.4)** · **[Android · 0.5.3](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.3)** · [中文](README.md)
+**[Windows x64 · 0.5.5](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.5)** · **[Android · 0.5.3](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.3)** · [中文](README.md)
 
-**Windows 0.5.4 improves title matching, shelf updates, download organization, and reading continuity.** The reader restores a novel to the saved paragraph and checks the downloaded source and edition before advancing to the next volume. [Windows 0.5.4 user guide (Chinese)](docs/releases/v0.5.4-usage.md)
+**Windows 0.5.5 adds a local bookshelf, an edition and missing-volume view, offline text search, bookmarks and annotations, update summaries, and profile backup.** The reader verifies file contents before restoring a reading position, so a replacement file gets its own progress. [Windows 0.5.5 user guide (Chinese)](docs/releases/v0.5.5-usage.md)
 
 **Android 0.5.3 supports illustrated light-novel EPUB files and author-published freeware.** The built-in EPUB reader displays the text, illustrations, and table of contents. [Android 0.5.3 user guide (Chinese)](docs/releases/v0.5.3-usage.md)
 
@@ -37,7 +37,7 @@ Real final v0.5.0 APK captures from an independent **Android API 35 emulator**, 
 
 ## Start on Windows
 
-Download the **Windows x64 portable ZIP**, extract it completely to a writable folder, and run `START-PORTABLE.cmd`. The adjacent EXE uses the same `Data` folder when the `ACGN-HUB-PORTABLE` marker is present. To upgrade, close the old app, back up `Data`, and copy the entire folder into the new portable directory. [Windows 0.5.4 download](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.4)
+Download the **Windows x64 portable ZIP**, extract it completely to a writable folder, and run `START-PORTABLE.cmd`. The adjacent EXE uses the same `Data` folder when the `ACGN-HUB-PORTABLE` marker is present. To upgrade, close the old app, back up `Data`, and copy the entire folder into the new portable directory. [Windows 0.5.5 download](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.5)
 
 Microsoft Edge WebView2 Runtime is required. Normal use does not require Node.js, Rust or a separate aria2 installation. An NSIS installer is also provided. Windows builds target x64.
 
@@ -131,7 +131,7 @@ The script prints the paths to the APK, `native-debug-symbols.zip` and `compact-
 
 ## Verification and credits
 
-The main-branch source for Windows 0.5.4 passed **1,204 frontend tests, 249 Chromium tests, and 205 native Windows tests** (4 ignored). A separate portable profile covered the resource-table upgrade, same-name volume storage, source and edition isolation, and TXT position restoration. [Main-branch verification (Chinese)](VERIFICATION.md#2026-12-02-主分支源码)
+Development verification for Windows 0.5.5 passed **1,230 frontend tests, 259 Chromium tests, and 209 native Windows tests** (4 ignored). A separate portable profile covered replaced-file reading positions, annotations, offline search navigation, and cancellation during large-file verification. [Verification record (Chinese)](VERIFICATION.md#2026-12-03-书架阅读与资料管理开发版)
 
 An Android API 35 x86_64 emulator covered data preservation on upgrade, illustrated EPUB reading, and downloads for Android 0.5.3. [Android 0.5.3 verification scope (Chinese)](docs/releases/v0.5.3-usage.md#验证结果与范围)
 

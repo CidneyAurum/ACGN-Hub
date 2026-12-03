@@ -1,25 +1,30 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import type { LocalFileFingerprint, LocalViewerSession, LocalViewerTarget } from "@/domain/local-viewer";
+import { isLocalFileHash, type LocalFileFingerprint, type LocalFileMetadata, type LocalViewerSession, type LocalViewerTarget } from "@/domain/local-viewer";
 import type { EpubDocument } from "@/domain/novel-reader";
 import { isTauriRuntime } from "@/shared/runtime";
 
 const SESSION_ID = /^[A-Fa-f0-9]{32}$/;
 
-export type { LocalFileFingerprint } from "@/domain/local-viewer";
+type MediaCheckTarget = Pick<LocalViewerTarget, "path" | "allowedRoot">;
 
-/** Read media metadata without decoding a book or starting a reader session. */
+/** Only the reader requests a content hash. Download existence checks stay metadata-only. */
+export function checkLocalMediaFiles(targets: readonly MediaCheckTarget[]): Promise<Array<LocalFileMetadata | null> | undefined>;
+export function checkLocalMediaFiles(targets: readonly MediaCheckTarget[], includeContent: true): Promise<Array<LocalFileFingerprint | null> | undefined>;
 export async function checkLocalMediaFiles(
-  targets: readonly Pick<LocalViewerTarget, "path" | "allowedRoot">[],
-): Promise<Array<LocalFileFingerprint | null> | undefined> {
+  targets: readonly MediaCheckTarget[], includeContent = false,
+): Promise<Array<LocalFileMetadata | null> | undefined> {
   if (!isTauriRuntime()) return;
   try {
-    const entries: Array<LocalFileFingerprint | null> = [];
+    const entries: Array<LocalFileMetadata | null> = [];
     for (let index = 0; index < targets.length; index += 40) {
       const chunk = targets.slice(index, index + 40).map(({ path, allowedRoot }) => ({ path, allowedRoot }));
-      const result = await invoke<Array<LocalFileFingerprint | null>>("check_local_media_files", { targets: chunk });
+      const result = await invoke<Array<LocalFileMetadata & Partial<LocalFileFingerprint> | null>>("check_local_media_files", {
+        targets: chunk, ...(includeContent ? { includeContent } : {}),
+      });
       if (!Array.isArray(result) || result.length !== chunk.length || result.some((item) =>
         item !== null && (!item || !Number.isSafeInteger(item.sizeBytes) || item.sizeBytes <= 0 ||
-          typeof item.modifiedAt !== "string" || !item.modifiedAt || item.modifiedAt.length > 128))) return;
+          typeof item.modifiedAt !== "string" || !item.modifiedAt || item.modifiedAt.length > 128 ||
+          includeContent && !isLocalFileHash(item.contentSha256)))) return;
       entries.push(...result);
     }
     return entries;
@@ -69,28 +74,63 @@ function parseSession(value: unknown, expected: LocalViewerTarget["kind"]): Loca
   const epub = item.kind === "text" ? parseEpub(item.epub) : undefined;
   if (!sessionId(item.sessionId) || item.kind !== expected || typeof item.title !== "string" || !item.title.trim()
     || typeof item.sizeBytes !== "number" || !Number.isSafeInteger(item.sizeBytes) || item.sizeBytes < 0
-    || typeof item.modifiedAt !== "string" || !item.modifiedAt || item.modifiedAt.length > 128
+    || typeof item.modifiedAt !== "string" || !item.modifiedAt || item.modifiedAt.length > 128 || !isLocalFileHash(item.contentSha256)
     || (item.kind === "comic" && (typeof item.pageCount !== "number" || !Number.isSafeInteger(item.pageCount) || item.pageCount < 1))
     || (item.kind === "text" && typeof item.text !== "string" && !epub)) {
     throw new Error("本地观看服务返回了无效的文件信息，请重试。");
   }
   return {
     sessionId: item.sessionId, kind: expected, title: item.title,
-    sizeBytes: item.sizeBytes, modifiedAt: item.modifiedAt,
+    sizeBytes: item.sizeBytes, modifiedAt: item.modifiedAt, contentSha256: item.contentSha256,
     ...(item.kind === "comic" ? { pageCount: item.pageCount as number } : {}),
     ...(item.kind === "text" && typeof item.text === "string" ? { text: item.text } : {}),
     ...(epub ? { epub } : {}),
   };
 }
 
-export async function prepareLocalViewer(target: LocalViewerTarget): Promise<LocalViewerSession> {
+export interface ViewerVerificationProgress { bytesRead: number; totalBytes: number }
+interface ViewerPreparationOptions {
+  signal?: AbortSignal;
+  onVerification?: (progress: ViewerVerificationProgress) => void;
+}
+
+export async function prepareLocalViewer(target: LocalViewerTarget, options?: ViewerPreparationOptions): Promise<LocalViewerSession> {
   if (!isTauriRuntime()) throw new Error("应用内观看本地下载需要使用桌面版。");
-  const raw = await invoke<unknown>("prepare_local_viewer", { path: target.path, allowedRoot: target.allowedRoot });
-  try { return parseSession(raw, target.kind); }
+  const signal = options?.signal;
+  const cancelled = () => new DOMException("已取消本地文件校验", "AbortError");
+  if (signal?.aborted) throw cancelled();
+  const ipc = window.__TAURI_INTERNALS__ as { invoke?: unknown } | undefined;
+  const tracked = options && typeof ipc?.invoke === "function";
+  const requestId = tracked ? await invoke<string>("begin_local_viewer_preparation") : undefined;
+  if (tracked && !sessionId(requestId)) throw new Error("无法开始本地文件校验");
+  const stopNative = () => { if (requestId) void invoke("cancel_local_viewer_preparation", { requestId }).catch(() => undefined); };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let finished = false;
+  const pollProgress = async () => {
+    try {
+      const update = await invoke<ViewerVerificationProgress | null>("get_local_viewer_preparation_progress", { requestId });
+      if (!finished && !signal?.aborted && update && Number.isSafeInteger(update.totalBytes) && update.totalBytes > 0 &&
+          Number.isSafeInteger(update.bytesRead) && update.bytesRead >= 0 && update.bytesRead <= update.totalBytes) options?.onVerification?.(update);
+    } catch { /* Progress is optional during normal reading. */ }
+    finally { if (!finished && !signal?.aborted) timer = setTimeout(pollProgress, 220); }
+  };
+  signal?.addEventListener("abort", stopNative, { once: true });
+  let raw: unknown;
+  try {
+    if (signal?.aborted) { stopNative(); throw cancelled(); }
+    if (requestId && options?.onVerification) timer = setTimeout(pollProgress, 220);
+    raw = await invoke<unknown>("prepare_local_viewer", { path: target.path, allowedRoot: target.allowedRoot, ...(requestId ? { requestId } : {}) });
+    if (signal?.aborted) throw cancelled();
+    return parseSession(raw, target.kind);
+  }
   catch (cause) {
     const id = raw && typeof raw === "object" ? (raw as Record<string, unknown>).sessionId : undefined;
     if (sessionId(id)) await closeLocalViewer(id).catch(() => undefined);
-    throw cause;
+    throw signal?.aborted ? cancelled() : cause;
+  } finally {
+    finished = true;
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener("abort", stopNative);
   }
 }
 

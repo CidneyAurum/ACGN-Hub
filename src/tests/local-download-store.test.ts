@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
-import type { LocalFileFingerprint } from "@/domain/local-viewer";
+import { localViewerProgressKey, type LocalFileMetadata } from "@/domain/local-viewer";
+import { bookDraft, bookProbeTarget, matchBookRepairs } from "@/domain/local-book-library";
+import { rememberRecentReading, RECENT_READING_KEY } from "@/domain/recent-reading";
+import { planPortableStorageRelocation } from "@/shared/portable-profile";
 import { useLocalDownloadStore } from "@/stores/local-download";
 
 const { invokeMock, checkFilesMock } = vi.hoisted(() => ({ invokeMock: vi.fn(), checkFilesMock: vi.fn() }));
@@ -9,15 +12,22 @@ vi.mock("@/infrastructure/media/local-viewer-service", () => ({ checkLocalMediaF
 
 function memoryStorage() {
   const values = new Map<string, string>();
-  return { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); } };
+  return {
+    get length() { return values.size; }, key: (index: number) => [...values.keys()][index] ?? null,
+    getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); },
+    removeItem: (key: string) => { values.delete(key); },
+  };
 }
 
 const input = { kind: "manga" as const, title: "测试漫画", sourceName: "测试来源", directory: "C:\\Books", outputPath: "C:\\Books\\chapter.cbz" };
 const fingerprint = { sizeBytes: 125, modifiedAt: "1796112000000000000" };
+const readerFingerprint = { ...fingerprint, contentSha256: "ab".repeat(32) };
+const importedPath = "E:\\藏书\\海岸 - 第 2 卷.txt";
+const originalBook = { ...bookProbeTarget(importedPath)!, fingerprint: readerFingerprint };
 
 function delayFingerprint() {
-  let resolve!: (result: LocalFileFingerprint[]) => void;
-  const pending = new Promise<LocalFileFingerprint[]>((done) => { resolve = done; });
+  let resolve!: (result: LocalFileMetadata[]) => void;
+  const pending = new Promise<LocalFileMetadata[]>((done) => { resolve = done; });
   checkFilesMock.mockReturnValueOnce(pending);
   return async () => { resolve([fingerprint]); await pending; };
 }
@@ -31,6 +41,96 @@ describe("local download ownership and cancellation", () => {
     checkFilesMock.mockReset().mockResolvedValue(undefined);
   });
   afterEach(() => vi.unstubAllGlobals());
+
+  it("registers an imported book with reviewed edition and volume but never grants file deletion", async () => {
+    const store = useLocalDownloadStore();
+    const draft = { ...bookDraft(originalBook), edition: "重译", mediaId: "bangumi:7" };
+    expect(draft).toMatchObject({ title: "海岸", unitNumber: 2 });
+    checkFilesMock.mockResolvedValueOnce([readerFingerprint]);
+    const [id] = await store.importBooks([draft]);
+    expect(checkFilesMock).toHaveBeenCalledExactlyOnceWith([draft], true);
+    expect(store.tasks[0]).toMatchObject({
+      id, stage: "completed", title: "海岸 · 第 2 卷", libraryReference: "imported",
+      reading: { mediaId: "bangumi:7", seriesTitle: "海岸", unitNumber: 2, bookEdition: expect.any(String) },
+    });
+    expect(store.tasks[0].cleanupPaths).toBeUndefined();
+    const restored = useLocalDownloadStore(createPinia());
+    restored.initialize();
+    expect(restored.ownedOutputPath(id)).toBe(originalBook.path);
+    await restored.remove(restored.tasks[0], true);
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses changed or duplicate bytes at a new path without partially accepting a batch", async () => {
+    const store = useLocalDownloadStore();
+    const draft = bookDraft(originalBook);
+    const duplicate = bookDraft({ ...bookProbeTarget("D:\\其它书架\\另一个名称.txt")!, fingerprint: readerFingerprint });
+    checkFilesMock.mockResolvedValueOnce([readerFingerprint, { ...readerFingerprint, contentSha256: "cd".repeat(32) }]);
+    await expect(store.importBooks([draft, duplicate])).rejects.toThrow("变更");
+    expect(store.tasks).toEqual([]);
+    checkFilesMock.mockResolvedValueOnce([readerFingerprint, readerFingerprint]);
+    await expect(store.importBooks([draft, duplicate])).rejects.toThrow("重复");
+    expect(store.tasks).toEqual([]);
+  });
+
+  it("relinks only after rechecking both paths and keeps the local task and its exact paragraph", async () => {
+    const store = useLocalDownloadStore();
+    checkFilesMock.mockResolvedValueOnce([readerFingerprint]);
+    const [id] = await store.importBooks([bookDraft(originalBook)]);
+    const owner = { collection: "local", id } as const;
+    const old = { ...readerFingerprint, kind: "text" as const };
+    const position = JSON.stringify({ position: 0.6, anchor: { block: 61, offset: 0.25 } });
+    const key = localViewerProgressKey(originalBook.path, old, owner);
+    localStorage.setItem(key, position);
+    rememberRecentReading(localStorage, { ...owner, ...old, path: originalBook.path, readAt: 12345, chapter: "第二章" });
+
+    const destination = { ...bookProbeTarget("F:\\搬迁\\重新命名.txt")!, fingerprint: { ...readerFingerprint, modifiedAt: "1856112000000000000" } };
+    const proposal = { taskId: id, title: "海岸", path: originalBook.path, before: readerFingerprint, destination };
+    const relocatedKey = localViewerProgressKey(destination.path, { ...old, ...destination.fingerprint }, owner);
+    checkFilesMock.mockResolvedValueOnce([fingerprint]).mockResolvedValueOnce([destination.fingerprint]);
+    await expect(store.relinkBooks([proposal])).rejects.toThrow("重新出现");
+    checkFilesMock.mockResolvedValueOnce([null]).mockResolvedValueOnce([{ ...destination.fingerprint, contentSha256: "cd".repeat(32) }]);
+    await expect(store.relinkBooks([proposal])).rejects.toThrow("内容变化");
+    expect(store.ownedOutputPath(id)).toBe(originalBook.path);
+    expect(localStorage.getItem(relocatedKey)).toBeNull();
+
+    checkFilesMock.mockResolvedValueOnce([null]).mockResolvedValueOnce([destination.fingerprint]);
+    await store.relinkBooks([proposal]);
+    expect(store.ownedOutputPath(id)).toBe(destination.path);
+    expect(localStorage.getItem(relocatedKey)).toBe(position);
+    expect(localStorage.getItem(key)).toBe(position);
+    expect(JSON.parse(localStorage.getItem(RECENT_READING_KEY)!)[0]).toMatchObject({ ...owner, path: destination.path, chapter: "第二章" });
+  });
+
+  it("finds no automatic relink when identical files or old claims make the match ambiguous", () => {
+    const request = { taskId: "original", title: "海岸", path: originalBook.path, before: readerFingerprint };
+    const first = { ...bookProbeTarget("F:\\目录\\第一份.txt")!, fingerprint: readerFingerprint };
+    const second = { ...bookProbeTarget("F:\\目录\\第二份.txt")!, fingerprint: readerFingerprint };
+    expect(matchBookRepairs([request], [first])).toEqual([{ ...request, destination: first }]);
+    expect(matchBookRepairs([request], [first, second])).toEqual([]);
+    expect(matchBookRepairs([request, { ...request, taskId: "another-claim" }], [first])).toEqual([]);
+  });
+
+  it("keeps imported references readable after portable profile relocation and leaves external paths alone", async () => {
+    const store = useLocalDownloadStore();
+    const oldRoot = "E:\\便携\\Data";
+    const newRoot = "G:\\新位置\\Data";
+    const inside = bookDraft({ ...bookProbeTarget(oldRoot + "\\Files\\Library\\山丘.epub")!, fingerprint: {
+      ...readerFingerprint, contentSha256: "cd".repeat(32),
+    } });
+    const external = bookDraft(originalBook);
+    checkFilesMock.mockResolvedValueOnce([inside.fingerprint, external.fingerprint]);
+    const [insideId, externalId] = await store.importBooks([inside, external]);
+    for (const change of planPortableStorageRelocation(localStorage, oldRoot, newRoot)) localStorage.setItem(change.key, change.next);
+
+    const restored = useLocalDownloadStore(createPinia());
+    restored.initialize();
+    expect(restored.ownedOutputPath(insideId)).toBe(newRoot + "\\Files\\Library\\山丘.epub");
+    expect(restored.ownedOutputPath(externalId)).toBe(external.path);
+    expect(restored.tasks.find(({ id }) => id === insideId)).toMatchObject({
+      libraryReference: "imported", contentFingerprint: inside.fingerprint,
+    });
+  });
 
   it("persists series identity with generated chapters and restores it without altering older history", async () => {
     const store = useLocalDownloadStore();

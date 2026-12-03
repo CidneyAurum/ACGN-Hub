@@ -3,7 +3,8 @@ import { nextTick, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { isAndroidRuntime, isTauriRuntime } from "@/shared/runtime";
 
-interface BackupResult { added: number; kept: number; unavailable?: number; ambiguous?: number; missingCatalogues?: number; legacySourceNames?: number }
+interface BackupResult { added: number; kept: number; unavailable?: number; ambiguous?: number; missingCatalogues?: number; legacySourceNames?: number;
+  sections?: Array<{ name: string; summary: Omit<BackupResult, "sections"> }> }
 interface ExportResult { text: string; count: number; omitted: number }
 const props = defineProps<{
   name: string;
@@ -24,6 +25,7 @@ const pending = ref<BackupResult & { text: string }>();
 const importing = ref(false);
 const exporting = ref(false);
 const status = ref("");
+const restored = ref<BackupResult>();
 const error = ref("");
 let selection = 0;
 
@@ -68,11 +70,13 @@ async function exportFile(): Promise<void> {
 
 function describeOmitted(count: number): string {
   if (!count) return "";
+  if (props.maxBytes > 2 * 1024 * 1024) return `已略过 ${count} 条当前无法迁移的记录。`;
   return props.mergeExisting ? `已略过 ${count} 条缺少有效绑定或无法迁移的记录。` : `${count} 个来源条目的 ID 无法安全迁移。`;
 }
 
 function clearPreview(): number {
   pending.value = undefined;
+  restored.value = undefined;
   error.value = "";
   status.value = "";
   return ++selection;
@@ -94,7 +98,7 @@ async function selectFile(event: Event): Promise<void> {
   if (!file) return;
   const current = clearPreview();
   try {
-    if (file.size > props.maxBytes) throw new Error(`${props.name}备份超过 2 MB`);
+    if (file.size > props.maxBytes) throw new Error(`${props.name}备份超过 ${Math.round(props.maxBytes / (1024 * 1024))} MB`);
     const text = await file.text();
     if (selection === current) await preview(text, current);
   } catch (cause) {
@@ -122,6 +126,12 @@ function describeResult(action: string, result: BackupResult): string {
     (legacySourceNames ? `跳过 ${legacySourceNames} 个旧备份中的来源作品名称，旧记录缺少目录身份。` : "");
 }
 
+function describeSection(section: Omit<BackupResult, "sections">): string {
+  const unavailable = (section.unavailable ?? 0) + (section.missingCatalogues ?? 0) + (section.legacySourceNames ?? 0);
+  return `新增或合并 ${section.added} · 保留本机 ${section.kept}` +
+    (unavailable ? ` · 缺少对应数据 ${unavailable}` : "") + (section.ambiguous ? ` · 冲突需核对 ${section.ambiguous}` : "");
+}
+
 async function importFile(): Promise<void> {
   if (!pending.value?.added || importing.value) return;
   error.value = "";
@@ -129,6 +139,7 @@ async function importFile(): Promise<void> {
   try {
     const result = await props.importBackup(pending.value.text);
     pending.value = undefined;
+    restored.value = result;
     status.value = describeResult(props.mergeExisting ? "已恢复或合并" : "已导入", result);
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : `无法导入${props.name}`;
@@ -161,6 +172,11 @@ async function importFile(): Promise<void> {
       <button class="primary-button" type="button" :disabled="!pending.added || importing" @click="importFile">导入{{ name }}</button>
     </div>
     <p v-if="status" class="success-message" role="status">{{ status }}</p>
+    <dl v-if="(pending || restored)?.sections?.length" class="backup-sections">
+      <template v-for="section in (pending || restored)?.sections" :key="section.name">
+        <dt>{{ section.name }}</dt><dd>{{ describeSection(section.summary) }}</dd>
+      </template>
+    </dl>
     <p v-if="error" class="error-message" role="alert">{{ error }}</p>
   </details>
 </template>
@@ -173,4 +189,6 @@ summary { cursor: pointer; color: var(--ink-soft, #675383); }
 .backup-field { margin: .6rem 0; }
 .backup-field textarea { font: inherit; width: 100%; resize: vertical; }
 .backup-preview { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+.backup-sections { display:grid; grid-template-columns:max-content minmax(0, 1fr); gap:.35rem .8rem; }
+.backup-sections dd { margin:0; overflow-wrap:anywhere; }
 </style>

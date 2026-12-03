@@ -1,16 +1,18 @@
 import { describe, expect, it } from "vitest";
 import type { DownloadTask } from "@/domain/download";
 import type { LocalDownloadTask } from "@/domain/local-download";
-import { localViewerProgressKey, writeLocalViewerProgress } from "@/domain/local-viewer";
+import { LEGACY_VIEWER_PROGRESS_PREFIX, localViewerProgressKey, writeLocalViewerProgress } from "@/domain/local-viewer";
 import {
-  carryRenamedReadingProgress, collectRecentReading, readerProgressKey, RECENT_READING_KEY, rememberRecentReading, replayOrganizedReadingProgress, verifiedRecentReading,
+  carryRenamedReadingProgress, collectRecentReading, LEGACY_RECENT_READING_KEY, RECENT_READING_KEY, rememberRecentReading, replayOrganizedReadingProgress, verifiedRecentReading,
   type RecentReadingRecord, type RecentReadingStorage,
 } from "@/domain/recent-reading";
 
 const directory = "D:\\Books";
 const comicPath = directory + "\\纸城 - 第1话.cbz";
 const bookPath = directory + "\\远行 - 第2卷.epub";
-const fileIdentity = { sizeBytes: 1200, modifiedAt: "1793400000000000000" };
+const fileIdentity = { sizeBytes: 1200, modifiedAt: "1793400000000000000", contentSha256: "a".repeat(64) };
+const comicOwner = { collection: "local", id: "comic" } as const;
+const bookOwner = { collection: "engine", id: "books" } as const;
 const localTask: LocalDownloadTask = {
   id: "comic", kind: "manga", title: "纸城", sourceName: "固定来源", stage: "completed", directory, outputPath: comicPath,
   completedUnits: 10, totalUnits: 10, createdAt: "2026-10-31", updatedAt: "2026-10-31",
@@ -34,19 +36,19 @@ function memory(): RecentReadingStorage {
 
 function setup() {
   const storage = memory();
-  storage.setItem(localViewerProgressKey(comicPath, { ...fileIdentity, kind: "comic" }), "3");
-  storage.setItem(localViewerProgressKey(bookPath, { ...fileIdentity, kind: "text" }), "0.27");
+  storage.setItem(localViewerProgressKey(comicPath, { ...fileIdentity, kind: "comic" }, comicOwner), "3");
+  storage.setItem(localViewerProgressKey(bookPath, { ...fileIdentity, kind: "text" }, bookOwner), "0.27");
   const input = {
     storage, localTasks: [localTask], engineTasks: [engineTask],
     ownedLocalOutput: () => comicPath, configuredRoots: [],
   };
-  const book: RecentReadingRecord = { ...fileIdentity, path: bookPath, id: "books", collection: "engine", kind: "text", readAt: 1000, chapter: "第六章" };
+  const book: RecentReadingRecord = { ...fileIdentity, ...bookOwner, path: bookPath, kind: "text", readAt: 1000, chapter: "第六章" };
   rememberRecentReading(storage, book);
   return { storage, input, book };
 }
 
 describe("continue reading on home", () => {
-  it("prioritizes timestamped reads and includes pre-existing progress on available files", () => {
+  it("prioritizes timestamped reads and includes verified owner progress without a bookmark", () => {
     const { input } = setup();
     const candidates = collectRecentReading(input);
     expect(candidates.map(({ path }) => path)).toEqual([bookPath, comicPath]);
@@ -78,20 +80,21 @@ describe("continue reading on home", () => {
     const candidates = collectRecentReading(input);
     expect(verifiedRecentReading(candidates, [null, { ...fileIdentity, modifiedAt: "new" }])).toEqual([]);
     expect(collectRecentReading({ ...input, ownedLocalOutput: () => undefined }).map(({ path }) => path)).toEqual([bookPath]);
-    expect(storage.getItem(localViewerProgressKey(comicPath, { ...fileIdentity, kind: "comic" }))).toBe("3");
+    expect(storage.getItem(localViewerProgressKey(comicPath, { ...fileIdentity, kind: "comic" }, comicOwner))).toBe("3");
   });
 
-  it("hides a legacy path shared by indistinguishable tasks", () => {
+  it("does not assign another task's reading position through a path alias", () => {
     const { input } = setup();
     expect(collectRecentReading({
       ...input, engineTasks: [engineTask, { ...engineTask, id: "other", files: [comicPath.toLowerCase()] }],
-    }).map(({ path }) => path)).toEqual([bookPath]);
+    }).map(({ path }) => path)).toEqual([bookPath, comicPath]);
   });
 
-  it("restores each same-path file's chapter and sorts by the currently verified version", () => {
+  it("restores the verified chapter after same-size, same-timestamp files trade places", () => {
     const { input, storage, book } = setup();
-    const replacement = { ...book, modifiedAt: "1793400000000000001", readAt: 3000, chapter: "第九章" };
-    storage.setItem(localViewerProgressKey(bookPath, replacement), "0.7");
+    const replacement = { ...book, contentSha256: "b".repeat(64), readAt: 3000, chapter: "第九章" };
+    expect(verifiedRecentReading(collectRecentReading(input), [replacement, fileIdentity])).toMatchObject([{ path: comicPath, position: 3 }]);
+    storage.setItem(localViewerProgressKey(bookPath, replacement, bookOwner), "0.7");
     rememberRecentReading(storage, { ...fileIdentity, collection: "local", id: localTask.id, path: comicPath, kind: "comic", readAt: 2000 });
     rememberRecentReading(storage, replacement);
     const candidates = collectRecentReading(input);
@@ -106,33 +109,36 @@ describe("continue reading on home", () => {
     ]);
   });
 
-  it("only falls back for an exact version with no known owner and one current claim", () => {
-    const { input, storage, book } = setup();
-    const legacy = { ...book, modifiedAt: "1793400000000000002" };
-    storage.setItem(localViewerProgressKey(bookPath, legacy), "0.45");
-    const other = { ...engineTask, id: "other" };
-    const candidates = collectRecentReading({ ...input, localTasks: [], engineTasks: [other] });
-    expect(verifiedRecentReading(candidates, [fileIdentity])).toEqual([]);
-    const recovered = verifiedRecentReading(candidates, [legacy]);
-    expect(recovered).toMatchObject([{ id: "other", position: 0.45 }]);
-    expect(recovered[0]).not.toHaveProperty("chapter");
-    expect(collectRecentReading({ ...input, localTasks: [], engineTasks: [other, { ...other, id: "another" }] })).toEqual([]);
+  it("retains v1 positions and bookmarks without promoting them even when metadata and owner agree", () => {
+    const { input, book } = setup();
+    const storage = memory();
+    const identity = [bookPath, "text", fileIdentity.sizeBytes, fileIdentity.modifiedAt];
+    const unownedKey = LEGACY_VIEWER_PROGRESS_PREFIX + JSON.stringify(identity);
+    const ownedKey = LEGACY_VIEWER_PROGRESS_PREFIX + JSON.stringify([...identity, bookOwner.collection, bookOwner.id]);
+    const { contentSha256: _hash, ...legacy } = book;
+    const rawBookmark = JSON.stringify([legacy]);
+    storage.setItem(unownedKey, "0.45");
+    storage.setItem(ownedKey, "0.63");
+    storage.setItem(LEGACY_RECENT_READING_KEY, rawBookmark);
+    expect(collectRecentReading({ ...input, storage, localTasks: [] })).toEqual([]);
+    expect(storage.getItem(localViewerProgressKey(bookPath, book, bookOwner))).toBeNull();
+    expect(storage.getItem(unownedKey)).toBe("0.45");
+    expect(storage.getItem(ownedKey)).toBe("0.63");
+    expect(storage.getItem(LEGACY_RECENT_READING_KEY)).toBe(rawBookmark);
   });
 
   it("keeps a replacement task's position independent from a known owner at the same path and timestamp", () => {
     const { input, storage, book } = setup();
     const replacement = { ...book, id: "replacement", readAt: 2000, chapter: "第三章" };
     const task = { ...engineTask, id: replacement.id };
-    const oldKey = localViewerProgressKey(bookPath, book);
-    const newKey = readerProgressKey(storage, replacement);
+    const oldKey = localViewerProgressKey(bookPath, book, bookOwner);
+    const newKey = localViewerProgressKey(bookPath, replacement, replacement);
     expect(newKey).not.toBe(oldKey);
     expect(storage.getItem(newKey)).toBeNull();
     expect(collectRecentReading({ ...input, localTasks: [], engineTasks: [task] })).toEqual([]);
 
     expect(writeLocalViewerProgress(storage, newKey, 0.4, { block: 12, offset: 0.5 })).toBe(true);
     rememberRecentReading(storage, replacement);
-    expect(readerProgressKey(storage, replacement)).toBe(newKey);
-    expect(readerProgressKey(storage, book)).toBe(oldKey);
     expect(storage.getItem(oldKey)).toBe("0.27");
     for (const [engine, position, chapter] of [[task, 0.4, "第三章"], [engineTask, 0.27, "第六章"]] as const) {
       const candidates = collectRecentReading({ ...input, localTasks: [], engineTasks: [engine] });
@@ -145,8 +151,8 @@ describe("continue reading on home", () => {
 describe("reading progress after a completed download rename", () => {
   const renamedPath = directory + "\\远行（收藏名）.EPUB";
   const renamedIdentity = { ...fileIdentity, modifiedAt: "1793400001000000000" };
-  const originalKey = localViewerProgressKey(bookPath, { ...fileIdentity, kind: "text" });
-  const renamedKey = localViewerProgressKey(renamedPath, { ...renamedIdentity, kind: "text" });
+  const originalKey = localViewerProgressKey(bookPath, { ...fileIdentity, kind: "text" }, bookOwner);
+  const renamedKey = localViewerProgressKey(renamedPath, { ...renamedIdentity, kind: "text" }, bookOwner);
   const rename = { before: fileIdentity, after: renamedIdentity };
 
   it("copies the exact position and matching bookmark while preserving ownership, chapter and time", () => {
@@ -162,7 +168,7 @@ describe("reading progress after a completed download rename", () => {
     expect(storage.getItem(originalKey)).toBe("0.27");
     expect(storage.getItem(renamedKey)).toBe("0.27");
     expect(JSON.parse(storage.getItem(RECENT_READING_KEY)!)).toEqual([
-      otherPosition, { ...book, ...renamedIdentity, path: renamedPath }, book, staleFile, differentCollection, differentKind, differentPath,
+      otherPosition, { ...book, ...renamedIdentity, path: renamedPath }, book, differentCollection, differentKind, differentPath, staleFile,
     ]);
     const candidates = collectRecentReading({ ...input, engineTasks: [{ ...engineTask, finalPath: renamedPath }] });
     expect(verifiedRecentReading(candidates, [renamedIdentity, fileIdentity])[0]).toMatchObject({
@@ -182,12 +188,12 @@ describe("reading progress after a completed download rename", () => {
     expect(storage.getItem(RECENT_READING_KEY)).toBe(records);
   });
 
-  it("copies a valid older position without a bookmark or fresh read time", () => {
+  it("copies a verified position without a bookmark or fresh read time", () => {
     const storage = memory();
     const destination = directory + "\\纸城 收藏名.cbz";
-    storage.setItem(localViewerProgressKey(comicPath, { ...fileIdentity, kind: "comic" }), "3");
+    storage.setItem(localViewerProgressKey(comicPath, { ...fileIdentity, kind: "comic" }, bookOwner), "3");
     expect(carryRenamedReadingProgress(storage, engineTask.id, comicPath, destination, rename)).toBe(true);
-    expect(storage.getItem(localViewerProgressKey(destination, { ...renamedIdentity, kind: "comic" }))).toBe("3");
+    expect(storage.getItem(localViewerProgressKey(destination, { ...renamedIdentity, kind: "comic" }, bookOwner))).toBe("3");
     expect(storage.getItem(RECENT_READING_KEY)).toBeNull();
   });
 
@@ -202,19 +208,20 @@ describe("reading progress after a completed download rename", () => {
     const { storage, book } = setup();
     const scoped = { ...book, id: "replacement", readAt: 2000 };
     const anotherOwner = { ...book, ...renamedIdentity, path: renamedPath, id: "other-at-destination", readAt: 3000 };
-    const sourceKey = readerProgressKey(storage, scoped);
+    const sourceKey = localViewerProgressKey(bookPath, scoped, scoped);
     const anchor = { block: 23, offset: 0.5 };
     expect(writeLocalViewerProgress(storage, sourceKey, 0.53, anchor)).toBe(true);
     rememberRecentReading(storage, scoped);
-    storage.setItem(renamedKey, "0.8");
+    const otherTargetKey = localViewerProgressKey(renamedPath, anotherOwner, anotherOwner);
+    storage.setItem(otherTargetKey, "0.8");
     rememberRecentReading(storage, anotherOwner);
 
     const move = operation === "rename" ? carryRenamedReadingProgress : replayOrganizedReadingProgress;
     expect(move(storage, scoped.id, bookPath, renamedPath, rename)).toBe(operation === "rename" ? true : "handled");
-    const targetKey = readerProgressKey(storage, { ...scoped, ...renamedIdentity, path: renamedPath });
-    expect(targetKey).not.toBe(renamedKey);
+    const targetKey = localViewerProgressKey(renamedPath, { ...scoped, ...renamedIdentity }, scoped);
+    expect(targetKey).not.toBe(otherTargetKey);
     expect(JSON.parse(storage.getItem(targetKey)!)).toEqual({ position: 0.53, anchor });
-    expect(storage.getItem(renamedKey)).toBe("0.8");
+    expect(storage.getItem(otherTargetKey)).toBe("0.8");
     expect(storage.getItem(originalKey)).toBe("0.27");
     expect(storage.getItem(sourceKey)).toBe(storage.getItem(targetKey));
   });
@@ -225,8 +232,8 @@ describe("reading progress after a completed download rename", () => {
     const falseClaims = [
       { ...rename, before: { ...fileIdentity, modifiedAt: "1793410000000000000" } },
       { ...rename, after: { ...renamedIdentity, sizeBytes: 1201 } },
-      { ...rename, after: { ...renamedIdentity, modifiedAt: "0" } },
-      { ...rename, after: { ...renamedIdentity, modifiedAt: "not a native timestamp" } },
+      { ...rename, after: { ...renamedIdentity, contentSha256: "not a hash" } },
+      { ...rename, after: { ...renamedIdentity, contentSha256: "b".repeat(64) } },
     ];
     for (const claimed of falseClaims) {
       expect(carryRenamedReadingProgress(storage, engineTask.id, bookPath, renamedPath, claimed)).toBe(false);
@@ -254,8 +261,8 @@ describe("reading progress after a completed download rename", () => {
 describe("replaying a durable organized reading receipt", () => {
   const movedPath = "D:\\Library\\远行 - 第2卷.epub";
   const after = { ...fileIdentity, modifiedAt: "1793400001000000000" };
-  const oldKey = localViewerProgressKey(bookPath, { ...fileIdentity, kind: "text" });
-  const movedKey = localViewerProgressKey(movedPath, { ...after, kind: "text" });
+  const oldKey = localViewerProgressKey(bookPath, { ...fileIdentity, kind: "text" }, bookOwner);
+  const movedKey = localViewerProgressKey(movedPath, { ...after, kind: "text" }, bookOwner);
   const replay = (storage: Pick<RecentReadingStorage, "getItem" | "setItem">) =>
     replayOrganizedReadingProgress(storage, engineTask.id, bookPath, movedPath, { before: fileIdentity, after });
 

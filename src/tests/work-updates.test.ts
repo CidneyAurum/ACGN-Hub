@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { updateWorkSnapshot, workUpdateFailureMessage, workUpdateKey, workUpdateListing } from "@/domain/work-updates";
 import type { ConfirmedSourceWork } from "@/domain/confirmed-source-work";
 import type { ResourceItem } from "@/domain/resource";
+import { createWorkUpdateDigest, nextDigestCheck } from "@/domain/work-update-digest";
 
 const binding: ConfirmedSourceWork = {
   mediaId: "bangumi:1",
@@ -15,6 +16,17 @@ const first = { id: "volume-1", title: "第一卷" };
 const second = { id: "volume-2", title: "第二卷" };
 
 describe("work updates", () => {
+  it("schedules opt-in checks and includes just the counts and titles reported by this run", () => {
+    const hour = 60 * 60 * 1000;
+    expect(nextDigestCheck(0, hour, hour)).toBeUndefined();
+    expect(nextDigestCheck(3, hour, 2 * hour)).toBe(4 * hour);
+    const finding = { mediaId: binding.mediaId, title: binding.title, source: "本地来源" };
+    const digest = createWorkUpdateDigest(4, [{ ...finding, added: 0, failed: true, names: [] },
+      { ...finding, added: 2, failed: false, names: ["第二卷", "第三卷"] }], hour);
+    expect(digest).toMatchObject({ checked: 4, checkedAt: hour, added: 2, failed: 1, findings: [
+      { failed: false, names: ["第二卷", "第三卷"] }, { failed: true },
+    ] });
+  });
   it("retains the source diagnostics returned as native IPC strings", () => {
     expect(workUpdateFailureMessage(" 只允许请求已接入的元数据 API 域名 ")).toBe("只允许请求已接入的元数据 API 域名");
     expect(workUpdateFailureMessage("[NETWORK_DNS] 域名解析失败（example.test）")).toContain("域名解析失败");

@@ -1,5 +1,5 @@
 import type { Media } from "@/domain/media";
-import type { LocalFileFingerprint } from "./local-viewer";
+import type { ReadingMoveFingerprint } from "./local-viewer";
 
 export type OrganizationMediaType = "anime" | "manga" | "novel" | "visual_novel";
 
@@ -30,7 +30,7 @@ export interface OrganizationResult {
   destinationPath: string;
   /** The native operation committed the organized output to SQLite. */
   registered?: boolean;
-  readingFingerprint?: { before: LocalFileFingerprint; after: LocalFileFingerprint };
+  readingFingerprint?: ReadingMoveFingerprint;
   readingHandoffId?: string;
 }
 

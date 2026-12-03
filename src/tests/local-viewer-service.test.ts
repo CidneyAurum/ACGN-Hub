@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  closeLocalViewer, localViewerPageUrl, localViewerVideoUrl, openLocalViewerWithSystem, prepareLocalViewer,
+  checkLocalMediaFiles, closeLocalViewer, localViewerPageUrl, localViewerVideoUrl, openLocalViewerWithSystem, prepareLocalViewer,
 } from "@/infrastructure/media/local-viewer-service";
 
 const { invoke, convertFileSrc } = vi.hoisted(() => ({
@@ -11,7 +11,8 @@ const { invoke, convertFileSrc } = vi.hoisted(() => ({
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke, convertFileSrc }));
 const target = { path: "D:\\Books\\chapter.cbz", allowedRoot: "D:\\Books", kind: "comic" as const, title: "章节" };
-const comic = { sessionId: "0123456789abcdef0123456789abcdef", kind: "comic", title: "章节.cbz", pageCount: 12, sizeBytes: 200, modifiedAt: "1234567890123456789", text: null };
+const comic = { sessionId: "0123456789abcdef0123456789abcdef", kind: "comic", title: "章节.cbz", pageCount: 12, sizeBytes: 200,
+  modifiedAt: "1234567890123456789", contentSha256: "ab".repeat(32), text: null };
 
 describe("native local viewer service", () => {
   beforeEach(() => { vi.stubGlobal("window", { __TAURI_INTERNALS__: {} }); invoke.mockReset(); convertFileSrc.mockClear(); });
@@ -29,13 +30,42 @@ describe("native local viewer service", () => {
   });
 
   it("accepts optional null fields but rejects corrupted or mismatched native results and revokes valid tokens", async () => {
-    for (const patch of [{ kind: "video" }, { pageCount: 0 }, { pageCount: 1.5 }, { sizeBytes: -1 }, { modifiedAt: "" }, { text: null, title: "" }]) {
+    for (const patch of [{ kind: "video" }, { pageCount: 0 }, { pageCount: 1.5 }, { sizeBytes: -1 }, { modifiedAt: "" },
+      { contentSha256: undefined }, { contentSha256: "wrong" }, { text: null, title: "" }]) {
       invoke.mockResolvedValueOnce({ ...comic, ...patch }).mockResolvedValueOnce(undefined);
       await expect(prepareLocalViewer(target)).rejects.toThrow("无效");
       expect(invoke).toHaveBeenLastCalledWith("close_local_viewer", { sessionId: comic.sessionId });
     }
     invoke.mockResolvedValueOnce({ ...comic, kind: "text", pageCount: null, text: "<script>不会执行</script>" });
     await expect(prepareLocalViewer({ ...target, kind: "text", path: "D:\\Books\\volume.txt" })).resolves.toMatchObject({ kind: "text", text: "<script>不会执行</script>" });
+  });
+
+  it("keeps the file-existence check cheap and requires an exact digest for a reading check", async () => {
+    const targets = [{ path: target.path, allowedRoot: target.allowedRoot }];
+    const metadata = { sizeBytes: comic.sizeBytes, modifiedAt: comic.modifiedAt };
+    const exact = { ...metadata, contentSha256: comic.contentSha256 };
+    invoke.mockResolvedValueOnce([metadata]).mockResolvedValueOnce([metadata]).mockResolvedValueOnce([exact]);
+    await expect(checkLocalMediaFiles(targets)).resolves.toEqual([metadata]);
+    expect(invoke).toHaveBeenLastCalledWith("check_local_media_files", { targets });
+    await expect(checkLocalMediaFiles(targets, true)).resolves.toBeUndefined();
+    expect(invoke).toHaveBeenLastCalledWith("check_local_media_files", { targets, includeContent: true });
+    await expect(checkLocalMediaFiles(targets, true)).resolves.toEqual([exact]);
+  });
+
+  it("cancels a tracked opening and revokes a session that finishes after cancellation", async () => {
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: { invoke: vi.fn() } });
+    const controller = new AbortController();
+    const requestId = "cd".repeat(16);
+    let finish!: (result: unknown) => void;
+    invoke.mockResolvedValueOnce(requestId).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const pending = prepareLocalViewer(target, { signal: controller.signal });
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("prepare_local_viewer", { path: target.path, allowedRoot: target.allowedRoot, requestId }));
+    invoke.mockResolvedValue(undefined);
+    controller.abort();
+    finish(comic);
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(invoke).toHaveBeenCalledWith("cancel_local_viewer_preparation", { requestId });
+    expect(invoke).toHaveBeenCalledWith("close_local_viewer", { sessionId: comic.sessionId });
   });
 
   it("rejects protocol traversal and unsafe page indices before generating a URL", async () => {

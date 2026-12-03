@@ -1,11 +1,18 @@
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const TEMP_MARKER: &str = ".acgn-manga-temp";
 const TEMP_MARKER_CONTENT: &[u8] = b"ACGN Hub owned manga temporary directory\n";
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn sha256_reader(reader: impl Read) -> io::Result<(u64, String)> {
+    let mut hasher = Sha256::new();
+    let length = io::copy(&mut BufReader::with_capacity(64 * 1024, reader), &mut hasher)?;
+    Ok((length, format!("{:x}", hasher.finalize())))
+}
 
 pub fn absolute_path(value: &str, label: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(value.trim());

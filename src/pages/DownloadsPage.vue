@@ -37,13 +37,14 @@ function configuredOutputRoots(): string[] {
   return [settings.libraryDirectory, settings.incomingDirectory, settings.downloadDirectory].filter(Boolean);
 }
 const outputChoices = computed(() => Object.fromEntries(store.tasks.map((task) => [task.id, (android ? getCompletedDownloadFiles : getCompletedDownloadOutputs)(task, configuredOutputRoots())])));
+const generatedTasks = computed(() => localStore.tasks.filter((task) => task.libraryReference !== "imported"));
 const completedSeries = computed(() => {
   const groups: ViewerSeries[] = [];
   const seen = new Set<string>();
-  const options = { localTasks: localStore.tasks, engineTasks: store.tasks, resources: readingResources.value,
+  const options = { localTasks: generatedTasks.value, engineTasks: store.tasks, resources: readingResources.value,
     ownedLocalOutput: (id: string) => localStore.ownedOutputPath(id), configuredRoots: configuredOutputRoots() };
   const entries = [
-    ...localStore.tasks.filter((task) => task.stage === "completed").map((task) => ({ collection: "local" as const, id: task.id })),
+    ...generatedTasks.value.filter((task) => task.stage === "completed").map((task) => ({ collection: "local" as const, id: task.id })),
     ...store.tasks.flatMap((task) => getCompletedDownloadOutputs(task, options.configuredRoots).map((output) => ({ collection: "engine" as const, id: task.id, file: output.path }))),
   ];
   for (const current of entries) {
@@ -58,13 +59,13 @@ const completedSeries = computed(() => {
 const recoveryMessage = ref("");
 const taskFilter = ref("all");
 const taskQuery = ref("");
-const taskCount = computed(() => store.tasks.length + localStore.tasks.length);
+const taskCount = computed(() => store.tasks.length + generatedTasks.value.length);
 const activeCount = computed(() => store.tasks.filter((task) => ["queued", "downloading", "paused"].includes(task.state)).length
-  + localStore.tasks.filter((task) => ["preparing", "downloading", "packaging"].includes(task.stage)).length);
+  + generatedTasks.value.filter((task) => ["preparing", "downloading", "packaging"].includes(task.stage)).length);
 const completedCount = computed(() => store.tasks.filter((task) => task.state === "completed").length
-  + localStore.tasks.filter((task) => task.stage === "completed").length);
+  + generatedTasks.value.filter((task) => task.stage === "completed").length);
 const failedCount = computed(() => store.tasks.filter((task) => task.state === "failed").length
-  + localStore.tasks.filter((task) => task.stage === "failed").length);
+  + generatedTasks.value.filter((task) => task.stage === "failed").length);
 const visibleTasks = computed(() => store.tasks.filter((task) => {
   if (taskFilter.value === "active" && !["queued", "downloading", "paused"].includes(task.state)) return false;
   if (taskFilter.value === "completed" && task.state !== "completed") return false;
@@ -73,7 +74,7 @@ const visibleTasks = computed(() => store.tasks.filter((task) => {
   return !query || [task.filename, task.sourceName, task.sourceUrl, task.naming?.originalFileName, task.naming?.currentFileName, ...task.files, ...(task.organizedOutputs ?? []).map(({ destinationPath }) => destinationPath)]
     .some((value) => value?.toLocaleLowerCase().includes(query));
 }));
-const visibleLocalTasks = computed(() => localStore.tasks.filter((task) => {
+const visibleLocalTasks = computed(() => generatedTasks.value.filter((task) => {
   if (taskFilter.value === "active" && !["preparing", "downloading", "packaging"].includes(task.stage)) return false;
   if (taskFilter.value === "completed" && task.stage !== "completed") return false;
   if (taskFilter.value === "failed" && task.stage !== "failed") return false;

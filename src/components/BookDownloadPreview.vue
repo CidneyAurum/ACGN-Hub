@@ -3,7 +3,7 @@ import { computed, ref, watch } from "vue";
 import type { ResourceItem } from "@/domain/resource";
 import { duplicateBookResourceLabels, hasMixedBookEditions } from "@/domain/book-download-selection";
 import { getCompletedDownloadOutputs } from "@/domain/download-output";
-import type { LocalFileFingerprint } from "@/domain/local-viewer";
+import type { LocalFileMetadata } from "@/domain/local-viewer";
 import { checkLocalMediaFiles } from "@/infrastructure/media/local-viewer-service";
 import { useDownloadStore } from "@/stores/download";
 import { useLocalDownloadStore } from "@/stores/local-download";
@@ -84,7 +84,7 @@ async function open(): Promise<void> {
     local.initialize();
     await downloads.initialize();
     if (local.error || downloads.error) throw new Error("无法核对本机下载记录。");
-    const targets: { id: string; path: string; allowedRoot: string; outputFingerprint?: LocalFileFingerprint }[] = [];
+    const targets: { id: string; path: string; allowedRoot: string; outputFingerprint?: LocalFileMetadata }[] = [];
     const recorded = new Set<string>();
     const working = new Map<string, State>();
     const settings = loadSettings();

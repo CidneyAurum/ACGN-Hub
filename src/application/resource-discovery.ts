@@ -24,6 +24,7 @@ export interface ResourceDiscoveryInput {
   mediaType: MediaType;
   sources: SourceConfig[];
   confirmedSourceWorks?: readonly ConfirmedSourceWork[];
+  ignoreCandidate?: (candidate: SourceCandidate) => boolean;
   page?: number;
   signalForSource?: (config: SourceConfig) => AbortSignal | undefined;
   onSourceResult?: (result: SourceSearchProgress) => void;
@@ -179,9 +180,10 @@ export async function discoverResources(input: ResourceDiscoveryInput, factory: 
     return (reviewedId !== undefined && candidate.sourceId === provider.id && candidate.sourceItemId === reviewedId)
       || matchesDetailWork(media, knownNames, candidate);
   });
-  const withheld = media?.type === "novel" ? disambiguateNovelMatches(media, searchable) : { conflicting: new Set<SourceCandidate>(), ambiguous: new Set<SourceCandidate>() };
+  const accepted = searchable.filter((candidate) => !input.ignoreCandidate?.(candidate));
+  const withheld = media?.type === "novel" ? disambiguateNovelMatches(media, accepted) : { conflicting: new Set<SourceCandidate>(), ambiguous: new Set<SourceCandidate>() };
   const candidates: SourceCandidate[] = [];
-  for (const candidate of searchable) {
+  for (const candidate of accepted) {
     if (withheld.conflicting.has(candidate) || withheld.ambiguous.has(candidate)) continue;
     candidates.push(candidate);
     const values = groups.get(candidate.config.id) ?? [];

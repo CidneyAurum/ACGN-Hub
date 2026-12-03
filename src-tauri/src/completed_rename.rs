@@ -1,9 +1,8 @@
 //! Completed-file renaming coordinated with the application's own SQLite pool.
 //! A durable identity-bearing journal bridges the filesystem/SQLite crash window.
-use crate::safe_fs::{absolute_path, is_path_within, require_child, AtomicOutput};
+use crate::safe_fs::{absolute_path, is_path_within, require_child, sha256_reader, AtomicOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -31,8 +30,17 @@ pub struct RenameResponse {
 }
 #[derive(Deserialize, Serialize, Debug)]
 pub(crate) struct ReadingRenameFingerprint {
-    before: ReadingFileFingerprint,
-    after: ReadingFileFingerprint,
+    before: ReadingOutputFingerprint,
+    after: ReadingOutputFingerprint,
+}
+#[derive(Deserialize, Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct ReadingOutputFingerprint {
+    #[serde(flatten)]
+    stamp: ReadingFileFingerprint,
+    // Handoffs stored by previous versions still need to be acknowledged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_sha256: Option<String>,
 }
 #[derive(Clone, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -61,23 +69,26 @@ impl FileIdentity {
     ) -> Option<ReadingRenameFingerprint> {
         self.same_content(target).then_some(())?;
         Some(ReadingRenameFingerprint {
-            before: self.reading_fingerprint.clone()?,
-            after: target.reading_fingerprint.clone()?,
+            before: self.reading_output_fingerprint()?,
+            after: target.reading_output_fingerprint()?,
+        })
+    }
+
+    fn reading_output_fingerprint(&self) -> Option<ReadingOutputFingerprint> {
+        Some(ReadingOutputFingerprint {
+            stamp: self.reading_fingerprint.clone()?,
+            content_sha256: Some(self.sha256.clone()),
         })
     }
 
     fn reading_move_source(self, extension: String) -> Option<ReadingMoveSource> {
-        Some(ReadingMoveSource {
-            extension,
-            sha256: self.sha256,
-            before: self.reading_fingerprint?,
-        })
+        self.reading_fingerprint.as_ref()?;
+        Some(ReadingMoveSource { extension, original: self })
     }
 }
 pub(crate) struct ReadingMoveSource {
     extension: String,
-    sha256: String,
-    before: ReadingFileFingerprint,
+    original: FileIdentity,
 }
 impl ReadingMoveSource {
     /// Check content independently of timestamps, which can change when a move uses a copy.
@@ -86,13 +97,7 @@ impl ReadingMoveSource {
             return None;
         }
         let identity = read_file_identity(destination, true).ok()?;
-        if identity.size_bytes != self.before.size_bytes || identity.sha256 != self.sha256 {
-            return None;
-        }
-        Some(ReadingRenameFingerprint {
-            before: self.before,
-            after: identity.reading_fingerprint?,
-        })
+        self.original.moved_reading_fingerprint(&identity)
     }
 }
 #[derive(Serialize, Default)]
@@ -457,17 +462,8 @@ pub(crate) fn read_file_identity(
             (stamp == opened).then_some(stamp)
         })
         .flatten();
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
-    let mut size = 0_u64;
-    loop {
-        let count = input.read(&mut buffer).map_err(|error| error.to_string())?;
-        if count == 0 {
-            break;
-        }
-        hash.update(&buffer[..count]);
-        size += count as u64;
-    }
+    let limit = metadata.len().saturating_add(1);
+    let (size, sha256) = sha256_reader((&mut input).take(limit)).map_err(|error| error.to_string())?;
     if size != metadata.len() {
         return Err("文件在校验期间发生变化，已停止改名".into());
     }
@@ -480,7 +476,7 @@ pub(crate) fn read_file_identity(
     });
     Ok(FileIdentity {
         size_bytes: size,
-        sha256: format!("{:x}", hash.finalize()),
+        sha256,
         reading_fingerprint,
     })
 }
@@ -1123,12 +1119,14 @@ mod tests {
                 .set_modified(modified)
                 .unwrap();
             let before = std::fs::metadata(&fixture.source).unwrap();
+            let sha256 = crate::sha256_file(&fixture.source).unwrap();
             let result = fixture.rename(&name).await.unwrap();
             let after = std::fs::metadata(&result.destination_path).unwrap();
             let expected = |metadata: std::fs::Metadata| {
                 json!({
                     "sizeBytes": metadata.len(),
-                    "modifiedAt": metadata.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos().to_string()
+                    "modifiedAt": metadata.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos().to_string(),
+                    "contentSha256": sha256,
                 })
             };
             assert_eq!(result.status, "renamed");
@@ -1169,14 +1167,28 @@ mod tests {
             .unwrap()
             .confirm_at(&destination)
             .unwrap();
-        assert_eq!(proof.after.size_bytes, proof.before.size_bytes);
-        assert_ne!(proof.after.modified_at, proof.before.modified_at);
+        assert_eq!(proof.after.stamp.size_bytes, proof.before.stamp.size_bytes);
+        assert_ne!(proof.after.stamp.modified_at, proof.before.stamp.modified_at);
+        assert!(proof.before.content_sha256.is_some());
+        assert_eq!(proof.after.content_sha256, proof.before.content_sha256);
 
-        std::fs::write(&destination, vec![b'x'; proof.before.size_bytes as usize]).unwrap();
+        std::fs::write(&destination, vec![b'x'; proof.before.stamp.size_bytes as usize]).unwrap();
         assert!(capture_reading_move_source(&fixture.source)
             .unwrap()
             .confirm_at(&destination)
             .is_none());
+    }
+
+    #[test]
+    fn earlier_reading_handoffs_remain_decodable_without_claiming_a_content_identity() {
+        let old_handoff = json!({
+            "before": {"sizeBytes": 9, "modifiedAt": "123"},
+            "after": {"sizeBytes": 9, "modifiedAt": "456"},
+        });
+        let parsed: ReadingRenameFingerprint = serde_json::from_value(old_handoff.clone()).unwrap();
+        assert!(parsed.before.content_sha256.is_none());
+        assert!(parsed.after.content_sha256.is_none());
+        assert_eq!(serde_json::to_value(parsed).unwrap(), old_handoff);
     }
 
     #[tokio::test]

@@ -10,6 +10,8 @@ use std::path::PathBuf;
 #[cfg(any(desktop, test))]
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(any(desktop, test))]
+const MAX_PROFILE_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(any(desktop, test))]
 const MAX_RECORDS: usize = 4_000;
 
 #[cfg(any(desktop, test))]
@@ -98,29 +100,8 @@ pub(crate) async fn save_local_backup(
 ) -> Result<bool, String> {
     #[cfg(desktop)]
     {
-        use tauri_plugin_dialog::DialogExt;
-
         let file_name = backup_file_name(&content)?;
-        let (send, receive) = tokio::sync::oneshot::channel();
-        window
-            .dialog()
-            .file()
-            .set_parent(&window)
-            .set_title("保存备份")
-            .set_file_name(file_name)
-            .add_filter("JSON 备份", &["json"])
-            .save_file(move |choice| {
-                let _ = send.send(choice);
-            });
-        let Some(choice) = receive.await.map_err(|_| "无法打开备份另存对话框")? else {
-            return Ok(false);
-        };
-        let path = choice.into_path().map_err(|_| "请选择本地备份文件路径")?;
-        crate::run_blocking(move || {
-            write_backup(path, &content)?;
-            Ok(true)
-        })
-        .await
+        save_export(window, content, "保存备份", file_name, "JSON 备份", "json").await
     }
     #[cfg(not(desktop))]
     {
@@ -129,19 +110,81 @@ pub(crate) async fn save_local_backup(
     }
 }
 
+#[tauri::command]
+pub(crate) async fn save_reading_notes_markdown(
+    window: tauri::WebviewWindow,
+    content: String,
+) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        if content.trim().is_empty() || content.len() > 4 * 1024 * 1024 || content.contains('\0') {
+            return Err("要保存的 Markdown 文本为空、过大或包含无效字符".into());
+        }
+        save_export(
+            window, content, "保存阅读书签", "acgn-hub-reading-notes.md", "Markdown", "md",
+        ).await
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (window, content);
+        Err("移动端请复制 Markdown 文本".into())
+    }
+}
+
+#[cfg(desktop)]
+async fn save_export(
+    window: tauri::WebviewWindow,
+    content: String,
+    title: &str,
+    file_name: &str,
+    filter: &str,
+    extension: &'static str,
+) -> Result<bool, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .set_title(title)
+        .set_file_name(file_name)
+        .add_filter(filter, &[extension])
+        .save_file(move |choice| { let _ = send.send(choice); });
+    let Some(choice) = receive.await.map_err(|_| "无法打开另存为对话框")? else {
+        return Ok(false);
+    };
+    let path = choice.into_path().map_err(|_| "请选择本地文件路径")?;
+    crate::run_blocking(move || {
+        write_export(path, &content, extension)?;
+        Ok(true)
+    }).await
+}
+
 #[cfg(any(desktop, test))]
 fn backup_file_name(content: &str) -> Result<&'static str, String> {
-    if content.len() > MAX_BYTES {
-        return Err("备份超过 2 MB".to_string());
-    }
+    if content.len() > MAX_PROFILE_BYTES { return Err("完整备份超过 16 MiB".into()); }
+    let oversized = content.len() > MAX_BYTES;
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let value: Value = serde_json::from_str(content).map_err(|_| "备份不是有效的 JSON")?;
+    let value: Value = serde_json::from_str(content).map_err(|_| if oversized { "备份超过 2 MB" } else { "备份不是有效的 JSON" })?;
     let object = value.as_object().ok_or("不支持的备份格式")?;
     let format = object.get("format").and_then(Value::as_str);
     let version = object.get("version").and_then(Value::as_u64);
     if object.len() != 3 {
         return Err("不支持的备份格式或版本".to_string());
     }
+    if format == Some("acgn-hub.profile-backup") && version == Some(1) {
+        let sections = object.get("sections").and_then(Value::as_object).ok_or("完整备份记录格式无效")?;
+        let mut total = 0;
+        if sections.len() != 6 { return Err("完整备份记录格式无效".into()); }
+        for key in ["library", "positions", "notes"] {
+            total += sections.get(key).and_then(Value::as_array).ok_or("完整备份记录格式无效")?.len();
+        }
+        if total > MAX_RECORDS * 2 || !["displayNames", "bindings", "updates"].into_iter().all(|key| {
+            sections.get(key).and_then(Value::as_str).is_some_and(|section| section.len() <= MAX_BYTES)
+        }) { return Err("完整备份记录格式无效或过多".into()); }
+        return Ok("acgn-hub-profile-backup.json");
+    }
+    if oversized { return Err("备份超过 2 MB".into()); }
     if format == Some("acgn-hub.display-names") && version == Some(2) {
         validate_display_names_v2(content)?;
         return Ok("acgn-hub-display-names.json");
@@ -316,16 +359,21 @@ fn validate_work_updates_backup(content: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(any(desktop, test))]
+#[cfg(test)]
 fn write_backup(path: PathBuf, content: &str) -> Result<(), String> {
+    write_export(path, content, "json")
+}
+
+#[cfg(any(desktop, test))]
+fn write_export(path: PathBuf, content: &str, suffix: &str) -> Result<(), String> {
     if !path.is_absolute() || has_parent_component(&path) {
         return Err("备份文件必须使用有效的绝对路径".to_string());
     }
     if !path
         .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(suffix))
     {
-        return Err("备份文件必须使用 .json 扩展名".to_string());
+        return Err(format!("保存文件必须使用 .{suffix} 扩展名"));
     }
     let name = path.file_name().ok_or("备份文件名无效")?;
     #[cfg(windows)]
@@ -345,6 +393,14 @@ fn write_backup(path: PathBuf, content: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn complete_backup_has_an_explicit_safe_filename_and_section_shape() {
+        let backup = r#"{"format":"acgn-hub.profile-backup","version":1,"sections":{"library":[],"displayNames":"{}","bindings":"{}","updates":"{}","positions":[],"notes":[]}}"#;
+        assert_eq!(backup_file_name(backup).unwrap(), "acgn-hub-profile-backup.json");
+        assert!(backup_file_name(&backup.replace("\"notes\":[]", "\"notes\":{}" )).is_err());
+        assert!(backup_file_name(&backup.replace("\"notes\":[]", "\"notes\":[],\"secrets\":[]" )).is_err());
+    }
 
     const TITLES: &str = r#"{"format":"acgn-hub.display-names","version":1,"preferences":[{"id":"bangumi:1","title":"我的书名"}]}"#;
     const TITLES_V2: &str = r#"{
@@ -507,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn publishes_complete_json_without_clobbering_existing_files() {
+    fn publishes_complete_exports_without_clobbering_existing_files() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -520,7 +576,14 @@ mod tests {
         assert!(write_backup(file.clone(), BINDINGS).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), TITLES);
         assert!(write_backup(root.join("work.txt"), TITLES).is_err());
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let markdown = root.join("阅读书签.MD");
+        let note = "# 第三卷\n\n> 回看第二章\n";
+        write_export(markdown.clone(), note, "md").unwrap();
+        assert!(write_export(markdown.clone(), "replacement", "md").is_err());
+        assert_eq!(fs::read_to_string(&markdown).unwrap(), note);
+        assert!(write_export(root.join("notes.json"), note, "md").is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_file(markdown).unwrap();
         fs::remove_file(file).unwrap();
         fs::remove_dir(root).unwrap();
     }

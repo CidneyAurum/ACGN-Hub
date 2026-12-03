@@ -1,18 +1,20 @@
 //! Read-only, revocable access to completed local media. Archive contents are
 //! never extracted and protocol URLs contain opaque sessions, never file paths.
 use crate::{downloaded_media::{validated_media, validated_media_path, ValidatedMediaPath}, image_format::ImageFormat};
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{hash_map::RandomState, HashMap};
 use std::fs::{File, Metadata, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::http::{header, Method, Request, Response, StatusCode};
 
 const MAX_SESSIONS: usize = 8;
+const MAX_PREPARATIONS: usize = 16;
 const MAX_PAGES: usize = 1_000;
 const MAX_ZIP_ENTRIES: usize = 4_096;
 const MAX_PAGE_BYTES: u64 = 50 * 1024 * 1024;
@@ -25,6 +27,70 @@ static NONCE: AtomicU64 = AtomicU64::new(0);
 static DOCUMENT_EPOCH: AtomicU64 = AtomicU64::new(0);
 type Sessions = Mutex<HashMap<String, Arc<Session>>>;
 static SESSIONS: OnceLock<Sessions> = OnceLock::new();
+static PREPARATIONS: OnceLock<Mutex<HashMap<String, Arc<Preparation>>>> = OnceLock::new();
+
+struct Preparation {
+    created: Instant,
+    started: AtomicBool,
+    cancelled: AtomicBool,
+    bytes: AtomicU64,
+    total: AtomicU64,
+}
+
+impl Preparation {
+    fn check(&self) -> Result<(), String> {
+        if self.cancelled.load(AtomicOrdering::Acquire) { return Err("已取消本地文件校验".into()); }
+        Ok(())
+    }
+}
+
+struct PreparationReader<'a, R> { reader: R, progress: &'a Preparation }
+
+impl<R: Read> Read for PreparationReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.progress.check().map_err(io::Error::other)?;
+        let size = self.reader.read(buffer)?;
+        self.progress.bytes.fetch_add(size as u64, AtomicOrdering::Relaxed);
+        Ok(size)
+    }
+}
+
+fn preparations() -> &'static Mutex<HashMap<String, Arc<Preparation>>> {
+    PREPARATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[tauri::command]
+pub fn begin_local_viewer_preparation() -> Result<String, String> {
+    let mut all = preparations().lock().map_err(|_| "文件校验暂不可用")?;
+    all.retain(|_, entry| entry.started.load(AtomicOrdering::Acquire) || entry.created.elapsed() < Duration::from_secs(30));
+    if all.len() >= MAX_PREPARATIONS { return Err("同时校验的文件过多，请稍后再试".into()); }
+    let request_id = unique_session_id();
+    all.insert(request_id.clone(), Arc::new(Preparation {
+        created: Instant::now(), started: AtomicBool::new(false), cancelled: AtomicBool::new(false),
+        bytes: AtomicU64::new(0), total: AtomicU64::new(0),
+    }));
+    Ok(request_id)
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationProgress { bytes_read: u64, total_bytes: u64 }
+
+#[tauri::command]
+pub fn get_local_viewer_preparation_progress(request_id: String) -> Option<VerificationProgress> {
+    let all = preparations().lock().ok()?;
+    let state = all.get(&request_id)?;
+    let total_bytes = state.total.load(AtomicOrdering::Acquire);
+    let bytes_read = state.bytes.load(AtomicOrdering::Relaxed).min(total_bytes);
+    Some(VerificationProgress { bytes_read, total_bytes })
+}
+
+#[tauri::command]
+pub fn cancel_local_viewer_preparation(request_id: String) {
+    if let Ok(mut all) = preparations().lock() {
+        if let Some(state) = all.remove(&request_id) { state.cancelled.store(true, AtomicOrdering::Release); }
+    }
+}
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +101,7 @@ pub struct PreparedLocalViewer {
     page_count: Option<usize>,
     size_bytes: u64,
     modified_at: String,
+    content_sha256: String,
     text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     epub: Option<PreparedEpub>,
@@ -155,6 +222,25 @@ impl OpenMedia {
         }
         Ok(())
     }
+
+    fn content_sha256(&mut self, progress: Option<&Preparation>) -> Result<String, String> {
+        let read_error = "无法读取本地文件以核对续读位置";
+        self.file.seek(SeekFrom::Start(0)).map_err(|_| read_error)?;
+        let length_limit = self.snapshot.size.saturating_add(1);
+        let reader = (&mut self.file).take(length_limit);
+        let result = match progress {
+            Some(progress) => {
+                progress.total.store(self.snapshot.size, AtomicOrdering::Release);
+                let result = crate::safe_fs::sha256_reader(PreparationReader { reader, progress });
+                progress.check()?;
+                result
+            }
+            None => crate::safe_fs::sha256_reader(reader),
+        };
+        let (size, sha256) = result.map_err(|_| read_error)?;
+        if size != self.snapshot.size { return Err(FILE_CHANGED_WHILE_OPENING.into()); }
+        Ok(sha256)
+    }
 }
 
 fn unique_session_id() -> String {
@@ -192,20 +278,38 @@ pub struct LocalMediaCheck {
 pub struct LocalMediaFingerprint {
     size_bytes: u64,
     modified_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_sha256: Option<String>,
 }
 
-fn inspect_local_media(target: LocalMediaCheck) -> Option<LocalMediaFingerprint> {
-    let path = validated_media(&target.path, &target.allowed_root).ok()?;
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() == 0 { return None; }
-    let snapshot = FileSnapshot::from(&metadata);
-    Some(LocalMediaFingerprint { size_bytes: snapshot.size, modified_at: snapshot_timestamp(&snapshot) })
+fn inspect_local_media(target: LocalMediaCheck, include_content: bool) -> Option<LocalMediaFingerprint> {
+    let (snapshot, content_sha256) = if include_content {
+        let mut source = OpenMedia::open(target.path, target.allowed_root).ok()?;
+        let extension = extension(&source.selected.path);
+        let size = source.snapshot.size;
+        let can_open = match extension.as_str() {
+            "cbz" | "epub" => size <= MAX_ARCHIVE_BYTES,
+            "txt" => size <= MAX_TEXT_BYTES,
+            other => video_mime(other).is_some(),
+        };
+        if !can_open || size == 0 { return None; }
+        let digest = source.content_sha256(None).ok()?;
+        source.validate_unchanged().ok()?;
+        (source.snapshot, Some(digest))
+    } else {
+        let path = validated_media(&target.path, &target.allowed_root).ok()?;
+        let metadata = std::fs::metadata(path).ok()?;
+        if !metadata.is_file() || metadata.len() == 0 { return None; }
+        (FileSnapshot::from(&metadata), None)
+    };
+    Some(LocalMediaFingerprint { size_bytes: snapshot.size, modified_at: snapshot_timestamp(&snapshot), content_sha256 })
 }
 
 #[tauri::command]
-pub async fn check_local_media_files(targets: Vec<LocalMediaCheck>) -> Result<Vec<Option<LocalMediaFingerprint>>, String> {
+pub async fn check_local_media_files(targets: Vec<LocalMediaCheck>, include_content: Option<bool>) -> Result<Vec<Option<LocalMediaFingerprint>>, String> {
     if targets.len() > 40 { return Err("一次最多核对 40 个本地媒体文件".into()); }
-    crate::run_blocking(move || Ok(targets.into_iter().map(inspect_local_media).collect())).await
+    let include_content = include_content.unwrap_or(false);
+    crate::run_blocking(move || Ok(targets.into_iter().map(|target| inspect_local_media(target, include_content)).collect())).await
 }
 
 fn video_mime(extension: &str) -> Option<&'static str> {
@@ -222,11 +326,16 @@ fn video_mime(extension: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 fn prepare_impl(path: String, allowed_root: String) -> Result<PreparedLocalViewer, String> {
-    prepare_at_epoch(path, allowed_root, DOCUMENT_EPOCH.load(AtomicOrdering::Acquire))
+    prepare_at_epoch(path, allowed_root, DOCUMENT_EPOCH.load(AtomicOrdering::Acquire), None)
 }
 
-fn prepare_at_epoch(path: String, allowed_root: String, epoch: u64) -> Result<PreparedLocalViewer, String> {
-    prepare_open_media(OpenMedia::open(path, allowed_root)?, epoch, decode_media)
+fn prepare_at_epoch(path: String, allowed_root: String, epoch: u64, progress: Option<&Preparation>) -> Result<PreparedLocalViewer, String> {
+    if let Some(progress) = progress { progress.check()?; }
+    prepare_open_media(OpenMedia::open(path, allowed_root)?, epoch, |source| {
+        let decoded = decode_media(source, progress);
+        if let Some(progress) = progress { progress.check()?; }
+        decoded
+    })
 }
 
 struct DecodedMedia {
@@ -235,19 +344,22 @@ struct DecodedMedia {
     page_count: Option<usize>,
     text: Option<String>,
     epub: Option<PreparedEpub>,
+    content_sha256: String,
 }
 
-fn decode_media(source: &mut OpenMedia) -> Result<DecodedMedia, String> {
+fn decode_media(source: &mut OpenMedia, progress: Option<&Preparation>) -> Result<DecodedMedia, String> {
     let ext = extension(&source.selected.path);
     let size = source.snapshot.size;
     let mut epub = None;
+    let mut text_sha256 = None;
     let (content, kind, page_count, text) = if ext == "cbz" {
         if size > MAX_ARCHIVE_BYTES { return Err("漫画归档超过 512 MB，无法在应用内阅读".into()); }
         let pages = list_comic_pages(&mut source.file)?;
         let count = pages.len();
         (Content::Comic(pages), "comic", Some(count), None)
     } else if ext == "txt" {
-        let text = read_text(&mut source.file, size)?;
+        let (text, digest) = read_text(&mut source.file, size)?;
+        text_sha256 = Some(digest);
         (Content::Text, "text", None, Some(text))
     } else if ext == "epub" {
         let book = crate::epub_reader::read_epub(&mut source.file)?;
@@ -260,7 +372,11 @@ fn decode_media(source: &mut OpenMedia) -> Result<DecodedMedia, String> {
     } else {
         return Err("应用内阅读支持 CBZ 漫画、UTF-8 TXT、无加密 EPUB 小说和本地视频；其它格式请用系统程序打开".into());
     };
-    Ok(DecodedMedia { content, kind, page_count, text, epub })
+    let content_sha256 = match text_sha256 {
+        Some(digest) => digest,
+        None => source.content_sha256(progress)?,
+    };
+    Ok(DecodedMedia { content, kind, page_count, text, epub, content_sha256 })
 }
 
 fn prepare_open_media(
@@ -271,7 +387,7 @@ fn prepare_open_media(
     let decoded = decode(&mut source);
     // Text and EPUB blocks are returned by this command, without a later protocol read.
     source.validate_unchanged()?;
-    let DecodedMedia { content, kind, page_count, text, epub } = decoded?;
+    let DecodedMedia { content, kind, page_count, text, epub, content_sha256 } = decoded?;
     let title = source.selected.path.file_name().and_then(|name| name.to_str()).unwrap_or("本地文件").to_owned();
     let modified_at = snapshot_timestamp(&source.snapshot);
     let size_bytes = source.snapshot.size;
@@ -290,15 +406,26 @@ fn prepare_open_media(
     };
     all.insert(session_id.clone(), session);
     crate::diagnostics::record(&format!("local_viewer.prepare kind={kind} pages={}", page_count.unwrap_or(0)));
-    Ok(PreparedLocalViewer { session_id, kind, title, page_count, size_bytes, modified_at, text, epub })
+    Ok(PreparedLocalViewer { session_id, kind, title, page_count, size_bytes, modified_at, content_sha256, text, epub })
 }
 
 #[tauri::command]
-pub async fn prepare_local_viewer(path: String, allowed_root: String) -> Result<PreparedLocalViewer, String> {
+pub async fn prepare_local_viewer(path: String, allowed_root: String, request_id: Option<String>) -> Result<PreparedLocalViewer, String> {
     // Capture before queuing blocking work; otherwise a delayed worker could
     // accidentally inherit the new page's epoch after a hard reload.
     let epoch = DOCUMENT_EPOCH.load(AtomicOrdering::Acquire);
-    crate::run_blocking(move || prepare_at_epoch(path, allowed_root, epoch)).await
+    let progress = match &request_id {
+        Some(id) => {
+            let all = preparations().lock().map_err(|_| "文件校验暂不可用")?;
+            let entry = all.get(id).ok_or("已取消本地文件校验")?.clone();
+            if entry.started.swap(true, AtomicOrdering::AcqRel) { return Err("此文件校验已经开始".into()); }
+            Some(entry)
+        }
+        None => None,
+    };
+    let result = crate::run_blocking(move || prepare_at_epoch(path, allowed_root, epoch, progress.as_deref())).await;
+    if let Some(id) = request_id { cancel_local_viewer_preparation(id); }
+    result
 }
 
 /// Called for the main webview's `PageLoadEvent::Started`, including Ctrl+R.
@@ -310,6 +437,9 @@ pub fn reset_local_viewer_sessions() {
         let count = all.len();
         for (_, session) in all.drain() { session.active.store(false, AtomicOrdering::Release); }
         crate::diagnostics::record(&format!("local_viewer.reset sessions={count}"));
+    }
+    if let Ok(mut all) = preparations().lock() {
+        for (_, state) in all.drain() { state.cancelled.store(true, AtomicOrdering::Release); }
     }
 }
 
@@ -323,17 +453,19 @@ pub fn close_local_viewer(session_id: String) -> Result<(), String> {
     Ok(())
 }
 
-fn read_text(file: &mut File, declared_size: u64) -> Result<String, String> {
+fn read_text(file: &mut File, declared_size: u64) -> Result<(String, String), String> {
     if declared_size > MAX_TEXT_BYTES { return Err("TXT 超过 20 MB，请使用系统阅读器打开".into()); }
     file.seek(SeekFrom::Start(0)).map_err(|_| "无法读取 TXT 文件")?;
     let mut bytes = Vec::new();
     file.take(MAX_TEXT_BYTES + 1).read_to_end(&mut bytes).map_err(|_| "无法读取 TXT 文件")?;
     if bytes.len() as u64 > MAX_TEXT_BYTES { return Err("TXT 超过 20 MB，请使用系统阅读器打开".into()); }
     if bytes.len() as u64 != declared_size { return Err(FILE_CHANGED_WHILE_OPENING.into()); }
+    let content_sha256 = format!("{:x}", Sha256::digest(&bytes));
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
     // Return plain text only. The Vue reader renders this with interpolation,
     // never as HTML; script-like content must remain literal data.
-    String::from_utf8(bytes.to_vec()).map_err(|_| "TXT 不是 UTF-8 编码，请转换编码后再打开".into())
+    let text = String::from_utf8(bytes.to_vec()).map_err(|_| "TXT 不是 UTF-8 编码，请转换编码后再打开")?;
+    Ok((text, content_sha256))
 }
 
 fn image_entry(name: &str) -> bool {
@@ -595,6 +727,27 @@ mod tests {
     use zip::write::SimpleFileOptions;
     static TEST_SESSION_GUARD: Mutex<()> = Mutex::new(());
 
+    #[test]
+    fn reports_full_verification_bytes_and_stops_after_preparation_cancel() {
+        let _serial = TEST_SESSION_GUARD.lock().unwrap();
+        let fixture = Fixture::new();
+        fixture.write("video.mp4", b"bytes read for complete verification");
+        let id = begin_local_viewer_preparation().unwrap();
+        let progress = preparations().lock().unwrap().get(&id).unwrap().clone();
+        let opened = prepare_at_epoch(fixture.0.join("video.mp4").to_string_lossy().into_owned(),
+            fixture.0.to_string_lossy().into_owned(), DOCUMENT_EPOCH.load(AtomicOrdering::Acquire), Some(&progress)).unwrap();
+        let completed = get_local_viewer_preparation_progress(id.clone()).unwrap();
+        assert_eq!(completed.total_bytes, opened.size_bytes);
+        assert_eq!(completed.bytes_read, opened.size_bytes);
+        close_local_viewer(opened.session_id).unwrap();
+
+        let mut reader = PreparationReader { reader: b"contents".as_slice(), progress: &progress };
+        reader.read_exact(&mut [0; 2]).unwrap();
+        cancel_local_viewer_preparation(id.clone());
+        assert!(reader.read_exact(&mut [0; 2]).is_err());
+        assert!(get_local_viewer_preparation_progress(id).is_none());
+    }
+
     // Valid one-pixel PNG, rather than a signature-only fake image.
     const PNG: &[u8] = &[
         137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
@@ -651,17 +804,53 @@ mod tests {
         let other = Fixture::new();
         fixture.write("book.txt", "第一章".as_bytes());
         other.write("outside.txt", b"outside");
-        let check = |path: PathBuf| inspect_local_media(LocalMediaCheck {
+        let check = |path: PathBuf, include_content| inspect_local_media(LocalMediaCheck {
             path: path.to_string_lossy().into_owned(),
             allowed_root: fixture.0.to_string_lossy().into_owned(),
-        });
-        let info = check(fixture.0.join("book.txt")).unwrap();
+        }, include_content);
+        let info = check(fixture.0.join("book.txt"), true).unwrap();
         let session = fixture.prepare("book.txt").unwrap();
         assert_eq!(info.size_bytes, session.size_bytes);
         assert_eq!(info.modified_at, session.modified_at);
+        assert_eq!(info.content_sha256.as_deref(), Some(session.content_sha256.as_str()));
+        let metadata = check(fixture.0.join("book.txt"), false).unwrap();
+        assert!(serde_json::to_value(metadata).unwrap().get("contentSha256").is_none());
         close_local_viewer(session.session_id).unwrap();
-        assert!(check(fixture.0.join("lost.txt")).is_none());
-        assert!(check(other.0.join("outside.txt")).is_none());
+        assert!(check(fixture.0.join("lost.txt"), true).is_none());
+        assert!(check(other.0.join("outside.txt"), true).is_none());
+    }
+
+    #[test]
+    fn detects_replacements_even_when_size_and_modified_time_match() {
+        let _serial = TEST_SESSION_GUARD.lock().unwrap();
+        let fixture = Fixture::new();
+        let write = |name, contents: &[u8]| match name {
+            "chapter.cbz" => fixture.archive(name, &[("1.png", PNG), ("credits.txt", contents)]),
+            "book.epub" => fixture.epub(name, &[PNG, contents].concat()),
+            _ => fixture.write(name, &[b"header\n".as_slice(), contents, b"\nend"].concat()),
+        };
+        for name in ["book.txt", "chapter.cbz", "book.epub", "movie.mp4"] {
+            let path = fixture.0.join(name);
+            write(name, b"original section");
+            let initial_time = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let original = fixture.prepare(name).unwrap();
+            close_local_viewer(original.session_id).unwrap();
+
+            write(name, b"replaced section");
+            let writer = OpenOptions::new().write(true).open(&path).unwrap();
+            writer.set_modified(initial_time).unwrap();
+            drop(writer);
+            let check = inspect_local_media(LocalMediaCheck {
+                path: path.to_string_lossy().into_owned(),
+                allowed_root: fixture.0.to_string_lossy().into_owned(),
+            }, true).unwrap();
+            let updated = fixture.prepare(name).unwrap();
+            close_local_viewer(updated.session_id).unwrap();
+            assert_eq!(updated.size_bytes, original.size_bytes);
+            assert_eq!(updated.modified_at, original.modified_at);
+            assert_ne!(updated.content_sha256, original.content_sha256);
+            assert_eq!(check.content_sha256, Some(updated.content_sha256));
+        }
     }
 
     #[test]
@@ -674,7 +863,7 @@ mod tests {
         let previous = sessions().lock().unwrap().len();
         let epoch = DOCUMENT_EPOCH.load(AtomicOrdering::Acquire);
         let result = prepare_open_media(source, epoch, |source| {
-            let decoded = decode_media(source);
+            let decoded = decode_media(source, None);
             assert_eq!(decoded.as_ref().unwrap().text.as_deref(), Some("original chapter"));
             source.snapshot.size += 1;
             decoded
@@ -698,7 +887,7 @@ mod tests {
         let previous = sessions().lock().unwrap().len();
         let epoch = DOCUMENT_EPOCH.load(AtomicOrdering::Acquire);
         let result = prepare_open_media(source, epoch, |source| {
-            let decoded = decode_media(source);
+            let decoded = decode_media(source, None);
             assert!(decoded.is_err());
             fixture.write("changing.txt", b"complete new chapter");
             decoded
@@ -728,7 +917,7 @@ mod tests {
         let previous = sessions().lock().unwrap().len();
         let epoch = DOCUMENT_EPOCH.load(AtomicOrdering::Acquire);
         let result = prepare_open_media(source, epoch, |source| {
-            let decoded = decode_media(source);
+            let decoded = decode_media(source, None);
             assert_eq!(decoded.as_ref().unwrap().epub.as_ref().unwrap().chapters.len(), 1);
             std::fs::remove_file(&alias).unwrap();
             symlink("second", &alias).unwrap();
@@ -1038,7 +1227,7 @@ mod tests {
         // Simulate a file inspection queued by the old document completing
         // only after the new page has already started and prepared its viewer.
         let fresh = fixture.prepare("chapter.cbz").unwrap();
-        let delayed = prepare_at_epoch(fixture.0.join("chapter.cbz").to_string_lossy().into_owned(), fixture.0.to_string_lossy().into_owned(), old_epoch);
+        let delayed = prepare_at_epoch(fixture.0.join("chapter.cbz").to_string_lossy().into_owned(), fixture.0.to_string_lossy().into_owned(), old_epoch, None);
         assert!(delayed.unwrap_err().contains("重新加载"));
         assert_eq!(sessions().lock().unwrap().len(), 1);
         assert_eq!(protocol_response(request(&fresh.session_id, "page/0")).status(), StatusCode::OK);

@@ -1,6 +1,7 @@
 import { computed, onScopeDispose, ref } from "vue";
 import { defineStore } from "pinia";
 import type { Media } from "@/domain/media";
+import { planLibraryRestore } from "@/domain/profile-backup";
 import { canReuseLegacySourceMedia } from "@/domain/exact-source-work";
 import type { MediaLibraryRepository } from "@/application/library-ports";
 import { createMediaLibraryRepository } from "@/infrastructure/library/create-media-library-repository";
@@ -72,6 +73,23 @@ export const useMediaLibraryStore = defineStore("media-library", () => {
     await writeMedia(() => media);
   }
 
+  async function restoreBackup(incoming: readonly Media[]) {
+    await initialize();
+    return enqueue(() => withRepositoryWriteLock("library", async () => {
+      if (!repository) throw new Error("本地作品库尚未初始化");
+      const current = await repository.list();
+      const plan = planLibraryRestore(incoming, current);
+      const saved: Media[] = [];
+      try {
+        for (const media of plan.additions) { await repository.upsert(media); saved.push(media); }
+      } finally {
+        items.value = [...saved, ...current];
+        if (saved.length) notifyRepositoryChange("library");
+      }
+      return plan.summary;
+    }));
+  }
+
   function saveSourceSelection(media: Media): Promise<Media> {
     return writeMedia(async (current) => {
       const stored = await current.list();
@@ -101,5 +119,5 @@ export const useMediaLibraryStore = defineStore("media-library", () => {
 
   onScopeDispose(watchRepositoryChanges("library", () => { if (started) void refresh(); }));
 
-  return { items: sortedItems, loading, error, initialize, refresh, save, saveSourceSelection, remove, isSaved };
+  return { items: sortedItems, loading, error, initialize, refresh, save, restoreBackup, saveSourceSelection, remove, isSaved };
 });

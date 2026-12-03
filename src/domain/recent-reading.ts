@@ -2,29 +2,25 @@ import type { DownloadTask } from "./download";
 import { downloadOutputPathKey, getCompletedDownloadOutputs } from "./download-output";
 import { sourceDisplayNameForReading, type LocalDownloadTask } from "./local-download";
 import {
-  getLocalViewerKind, LOCAL_VIEWER_PROGRESS_PREFIX, localViewerProgressKey, parseLocalViewerProgress,
-  type LocalFileFingerprint, type LocalViewerKind, type ViewerProgressStorage,
+  getLocalViewerKind, isLocalFileHash, LOCAL_VIEWER_PROGRESS_PREFIX, localViewerProgressKey, parseLocalViewerProgress, sameLocalFileFingerprint,
+  type LocalFileFingerprint, type LocalViewerKind, type ReadingMoveFingerprint, type ViewerProgressOwner, type ViewerProgressStorage,
 } from "./local-viewer";
 import type { SourceDisplayNameIdentity } from "./source-display-name";
 
-export const RECENT_READING_KEY = "acgn-hub.recent-reading.v1";
+export const LEGACY_RECENT_READING_KEY = "acgn-hub.recent-reading.v1";
+export const RECENT_READING_KEY = "acgn-hub.recent-reading.v2";
+export const RECENT_READING_LIMIT = 5;
 const MAX_RECENT_READS = 40;
 const MAX_FILE_CHECKS = 60;
 
 type ReadingKind = Exclude<LocalViewerKind, "video">;
-type Collection = "local" | "engine";
 
 interface ReadingIdentity extends LocalFileFingerprint {
   path: string;
   kind: ReadingKind;
 }
 
-interface ReadingOwner {
-  collection: Collection;
-  id: string;
-}
-
-export interface RecentReadingRecord extends ReadingIdentity, ReadingOwner {
+export interface RecentReadingRecord extends ReadingIdentity, ViewerProgressOwner {
   readAt: number;
   chapter?: string;
 }
@@ -34,9 +30,7 @@ export interface RecentReadingStorage extends ViewerProgressStorage {
   key(index: number): string | null;
 }
 
-export interface RecentReadingFile {
-  collection: Collection;
-  id: string;
+export interface RecentReadingFile extends ViewerProgressOwner {
   kind: ReadingKind;
   path: string;
   allowedRoot: string;
@@ -45,7 +39,7 @@ export interface RecentReadingFile {
   mediaId?: string;
   sourceDisplayName?: SourceDisplayNameIdentity;
 }
-interface ReadingPosition extends ReadingIdentity { position: number; owner?: ReadingOwner }
+interface ReadingPosition extends ReadingIdentity, ViewerProgressOwner { position: number }
 interface CandidatePosition extends LocalFileFingerprint { position: number; readAt: number; chapter?: string }
 interface ReadingCandidate extends RecentReadingFile {
   positions: CandidatePosition[];
@@ -61,17 +55,17 @@ function isReadingKind(value: unknown): value is ReadingKind {
   return value === "comic" || value === "text";
 }
 
-function readingIdentity(path: unknown, kind: unknown, sizeBytes: unknown, modifiedAt: unknown): ReadingIdentity | undefined {
+function readingIdentity(path: unknown, kind: unknown, sizeBytes: unknown, modifiedAt: unknown, contentSha256: unknown): ReadingIdentity | undefined {
   if (typeof path !== "string" || !path || !isReadingKind(kind) ||
       typeof sizeBytes !== "number" || !Number.isSafeInteger(sizeBytes) || sizeBytes <= 0 ||
-      typeof modifiedAt !== "string" || !modifiedAt || modifiedAt.length > 128) return;
-  return { path, kind, sizeBytes, modifiedAt };
+      typeof modifiedAt !== "string" || !modifiedAt || modifiedAt.length > 128 || !isLocalFileHash(contentSha256)) return;
+  return { path, kind, sizeBytes, modifiedAt, contentSha256 };
 }
 
 function readRecord(item: unknown): RecentReadingRecord | undefined {
   if (!item || typeof item !== "object" || Array.isArray(item)) return;
   const record = item as Record<string, unknown>;
-  const identity = readingIdentity(record.path, record.kind, record.sizeBytes, record.modifiedAt);
+  const identity = readingIdentity(record.path, record.kind, record.sizeBytes, record.modifiedAt, record.contentSha256);
   const { collection, id, readAt, chapter } = record;
   if (!identity || (collection !== "local" && collection !== "engine") || typeof id !== "string" || !id ||
       typeof readAt !== "number" || !Number.isFinite(readAt) || readAt < 0) return;
@@ -95,29 +89,8 @@ function readRecords(storage: ViewerProgressStorage): RecentReadingRecord[] {
   catch { return []; }
 }
 
-function scopedProgressKey(file: ReadingIdentity, owner: ReadingOwner): string {
-  return LOCAL_VIEWER_PROGRESS_PREFIX + JSON.stringify([file.path, file.kind, file.sizeBytes, file.modifiedAt, owner.collection, owner.id]);
-}
-
-function sameOwner(left: ReadingOwner, right: ReadingOwner): boolean {
+function sameOwner(left: ViewerProgressOwner, right: ViewerProgressOwner): boolean {
   return left.collection === right.collection && left.id === right.id;
-}
-
-function legacyOwners(storage: ViewerProgressStorage, records: readonly RecentReadingRecord[]): RecentReadingRecord[] {
-  return records.filter((record) => storage.getItem(scopedProgressKey(record, record)) === null);
-}
-
-export function readerProgressKey(storage: ViewerProgressStorage, record: ReadingIdentity & ReadingOwner): string {
-  const scoped = scopedProgressKey(record, record);
-  if (storage.getItem(scoped) !== null) return scoped;
-  const identity = readingVersionKey(record);
-  const owners = legacyOwners(storage, readRecords(storage).filter((item) => readingVersionKey(item) === identity));
-  return owners.length && !owners.some((owner) => sameOwner(owner, record)) ? scoped : localViewerProgressKey(record.path, record);
-}
-
-export function readerProgressWriteKey(storage: ViewerProgressStorage, record: ReadingIdentity & ReadingOwner): string {
-  const current = readerProgressKey(storage, record);
-  return storage.getItem(current) === null ? scopedProgressKey(record, record) : current;
 }
 
 export function rememberRecentReading(storage: ViewerProgressStorage, record: RecentReadingRecord): void {
@@ -139,26 +112,18 @@ function savedPositions(storage: RecentReadingStorage): Map<string, ReadingPosit
       if (!key?.startsWith(LOCAL_VIEWER_PROGRESS_PREFIX)) continue;
       let parts: unknown;
       try { parts = JSON.parse(key.slice(LOCAL_VIEWER_PROGRESS_PREFIX.length)); } catch { continue; }
-      if (!Array.isArray(parts) || (parts.length !== 4 && parts.length !== 6)) continue;
-      const identity = readingIdentity(parts[0], parts[1], parts[2], parts[3]);
+      if (!Array.isArray(parts) || parts.length !== 7) continue;
+      const [path, kind, sizeBytes, modifiedAt, contentSha256, collection, id] = parts;
+      const identity = readingIdentity(path, kind, sizeBytes, modifiedAt, contentSha256);
       const reading = parseLocalViewerProgress(storage.getItem(key));
       if (!identity || !reading || identity.kind === "text" && reading.position > 1) continue;
-      let owner: ReadingOwner | undefined;
-      if (parts.length === 6) {
-        const [, , , , collection, id] = parts;
-        if ((collection !== "local" && collection !== "engine") || typeof id !== "string" || !id) continue;
-        owner = { collection, id };
-      }
+      if ((collection !== "local" && collection !== "engine") || typeof id !== "string" || !id) continue;
       const bucket = positions.get(identity.path) ?? [];
-      bucket.push({ ...identity, position: reading.position, owner });
+      bucket.push({ ...identity, position: reading.position, collection, id });
       positions.set(identity.path, bucket);
     }
   } catch { /* Some browsers may refuse storage access. */ }
   return positions;
-}
-
-function exactFingerprint(left: LocalFileFingerprint, right: LocalFileFingerprint): boolean {
-  return left.sizeBytes === right.sizeBytes && left.modifiedAt === right.modifiedAt;
 }
 
 function readingPathKey(path: string): string {
@@ -169,64 +134,51 @@ function readingVersionKey(file: ReadingIdentity): string {
   return localViewerProgressKey(readingPathKey(file.path), file);
 }
 
-type MovedReadingFingerprint = { before: LocalFileFingerprint; after: LocalFileFingerprint };
-
-function movedReadingIdentities(id: string, from: string, to: string, fingerprint: MovedReadingFingerprint) {
+function movedReadingIdentities(id: string, from: string, to: string, fingerprint: ReadingMoveFingerprint) {
   if (!id.trim() || from === to) return;
   const kind = getLocalViewerKind(from);
   if (!isReadingKind(kind) || from.slice(from.lastIndexOf(".")).toLowerCase() !== to.slice(to.lastIndexOf(".")).toLowerCase()) return;
-  const original = readingIdentity(from, kind, fingerprint?.before?.sizeBytes, fingerprint?.before?.modifiedAt);
-  const moved = readingIdentity(to, kind, fingerprint?.after?.sizeBytes, fingerprint?.after?.modifiedAt);
-  // Native file timestamps are decimal nanoseconds. Zero signals unavailable metadata.
+  const original = readingIdentity(from, kind, fingerprint?.before?.sizeBytes, fingerprint?.before?.modifiedAt, fingerprint?.before?.contentSha256);
+  const moved = readingIdentity(to, kind, fingerprint?.after?.sizeBytes, fingerprint?.after?.modifiedAt, fingerprint?.after?.contentSha256);
   if (!original || !moved || original.sizeBytes !== moved.sizeBytes ||
-      !/^[1-9]\d*$/.test(original.modifiedAt) || !/^[1-9]\d*$/.test(moved.modifiedAt)) return;
+      original.contentSha256 !== moved.contentSha256) return;
   return { original, moved };
 }
 
-/** False means the saved position has a known owner, but belongs to another task. */
-function planReadingRebind(storage: ViewerProgressStorage, id: string, from: ReadingIdentity, to: ReadingIdentity, fromScoped: boolean): string | false | undefined {
-  const stored = storage.getItem(RECENT_READING_KEY);
-  if (stored === null) return;
-  let raw: unknown;
-  try { raw = JSON.parse(stored); } catch { return; }
-  if (!Array.isArray(raw)) return;
-  const records = raw.map(readRecord);
+function planReadingRebind(storage: ViewerProgressStorage, owner: ViewerProgressOwner, from: ReadingIdentity, to: ReadingIdentity): string | undefined {
+  const records = parseRecords(storage.getItem(RECENT_READING_KEY));
   const fromKey = readingVersionKey(from);
   const toKey = readingVersionKey(to);
-  const belongsToTask = ({ collection, id: owner }: RecentReadingRecord) => collection === "engine" && owner === id;
-  if (records.some((record) => record && belongsToTask(record) && readingVersionKey(record) === toKey)) return;
-  const index = records.findIndex((record) => record && belongsToTask(record) && readingVersionKey(record) === fromKey);
-  if (index < 0) return !fromScoped && records.some((record) => record && readingVersionKey(record) === fromKey) ? false : undefined;
+  if (records.some((record) => sameOwner(record, owner) && readingVersionKey(record) === toKey)) return;
+  const index = records.findIndex((record) => sameOwner(record, owner) && readingVersionKey(record) === fromKey);
+  if (index < 0) return;
   // The old position key remains, so keep its task association alongside the new one.
-  const source = raw[index];
-  const retained = raw.filter((_, offset) => offset !== index).slice(0, MAX_RECENT_READS - 2);
+  const source = records[index];
+  const retained = records.filter((_, offset) => offset !== index).slice(0, MAX_RECENT_READS - 2);
   retained.splice(Math.min(index, retained.length), 0, { ...source, ...to }, source);
   return JSON.stringify(retained);
 }
 
-function rebindReadingPosition(storage: ViewerProgressStorage, id: string, original: ReadingIdentity, moved: ReadingIdentity) {
-  const owner: ReadingOwner = { collection: "engine", id };
-  const sourceKey = readerProgressKey(storage, { ...original, ...owner });
-  const fromScoped = sourceKey === scopedProgressKey(original, owner);
-  const existingTargetKey = readerProgressKey(storage, { ...moved, ...owner });
-  if (storage.getItem(existingTargetKey) !== null) return;
-  const targetKey = fromScoped ? scopedProgressKey(moved, owner) : existingTargetKey;
+function rebindReadingPosition(storage: ViewerProgressStorage, owner: ViewerProgressOwner, original: ReadingIdentity, moved: ReadingIdentity) {
+  const sourceKey = localViewerProgressKey(original.path, original, owner);
+  const targetKey = localViewerProgressKey(moved.path, moved, owner);
+  if (storage.getItem(targetKey) !== null) return;
   const stored = storage.getItem(sourceKey);
   const source = parseLocalViewerProgress(stored);
   if (stored === null || !source || original.kind === "text" && source.position > 1) return;
-  const bookmarks = planReadingRebind(storage, id, original, moved, fromScoped);
-  if (bookmarks !== false) return { targetKey, stored, bookmarks };
+  const bookmarks = planReadingRebind(storage, owner, original, moved);
+  return { targetKey, stored, bookmarks };
 }
 
 /** Carry an exact reading position after the native rename has verified both sides. */
 export function carryRenamedReadingProgress(
   storage: ViewerProgressStorage, id: string, from: string, to: string,
-  fingerprint: MovedReadingFingerprint,
+  fingerprint: ReadingMoveFingerprint,
 ): boolean {
   try {
     const identities = movedReadingIdentities(id, from, to, fingerprint);
     if (!identities) return false;
-    const rebind = rebindReadingPosition(storage, id, identities.original, identities.moved);
+    const rebind = rebindReadingPosition(storage, { collection: "engine", id }, identities.original, identities.moved);
     if (!rebind) return false;
     storage.setItem(rebind.targetKey, rebind.stored);
     try { if (rebind.bookmarks !== undefined) storage.setItem(RECENT_READING_KEY, rebind.bookmarks); }
@@ -237,12 +189,24 @@ export function carryRenamedReadingProgress(
 
 /** Replay a verified organization receipt. Keep it pending on storage failures. */
 export function replayOrganizedReadingProgress(
-  storage: ViewerProgressStorage, id: string, from: string, to: string, fingerprint: MovedReadingFingerprint,
+  storage: ViewerProgressStorage, id: string, from: string, to: string, fingerprint: ReadingMoveFingerprint,
+): "handled" | "retry" {
+  return replayReadingMove(storage, { collection: "engine", id }, from, to, fingerprint);
+}
+
+export function replayRelinkedBookProgress(
+  storage: ViewerProgressStorage, id: string, from: string, to: string, fingerprint: ReadingMoveFingerprint,
+): "handled" | "retry" {
+  return replayReadingMove(storage, { collection: "local", id }, from, to, fingerprint);
+}
+
+function replayReadingMove(
+  storage: ViewerProgressStorage, owner: ViewerProgressOwner, from: string, to: string, fingerprint: ReadingMoveFingerprint,
 ): "handled" | "retry" {
   try {
-    const identities = movedReadingIdentities(id, from, to, fingerprint);
+    const identities = movedReadingIdentities(owner.id, from, to, fingerprint);
     if (!identities) return "handled";
-    const rebind = rebindReadingPosition(storage, id, identities.original, identities.moved);
+    const rebind = rebindReadingPosition(storage, owner, identities.original, identities.moved);
     if (!rebind) return "handled";
 
     // Write the bookmark first. If writing the position is interrupted, another
@@ -251,6 +215,25 @@ export function replayOrganizedReadingProgress(
     if (storage.getItem(rebind.targetKey) === null) storage.setItem(rebind.targetKey, rebind.stored);
     return "handled";
   } catch { return "retry"; }
+}
+
+/** Only a previously verified reader digest can identify an older registered output. */
+export function registeredBookFingerprint(
+  storage: RecentReadingStorage, task: Pick<LocalDownloadTask, "id" | "outputPath" | "contentFingerprint">,
+): LocalFileFingerprint | undefined {
+  if (task.contentFingerprint) return task.contentFingerprint;
+  const kind = getLocalViewerKind(task.outputPath);
+  const owner: ViewerProgressOwner = { collection: "local", id: task.id };
+  const latest = readRecords(storage).find((record) => sameOwner(record, owner) && record.path === task.outputPath && record.kind === kind);
+  if (latest) {
+    const { sizeBytes, modifiedAt, contentSha256 } = latest;
+    return { sizeBytes, modifiedAt, contentSha256 };
+  }
+  const candidates = (savedPositions(storage).get(task.outputPath) ?? []).filter((record) => sameOwner(record, owner) && record.kind === kind);
+  if (candidates.length === 1) {
+    const { sizeBytes, modifiedAt, contentSha256 } = candidates[0];
+    return { sizeBytes, modifiedAt, contentSha256 };
+  }
 }
 
 export function collectRecentReading(input: {
@@ -271,10 +254,7 @@ export function collectRecentReading(input: {
     records.set(key, owners);
   }
   const files: RecentReadingFile[] = [];
-  const pathClaims = new Map<string, number>();
   const add = (file: RecentReadingFile): void => {
-    const key = readingPathKey(file.path);
-    pathClaims.set(key, (pathClaims.get(key) ?? 0) + 1);
     if (positions.has(file.path)) files.push(file);
   };
 
@@ -295,20 +275,14 @@ export function collectRecentReading(input: {
     }
   }
   return files.flatMap((file): ReadingCandidate[] => {
-    const uniquePath = pathClaims.get(readingPathKey(file.path)) === 1;
     const matching: CandidatePosition[] = [];
     let latestReadAt = 0;
-    for (const { path, kind, sizeBytes, modifiedAt, position, owner } of positions.get(file.path) ?? []) {
-      if (kind !== file.kind) continue;
-      const identity = { path, kind, sizeBytes, modifiedAt };
-      const bookmarks = records.get(readingVersionKey(identity)) ?? [];
-      if (owner ? !sameOwner(owner, file) : storage.getItem(scopedProgressKey(identity, file)) !== null) continue;
-      const owners = owner ? bookmarks : legacyOwners(storage, bookmarks);
-      const record = owners.find((record) => sameOwner(record, file));
-      // An unscoped position without a bookmark is usable only for a unique claim.
-      if (!owner && !record && (owners.length || !uniquePath)) continue;
+    for (const entry of positions.get(file.path) ?? []) {
+      if (entry.kind !== file.kind || !sameOwner(entry, file)) continue;
+      const { sizeBytes, modifiedAt, contentSha256, position } = entry;
+      const record = records.get(readingVersionKey(entry))?.find((record) => sameOwner(record, file));
       const readAt = record?.readAt ?? 0;
-      matching.push({ position, sizeBytes, modifiedAt, readAt, chapter: record?.chapter });
+      matching.push({ position, sizeBytes, modifiedAt, contentSha256, readAt, chapter: record?.chapter });
       latestReadAt = Math.max(latestReadAt, readAt);
     }
     return matching.length ? [{ ...file, positions: matching, latestReadAt }] : [];
@@ -319,16 +293,16 @@ export function collectRecentReading(input: {
 
 export function verifiedRecentReading(
   candidates: readonly ReadingCandidate[], fingerprints: readonly (LocalFileFingerprint | null)[],
-  limit = 5,
+  limit = RECENT_READING_LIMIT,
 ): RecentReadingItem[] {
   const verified: Array<{ file: RecentReadingItem; readAt: number }> = [];
   for (const [index, item] of candidates.entries()) {
     const fingerprint = fingerprints[index];
     if (!fingerprint) continue;
-    const location = item.positions.find((candidate) => exactFingerprint(candidate, fingerprint));
+    const location = item.positions.find((candidate) => sameLocalFileFingerprint(candidate, fingerprint));
     if (!location) continue;
     const { positions: _positions, latestReadAt: _latestReadAt, ...file } = item;
-    verified.push({ file: { ...file, sizeBytes: fingerprint.sizeBytes, modifiedAt: fingerprint.modifiedAt,
+    verified.push({ file: { ...file, sizeBytes: fingerprint.sizeBytes, modifiedAt: fingerprint.modifiedAt, contentSha256: fingerprint.contentSha256,
       position: location.position, ...(location.chapter ? { chapter: location.chapter } : {}) }, readAt: location.readAt });
   }
   const result: RecentReadingItem[] = [];

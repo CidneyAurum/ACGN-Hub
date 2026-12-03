@@ -2,7 +2,7 @@ import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import { invoke } from "@tauri-apps/api/core";
 import type { DownloadTask } from "@/domain/download";
-import type { LocalFileFingerprint } from "@/domain/local-viewer";
+import type { ReadingMoveFingerprint } from "@/domain/local-viewer";
 import { carryRenamedReadingProgress, replayOrganizedReadingProgress } from "@/domain/recent-reading";
 import { downloadOutputPathKey, unorganizedDownloadPaths } from "@/domain/download-output";
 import type { OrganizationPlan, OrganizationRecoveryReport, OrganizationResult, OrganizedReadingHandoff, RecoveredOrganization } from "@/domain/organization";
@@ -21,7 +21,7 @@ import { requiresFreshSourceTarget, resolveSourceDownloadTarget } from "@/applic
 interface CompletedRenameResult {
   status: "renamed" | "unchanged";
   destinationPath: string;
-  readingFingerprint?: { before: LocalFileFingerprint; after: LocalFileFingerprint };
+  readingFingerprint?: ReadingMoveFingerprint;
 }
 
 export const useDownloadStore = defineStore("downloads", () => {

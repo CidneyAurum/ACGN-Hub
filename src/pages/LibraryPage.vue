@@ -16,6 +16,7 @@ import { mediaTitleVariants } from "@/domain/media-titles";
 import { useTrackingStore, trackingLabels, type TrackingStatus } from "@/stores/tracking";
 import { useCollectionGroupsStore } from "@/stores/collection-groups";
 import CollectionGrouping from "@/components/CollectionGrouping.vue";
+import LocalBookShelf from "@/components/LocalBookShelf.vue";
 import { followedWorkSources } from "@/application/followed-work-sources";
 import { useConfirmedSourceWorksStore } from "@/stores/confirmed-source-works";
 import { useSourceConfigStore } from "@/stores/source-config";
@@ -187,6 +188,7 @@ function revealFile(file: LocalFile): void {
   <div class="collection-page">
     <header class="collection-heading"><div><span>MY COLLECTION</span><h1>我的追番库 <small>{{ shelfItems.length }}</small></h1></div><div class="collection-heading-actions"><RouterLink to="/updates">追更中心<span v-if="unreadUpdates" class="collection-updates-count">未读 {{ unreadUpdates }} 条</span></RouterLink><RouterLink to="/search">发现作品 <span>＋</span></RouterLink></div></header>
     <CollectionGrouping :items="library.items" />
+    <LocalBookShelf :catalogue="library.items" />
     <nav class="collection-status-tabs" aria-label="追番状态"><button v-for="filter in statusFilters" :key="filter.id" :class="{ active: statusFilter === filter.id }" type="button" @click="statusFilter = filter.id">{{ filter.title }}<small>{{ filter.id === 'all' ? shelfItems.length : shelfItems.filter(({ members }) => members.some((item) => tracking.get(item).status === filter.id)).length }}</small></button></nav>
     <div class="collection-toolbar"><div class="collection-types" aria-label="内容类型"><button v-for="filter in mediaFilters" :key="filter.id" :class="{ active: mediaTypeFilter === filter.id }" type="button" @click="mediaTypeFilter = filter.id">{{ filter.title }}</button></div><input v-model="mediaQuery" aria-label="搜索收藏作品" type="search" placeholder="在我的收藏中搜索…" /></div>
     <div v-if="library.error || fileActionError" class="collection-warning" role="alert">{{ library.error || fileActionError }}<button v-if="library.error" type="button" @click="library.initialize">重试</button></div>

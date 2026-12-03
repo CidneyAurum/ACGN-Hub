@@ -2,8 +2,11 @@ import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { useDownloadStore } from "@/stores/download";
 import type { DownloadTask } from "@/domain/download";
-import { localViewerProgressKey } from "@/domain/local-viewer";
+import { LEGACY_VIEWER_PROGRESS_PREFIX, localViewerProgressKey } from "@/domain/local-viewer";
 import { RECENT_READING_KEY } from "@/domain/recent-reading";
+
+const readingOwner = { collection: "engine", id: "t" } as const;
+const contentSha256 = "a".repeat(64);
 
 const fixture = vi.hoisted(() => ({ rows: [] as DownloadTask[], renameFails: false, pendingRecovery: false,
   invoke: vi.fn(), engine: { id: "aria2", add: vi.fn(), pause: vi.fn(), resume: vi.fn(), cancel: vi.fn(), status: vi.fn() } }));
@@ -89,9 +92,9 @@ describe("completed download naming integration", () => {
     localStorage.setItem("acgn-hub.settings.v1", JSON.stringify({ autoRenameDownloads: false }));
     const source = "D:\\Incoming\\old.cbz";
     const destination = "D:\\Incoming\\新名称.cbz";
-    const before = { sizeBytes: 320, modifiedAt: "1750000000000000000" };
+    const before = { sizeBytes: 320, modifiedAt: "1750000000000000000", contentSha256 };
     const after = { ...before, modifiedAt: "1750000001000000000" };
-    const positionKey = localViewerProgressKey(source, { kind: "comic", ...before });
+    const positionKey = localViewerProgressKey(source, { kind: "comic", ...before }, readingOwner);
     localStorage.setItem(positionKey, "2");
     const entry = { collection: "engine", id: "t", path: source, kind: "comic", readAt: 5, ...before };
     localStorage.setItem(RECENT_READING_KEY, JSON.stringify([entry]));
@@ -109,7 +112,7 @@ describe("completed download naming integration", () => {
     await store.renameCompleted(store.tasks[0], "新名称.cbz", source);
     expect(store.tasks[0].files).toEqual([destination]);
     expect(localStorage.getItem(positionKey)).toBe("2");
-    expect(localStorage.getItem(localViewerProgressKey(destination, { kind: "comic", ...after }))).toBe("2");
+    expect(localStorage.getItem(localViewerProgressKey(destination, { kind: "comic", ...after }, readingOwner))).toBe("2");
     expect(JSON.parse(localStorage.getItem(RECENT_READING_KEY)!)).toEqual([{ ...entry, path: destination, ...after }, entry]);
   });
 
@@ -117,9 +120,9 @@ describe("completed download naming integration", () => {
     localStorage.setItem("acgn-hub.settings.v1", JSON.stringify({ autoRenameDownloads: false }));
     const sourcePath = "D:\\Incoming\\old.cbz";
     const destinationPath = "D:\\Library\\Manga\\old.cbz";
-    const readingFingerprint = { before: { sizeBytes: 456, modifiedAt: "1750000000000000000" }, after: { sizeBytes: 456, modifiedAt: "1750000001000000000" } };
-    const destinationKey = localViewerProgressKey(destinationPath, { kind: "comic", ...readingFingerprint.after });
-    localStorage.setItem(localViewerProgressKey(sourcePath, { kind: "comic", ...readingFingerprint.before }), "1");
+    const readingFingerprint = { before: { sizeBytes: 456, modifiedAt: "1750000000000000000", contentSha256 }, after: { sizeBytes: 456, modifiedAt: "1750000001000000000", contentSha256 } };
+    const destinationKey = localViewerProgressKey(destinationPath, { kind: "comic", ...readingFingerprint.after }, readingOwner);
+    localStorage.setItem(localViewerProgressKey(sourcePath, { kind: "comic", ...readingFingerprint.before }, readingOwner), "1");
     fixture.rows = [{ ...task(), files: [sourcePath] }];
     const native = fixture.invoke.getMockImplementation()!;
     const receipt = { id: "ab".repeat(16), taskId: "t", sourcePath, destinationPath, readingFingerprint };
@@ -144,10 +147,10 @@ describe("completed download naming integration", () => {
     localStorage.setItem("acgn-hub.settings.v1", JSON.stringify({ autoRenameDownloads: false }));
     const sourcePath = "D:\\Incoming\\old.cbz";
     const destinationPath = "D:\\Library\\Manga\\old.cbz";
-    const before = { sizeBytes: 456, modifiedAt: "1750000000000000000" };
+    const before = { sizeBytes: 456, modifiedAt: "1750000000000000000", contentSha256 };
     const after = { ...before, modifiedAt: "1750000001000000000" };
-    const targetKey = localViewerProgressKey(destinationPath, { kind: "comic", ...after });
-    localStorage.setItem(localViewerProgressKey(sourcePath, { kind: "comic", ...before }), "1");
+    const targetKey = localViewerProgressKey(destinationPath, { kind: "comic", ...after }, readingOwner);
+    localStorage.setItem(localViewerProgressKey(sourcePath, { kind: "comic", ...before }, readingOwner), "1");
     const originalStorage = localStorage;
     let writeBlocked = true;
     vi.stubGlobal("localStorage", { ...originalStorage, setItem(key: string, value: string) {
@@ -182,6 +185,38 @@ describe("completed download naming integration", () => {
     expect(localStorage.getItem(targetKey)).toBe("1");
     await reopened.recoverOrganizedDownloads();
     expect(fixture.invoke.mock.calls.filter(([command]) => command === "ack_organized_reading_handoff")).toHaveLength(1);
+  });
+
+  it.each(["changed content", "no content hash"])("acknowledges a recovered move with %s without carrying reading progress", async (testCase) => {
+    localStorage.setItem("acgn-hub.settings.v1", JSON.stringify({ autoRenameDownloads: false }));
+    const sourcePath = "D:\\Incoming\\old.cbz";
+    const destinationPath = "D:\\Library\\Manga\\old.cbz";
+    const metadata = { sizeBytes: 456, modifiedAt: "1750000000000000000" };
+    const before = { ...metadata, contentSha256 };
+    const after = { ...metadata, contentSha256: "b".repeat(64) };
+    const originalKey = localViewerProgressKey(sourcePath, { kind: "comic", ...before }, readingOwner);
+    const legacyKey = LEGACY_VIEWER_PROGRESS_PREFIX + JSON.stringify([sourcePath, "comic", metadata.sizeBytes, metadata.modifiedAt, readingOwner.collection, readingOwner.id]);
+    localStorage.setItem(originalKey, "1");
+    localStorage.setItem(legacyKey, "2");
+    fixture.rows = [{ ...task(), files: [sourcePath], organizedOutputs: [{ sourcePath, destinationPath }] }];
+    const receipt = { id: "ef".repeat(16), taskId: "t", sourcePath, destinationPath,
+      readingFingerprint: testCase === "changed content" ? { before, after } : { before: metadata, after: metadata } };
+    const native = fixture.invoke.getMockImplementation()!;
+    fixture.invoke.mockImplementation(async (command, input) => {
+      if (command === "list_organized_reading_handoffs") return [receipt];
+      return native(command, input);
+    });
+
+    const store = useDownloadStore();
+    await store.initialize();
+    expect(store.organizedReadingPending).toBe(false);
+    expect(store.tasks[0].organizedOutputs).toEqual([{ sourcePath, destinationPath }]);
+    expect(fixture.invoke).toHaveBeenCalledWith("ack_organized_reading_handoff", { handoffId: receipt.id });
+    expect(localStorage.getItem(originalKey)).toBe("1");
+    expect(localStorage.getItem(legacyKey)).toBe("2");
+    for (const identity of [before, after]) {
+      expect(localStorage.getItem(localViewerProgressKey(destinationPath, { kind: "comic", ...identity }, readingOwner))).toBeNull();
+    }
   });
 
   it("refreshes the affected task on an explicit recovery retry", async () => {
