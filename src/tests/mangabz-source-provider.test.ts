@@ -60,6 +60,32 @@ describe("MangabzSourceProvider", () => {
     expect(fetcher.mock.calls.map(([url]) => new URL(url).searchParams.get("title"))).toEqual(["苍穹来客"]);
   });
 
+  it.each(["久保同学", "久保同學"])("finds %s on page two after filtering unrelated first-page matches", async (keyword) => {
+    const pages: [string, string][] = [];
+    const unrelated = '<li><h2><a href="/33551bz/">甘井同學可鹽可甜</a></h2></li>';
+    const provider = new MangabzSourceProvider(undefined, { minIntervalMs: 0, fetcher: async (url) => {
+      const params = new URL(url).searchParams;
+      const title = params.get("title") ?? "";
+      const page = params.get("page") ?? "";
+      pages.push([title, page]);
+      if (page === "2" && title === keyword) return response(`<ul class="mh-list">${unrelated}<li><h2><a href="/2059bz/">久保同學不放過我</a></h2></li></ul>`);
+      return response(`<ul class="mh-list">${unrelated}</ul><div class="page-pagination"><ul><li><a href="/search?title=久保同學&page=2">2</a></li></ul></div>`);
+    } });
+
+    await expect(provider.search({ keyword, aliases: [], mediaType: "manga" }))
+      .resolves.toMatchObject([{ sourceItemId: "2059", title: "久保同學不放過我" }]);
+    expect(pages[0]).toEqual([keyword, "1"]);
+    expect(pages.filter(([, page]) => page !== "1")).toEqual([[keyword, "2"]]);
+  });
+
+  it("stays on page one when MangaBZ does not offer page two", async () => {
+    const fetcher = vi.fn<TextFetcher>().mockResolvedValue(response('<ul class="mh-list"><li><h2><a href="/33551bz/">甘井同學可鹽可甜</a></h2></li></ul><div class="page-pagination"><ul><li><a href="/search?title=Kubo&page=1" class="active">1</a></li></ul></div>'));
+    const provider = new MangabzSourceProvider(undefined, { fetcher, minIntervalMs: 0 });
+
+    await expect(provider.search({ keyword: "Kubo", aliases: [], mediaType: "manga" })).resolves.toEqual([]);
+    expect(fetcher.mock.calls.map(([url]) => new URL(url).searchParams.get("page"))).toEqual(["1"]);
+  });
+
   it("keeps same-title editions separate and reads authors and true chapter count from their directories", async () => {
     const search = `<ul class="mh-list"><li><h2><a href="/11470bz/">安達與島村</a></h2><p class="chapter"><span>最新</span><a href="/m133933/">第12.5話</a></p></li><li><h2><a href="/11469bz/">安達與島村</a></h2><p class="chapter"><span>完結</span><a href="/m133919/">第18話</a></p></li></ul>`;
     const detail = `<p class="detail-info-title">安達與島村</p><p class="detail-info-tip"><span>作者：<a>入間人間  柚原もけ</a></span><span>狀態：<span>連載中</span></span></p><div id="chapterlistload"><a href="/m133933/">第12.5話 <span>（22P）</span></a><a href="/m514187/">第60話 <span>（22P）</span></a><a href="/m521973/">番外篇2 <span>（17P）</span></a></div>`;

@@ -58,17 +58,29 @@ export class MangabzSourceProvider implements SourceProvider {
     if (query.mediaType !== "manga") return [];
     const { terms, fallbackTerm, match } = sourceCatalogueTitleSearch(query.keyword, query.aliases);
     if (!terms.length) return [];
+    const initialPage = Math.min(20, Math.max(1, Math.trunc(query.page || 1)));
+    const requests = terms.map((term) => ({ term, page: initialPage }));
+    // The site's first page can be filled with fuzzy matches for only part of
+    // the title. Try its next page once if none of the first-page titles match.
+    if (initialPage === 1) requests.push({ term: terms[0], page: 2 });
     const matches = new Map<string, Manga>();
+    let canReadSecondPage = false;
     let succeeded = false;
     let failure: unknown;
-    for (const term of terms) {
+    for (const { term, page } of requests) {
+      if (page !== initialPage && (!canReadSecondPage || matches.size > 0)) break;
       if (term === fallbackTerm && !succeeded) break;
       try {
         const url = new URL("/search", ORIGIN);
         url.searchParams.set("title", term);
-        url.searchParams.set("page", String(Math.min(20, Math.max(1, Math.trunc(query.page || 1)))));
+        url.searchParams.set("page", String(page));
         const document = parseHtml(await this.request(url.href, undefined, query.signal));
         succeeded = true;
+        if (page === 1 && term === terms[0]) {
+          const pagination = find(document, (node) => hasClass(node, "page-pagination"));
+          canReadSecondPage = Boolean(pagination && find(pagination, (node) =>
+            node.tag === "a" && Boolean(node.attributes.href) && content(node).trim() === "2"));
+        }
         const list = find(document, (node) => hasClass(node, "mh-list"));
         for (const item of list?.children ?? []) {
           const heading = find(item, (node) => node.tag === "h2");

@@ -135,3 +135,34 @@ test("MangaBZ recovers a traditional-title catalogue result and reads chapters o
   expect(opened).toBe(1);
 });
 
+test("MangaBZ finds a manga by its short title when the first page only has partial-word matches", async ({ page }) => {
+  const shortTitle = "久保同学";
+  const title = "久保同學不放過我";
+  const requests: string[] = [];
+  await page.route("https://mangabz.com/search?**", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const currentPage = params.get("page");
+    requests.push(`${params.get("title")}/${currentPage}`);
+    const unrelated = '<li><h2><a href="/3140bz/">同學你好</a></h2></li>';
+    const matching = currentPage === "2" ? `<li><h2><a href="/2059bz/">${title}</a></h2></li>` : "";
+    const nextPage = currentPage === "1"
+      ? `<div class="page-pagination"><ul><li><a href="/search?title=${encodeURIComponent("久保同學")}&amp;page=2">2</a></li></ul></div>`
+      : "";
+    return route.fulfill({ contentType: "text/html", body: `<ul class="mh-list">${unrelated}${matching}</ul>${nextPage}` });
+  });
+  await page.route("https://mangabz.com/2059bz/", (route) => route.fulfill({ contentType: "text/html",
+    body: `<p class="detail-info-title">${title}</p><div id="chapterlistload"><a href="/m117618/">第1話 <span>（12P）</span></a></div>` }));
+
+  await page.goto("/#/resources?type=manga&provider=mangabz");
+  const searchBox = page.getByRole("searchbox");
+  await searchBox.fill(shortTitle);
+  await page.getByRole("button", { name: "启用此来源并搜索", exact: true }).click();
+  const candidates = page.locator("article.resource-work-card");
+  await expect(candidates).toHaveCount(1);
+  await expect(candidates.getByRole("heading", { name: title, exact: true })).toBeVisible();
+  await expect(searchBox).toHaveValue(shortTitle);
+  expect(requests).toContain(`${shortTitle}/2`);
+  await candidates.getByRole("button", { name: `选择 ${title} 并查看资源`, exact: true }).click();
+  await expect(page.locator(".subject-resource-item strong")).toHaveText(`${title} · 第1話`);
+});
+

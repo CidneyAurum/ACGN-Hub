@@ -443,6 +443,15 @@ fn error_text(bytes: &[u8]) -> String {
     }
 }
 
+const MAX_MANGA_IMAGE_BYTES: usize = 50 * 1024 * 1024;
+
+struct DownloadedMangaPage {
+    bytes: Vec<u8>,
+    // The global slot covers both the request and the buffered image until
+    // the coordinator writes it to disk.
+    _slot: tokio::sync::SemaphorePermit<'static>,
+}
+
 #[tauri::command]
 async fn download_manga_images(
     app: tauri::AppHandle,
@@ -452,155 +461,196 @@ async fn download_manga_images(
     referer: Option<String>,
     cookie: Option<String>,
 ) -> Result<MangaImagesResponse, String> {
+    use tauri::Emitter;
+
     let mut operation =
         diagnostics::Operation::start("manga.download", &format!("pages={}", image_urls.len()));
-    const MAX_IMAGES: usize = 1_000;
-    const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
-    const MAX_TOTAL_BYTES: u64 = 500 * 1024 * 1024;
-
     if image_urls.is_empty() {
         return Err("章节至少需要一个图片地址".to_string());
     }
-    if image_urls.len() > MAX_IMAGES {
+    if image_urls.len() > 1_000 {
         return Err("单个章节图片数超过 1000，已拒绝下载".to_string());
     }
     let active_download = manga_downloads::ActiveDownload::start(&temp_directory)?;
-    let mut temporary = safe_fs::MangaTempGuard::create(&incoming_root, &temp_directory)?;
-    let temp_root = temporary.path().to_path_buf();
+    let image_urls = image_urls
+        .into_iter()
+        .map(|raw| {
+            let url = reqwest::Url::parse(raw.trim()).map_err(|_| "漫画图片地址无效")?;
+            network::public_url(&url)?;
+            Ok(url)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let total = image_urls.len();
     let referer = validate_optional_header(referer, "Referer")?;
     let cookie = validate_optional_header(cookie, "Cookie")?;
-    let result = async {
-        let mut clients = std::collections::HashMap::<String, reqwest::Client>::new();
-        let mut image_paths = Vec::with_capacity(image_urls.len());
-        let mut total_bytes = 0_u64;
-        for (index, raw_url) in image_urls.iter().enumerate() {
-            active_download.check()?;
-            let url =
-                reqwest::Url::parse(raw_url.trim()).map_err(|_| "漫画图片地址无效".to_string())?;
-            if url.scheme() != "http" && url.scheme() != "https" {
-                return Err("漫画图片只支持 HTTP 或 HTTPS".to_string());
-            }
-            if !url.username().is_empty() || url.password().is_some() {
-                return Err("漫画图片地址不能包含认证信息".to_string());
-            }
-            let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-            if is_private_feed_host(&host) {
-                return Err("漫画图片地址不能指向本机或私有网络".to_string());
-            }
-            let key = format!(
-                "{}://{}:{}",
-                url.scheme(),
-                host,
-                url.port_or_known_default().unwrap_or(443)
-            );
-            if !clients.contains_key(&key) {
-                clients.insert(key.clone(), public_http_client(&url, 30_000).await?);
-            }
-            let client = clients.get(&key).ok_or("漫画下载客户端不可用")?;
-            let response = {
-                let mut attempt = 0_u32;
-                loop {
-                    active_download.check()?;
-                    diagnostics::record(&format!(
-                        "manga.download.request.begin page={} attempt={}",
-                        index + 1,
-                        attempt + 1
-                    ));
-                    let mut request = client
-                        .get(url.clone())
-                        .timeout(std::time::Duration::from_secs(30));
-                    if let Some(value) = referer.as_deref() {
-                        request = request.header(reqwest::header::REFERER, value);
-                    }
-                    if let Some(value) = cookie.as_deref() {
-                        request = request.header(reqwest::header::COOKIE, value);
-                    }
-                    match request.send().await {
-                        Ok(response)
-                            if (response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                                || response.status().is_server_error())
-                                && attempt < 2 =>
-                        {
-                            attempt += 1;
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                250 * 2_u64.pow(attempt - 1),
-                            ))
-                            .await;
-                        }
-                        Ok(response) => break response,
-                        Err(_error) if attempt < 2 => {
-                            attempt += 1;
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                250 * 2_u64.pow(attempt - 1),
-                            ))
-                            .await;
-                        }
-                        Err(error) => return Err(format!("下载第 {} 页失败：{error}", index + 1)),
-                    }
-                }
-            };
-            diagnostics::record(&format!(
-                "manga.download.request.response page={} status={}",
-                index + 1,
-                response.status().as_u16()
-            ));
-            if !response.status().is_success() {
-                return Err(format!(
-                    "下载第 {} 页失败：HTTP {}",
+    let client = network::client()?;
+    let result = download_manga_pages(
+        &active_download,
+        &incoming_root,
+        &temp_directory,
+        image_urls,
+        move |index, url| {
+            let client = client.clone();
+            let referer = referer.clone();
+            let cookie = cookie.clone();
+            async move {
+                fetch_manga_page(
+                    &client,
+                    url,
+                    referer.as_deref(),
+                    cookie.as_deref(),
                     index + 1,
-                    response.status().as_u16()
-                ));
-            }
-            if response.content_length().unwrap_or(0) > MAX_IMAGE_BYTES {
-                return Err(format!("第 {} 页超过 50 MB，已停止下载", index + 1));
-            }
-            let bytes = read_http_bytes(response, MAX_IMAGE_BYTES as usize)
+                )
                 .await
-                .map_err(|error| format!("读取第 {} 页失败：{error}", index + 1))?;
-            active_download.check()?;
-            diagnostics::record(&format!(
-                "manga.download.request.read page={} bytes={}",
-                index + 1,
-                bytes.len()
-            ));
-            let image_size =
-                u64::try_from(bytes.len()).map_err(|_| "漫画图片大小无效".to_string())?;
-            if image_size > MAX_IMAGE_BYTES
-                || total_bytes.saturating_add(image_size) > MAX_TOTAL_BYTES
-            {
-                return Err("章节图片总大小超过 500 MB，已停止下载".to_string());
             }
-            total_bytes = total_bytes.saturating_add(image_size);
-            let destination = save_manga_page(&temp_root, index, &bytes)?;
-            image_paths.push(destination.to_string_lossy().into_owned());
-            diagnostics::record(&format!(
-                "manga.download.page completed={} total={}",
-                index + 1,
-                image_urls.len()
-            ));
-            use tauri::Emitter;
+        },
+        |completed| {
             let _ = app.emit(
                 "manga-download-progress",
                 manga_downloads::Progress {
                     temp_directory: temp_directory.clone(),
-                    completed: index + 1,
-                    total: image_urls.len(),
+                    completed,
+                    total,
                 },
             );
-        }
-        active_download.check()?;
-        Ok(MangaImagesResponse {
-            image_paths,
-            temp_directory: temp_root.to_string_lossy().into_owned(),
-        })
-    }
+        },
+    )
     .await;
-
-    if result.is_ok() {
-        temporary.keep();
-    }
     operation.finish(result.is_ok());
     result
+}
+
+async fn download_manga_pages<FetchFuture>(
+    active_download: &manga_downloads::ActiveDownload,
+    incoming_root: &str,
+    temp_directory: &str,
+    image_urls: Vec<reqwest::Url>,
+    fetch: impl FnMut(usize, reqwest::Url) -> FetchFuture,
+    mut on_progress: impl FnMut(usize),
+) -> Result<MangaImagesResponse, String>
+where
+    FetchFuture: std::future::Future<Output = Result<DownloadedMangaPage, String>> + Send + 'static,
+{
+    const MAX_CHAPTER_BYTES: usize = 500 * 1024 * 1024;
+
+    active_download.check()?;
+    let mut temporary = safe_fs::MangaTempGuard::create(incoming_root, temp_directory)?;
+    let temp_root = temporary.path();
+    let total = image_urls.len();
+    let mut total_bytes = 0;
+    let mut completed = 0;
+    let image_paths = active_download
+        .until_cancelled(manga_downloads::download_pages(
+            image_urls,
+            manga_downloads::CHAPTER_CONCURRENCY,
+            fetch,
+            |index, page| {
+                active_download.check()?;
+                let image_size = page.bytes.len();
+                if image_size > MAX_MANGA_IMAGE_BYTES {
+                    return Err(format!("第 {} 页超过 50 MB，已停止下载", index + 1));
+                }
+                total_bytes += image_size;
+                if total_bytes > MAX_CHAPTER_BYTES {
+                    return Err("章节图片总大小超过 500 MB，已停止下载".to_string());
+                }
+                let destination = save_manga_page(temp_root, index, &page.bytes)?;
+                completed += 1;
+                diagnostics::record(&format!(
+                    "manga.download.page completed={completed} total={total}"
+                ));
+                on_progress(completed);
+                Ok(destination.to_string_lossy().into_owned())
+            },
+        ))
+        .await?;
+    active_download.check()?;
+    let temp_directory = temp_root.to_string_lossy().into_owned();
+    temporary.keep();
+    Ok(MangaImagesResponse {
+        image_paths,
+        temp_directory,
+    })
+}
+
+async fn fetch_manga_page(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    referer: Option<&str>,
+    cookie: Option<&str>,
+    page: usize,
+) -> Result<DownloadedMangaPage, String> {
+    use std::time::Duration;
+
+    let host = url.host_str().ok_or("漫画图片地址缺少域名")?;
+    let mut attempt = 1;
+    let mut exclusive_host = false;
+    let (response, _host_slot, page_slot) = loop {
+        let (host_slot, page_slot) = manga_downloads::acquire_page(host, exclusive_host).await?;
+        diagnostics::record(&format!(
+            "manga.download.request.begin page={page} attempt={attempt}"
+        ));
+        let mut request = client.get(url.clone()).timeout(Duration::from_secs(30));
+        if let Some(value) = referer {
+            request = request.header(reqwest::header::REFERER, value);
+        }
+        if let Some(value) = cookie {
+            request = request.header(reqwest::header::COOKIE, value);
+        }
+        let mut delay = Duration::from_millis(250 * 2_u64.pow(attempt - 1));
+        match request.send().await {
+            Ok(response)
+                if attempt < 3 && response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS =>
+            {
+                // A throttled source may permit fewer simultaneous requests.
+                // Serialize this page's remaining attempts against all work for the host.
+                exclusive_host = true;
+                if let Some(seconds) = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                {
+                    delay = delay.max(Duration::from_secs(seconds.min(5)));
+                }
+            }
+            Ok(response) if attempt < 3 && response.status().is_server_error() => {}
+            Ok(response) => break (response, host_slot, page_slot),
+            Err(_) if attempt < 3 => {}
+            Err(error) => {
+                return Err(format!(
+                    "下载第 {page} 页失败：{}",
+                    network::request_error(&error)
+                ))
+            }
+        }
+        drop(host_slot);
+        drop(page_slot);
+        tokio::time::sleep(delay).await;
+        attempt += 1;
+    };
+    let status = response.status();
+    diagnostics::record(&format!(
+        "manga.download.request.response page={page} status={}",
+        status.as_u16()
+    ));
+    if !status.is_success() {
+        return Err(format!("下载第 {page} 页失败：HTTP {}", status.as_u16()));
+    }
+    if response.content_length().unwrap_or(0) > MAX_MANGA_IMAGE_BYTES as u64 {
+        return Err(format!("第 {page} 页超过 50 MB，已停止下载"));
+    }
+    let bytes = read_http_bytes(response, MAX_MANGA_IMAGE_BYTES)
+        .await
+        .map_err(|error| format!("读取第 {page} 页失败：{error}"))?;
+    diagnostics::record(&format!(
+        "manga.download.request.read page={page} bytes={}",
+        bytes.len()
+    ));
+    Ok(DownloadedMangaPage {
+        bytes,
+        _slot: page_slot,
+    })
 }
 
 fn save_manga_page(directory: &Path, index: usize, bytes: &[u8]) -> Result<PathBuf, String> {
@@ -1703,6 +1753,192 @@ mod tests {
         assert_eq!(std::fs::read(&image).unwrap(), JPEG_BODY);
         assert!(super::save_manga_page(&root, 0, b"\xff\xd8\xffreplacement").is_err());
         assert_eq!(std::fs::read(&image).unwrap(), JPEG_BODY);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn fixture_manga_urls(count: usize) -> Vec<reqwest::Url> {
+        (0..count)
+            .map(|index| reqwest::Url::parse(&format!("https://fixture.invalid/{index}")).unwrap())
+            .collect()
+    }
+
+    async fn fixture_manga_page(index: usize) -> Result<super::DownloadedMangaPage, String> {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1_000);
+        let mut bytes = PNG_BODY.to_vec();
+        bytes.push(u8::try_from(index).unwrap());
+        Ok(super::DownloadedMangaPage {
+            bytes,
+            _slot: SLOTS.acquire().await.unwrap(),
+        })
+    }
+
+    #[tokio::test]
+    async fn manga_pages_download_concurrently_but_keep_cbz_page_order() {
+        use std::{sync::Arc, time::Duration};
+        use tokio::sync::{mpsc, Notify};
+
+        let root = temporary_root();
+        let staging = root.join("chapter");
+        let mut progress = Vec::new();
+        let gates = Arc::new(std::array::from_fn::<_, 6, _>(|_| Notify::new()));
+        let worker_gates = gates.clone();
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let active =
+            super::manga_downloads::ActiveDownload::start(staging.to_str().unwrap()).unwrap();
+        let download = super::download_manga_pages(
+            &active,
+            root.to_str().unwrap(),
+            staging.to_str().unwrap(),
+            fixture_manga_urls(gates.len()),
+            move |index, _| {
+                let started = started.clone();
+                let gates = worker_gates.clone();
+                async move {
+                    started.send(index).unwrap();
+                    gates[index].notified().await;
+                    fixture_manga_page(index).await
+                }
+            },
+            |completed| progress.push(completed),
+        );
+        let control = async {
+            let mut first_batch = Vec::new();
+            for _ in 0..super::manga_downloads::CHAPTER_CONCURRENCY {
+                first_batch.push(starts.recv().await.unwrap());
+            }
+            first_batch.sort_unstable();
+            assert_eq!(first_batch, [0, 1, 2, 3]);
+            assert!(starts.try_recv().is_err());
+
+            // Page 3 completes before pages 1 and 2, so page 5 can start.
+            gates[2].notify_one();
+            assert_eq!(starts.recv().await, Some(4));
+            assert!(staging.join("page-0003.png").exists());
+            assert!(!staging.join("page-0001.png").exists());
+            for gate in gates.iter() {
+                gate.notify_one();
+            }
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(download, control)
+        })
+        .await
+        .expect("only four pages should start without a completion");
+        let response = response.unwrap();
+        assert_eq!(progress, [1, 2, 3, 4, 5, 6]);
+        for (index, path) in response.image_paths.iter().enumerate() {
+            let name = format!("page-{:04}.png", index + 1);
+            assert_eq!(
+                std::path::Path::new(path).file_name().unwrap(),
+                name.as_str()
+            );
+        }
+
+        let output_root = root.join("Library");
+        let output = output_root.join("chapter.cbz");
+        create_cbz(
+            response.image_paths,
+            output.to_str().unwrap().to_owned(),
+            response.temp_directory,
+            root.to_str().unwrap().to_owned(),
+            output_root.to_str().unwrap().to_owned(),
+        )
+        .unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&output).unwrap()).unwrap();
+        assert_eq!(archive.len(), gates.len());
+        for index in 0..archive.len() {
+            let mut image = archive.by_index(index).unwrap();
+            assert_eq!(image.name(), format!("page-{:04}.png", index + 1));
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut image, &mut bytes).unwrap();
+            assert_eq!(bytes.last().copied(), Some(index.try_into().unwrap()));
+        }
+        drop(archive);
+        assert!(!staging.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manga_failure_and_cancellation_abort_pending_pages_and_remove_partial_files() {
+        use std::{future::pending, sync::Arc, time::Duration};
+        use tokio::sync::{oneshot, Notify};
+
+        struct NotifyOnDrop(Option<oneshot::Sender<()>>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+
+        let root = temporary_root();
+        let unrelated = root.join("keep.txt");
+        std::fs::write(&unrelated, b"keep").unwrap();
+        let timeout = Duration::from_secs(3);
+        for cancelled in [false, true] {
+            let staging = root.join("chapter");
+            let temp_directory = staging.to_str().unwrap();
+            let (working, in_flight) = oneshot::channel();
+            let (dropping, aborted) = oneshot::channel();
+            let mut signals = Some((working, NotifyOnDrop(Some(dropping))));
+            let fail = Arc::new(Notify::new());
+            let fetch_failure = fail.clone();
+            let saved = Notify::new();
+            let active = super::manga_downloads::ActiveDownload::start(temp_directory).unwrap();
+            let download = super::download_manga_pages(
+                &active,
+                root.to_str().unwrap(),
+                temp_directory,
+                fixture_manga_urls(3),
+                move |index, _| {
+                    let fail = fetch_failure.clone();
+                    let signals = (index == 2).then(|| signals.take().unwrap());
+                    async move {
+                        match index {
+                            0 => fixture_manga_page(index).await,
+                            1 => {
+                                fail.notified().await;
+                                Err("模拟页面失败".into())
+                            }
+                            _ => {
+                                let (working, _notify_on_drop) = signals.unwrap();
+                                working.send(()).unwrap();
+                                pending().await
+                            }
+                        }
+                    }
+                },
+                |completed| {
+                    assert_eq!(completed, 1);
+                    saved.notify_one();
+                },
+            );
+            let expected_error = if cancelled {
+                "漫画任务已取消"
+            } else {
+                "模拟页面失败"
+            };
+            let control = async {
+                in_flight.await.unwrap();
+                saved.notified().await;
+                assert!(staging.join("page-0001.png").exists());
+                if cancelled {
+                    super::manga_downloads::cancel_manga_download(temp_directory.into()).unwrap();
+                } else {
+                    fail.notify_one();
+                }
+            };
+            let (result, ()) =
+                tokio::time::timeout(timeout, async { tokio::join!(download, control) })
+                    .await
+                    .expect("manga download should stop with a pending page");
+            assert_eq!(result.err().as_deref(), Some(expected_error));
+            tokio::time::timeout(timeout, aborted)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!staging.exists());
+            assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
