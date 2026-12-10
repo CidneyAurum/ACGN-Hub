@@ -3,17 +3,21 @@ import { computed, onScopeDispose, ref, shallowRef } from "vue";
 import { z } from "zod";
 import { animeOnlineStorageKey, unassignedAnimeEpisode, type AnimeOnlineCatalogueLine, type AnimeOnlineSource, type AnimeOnlineSourceInput } from "@/domain/anime-online";
 import { isBangumiNumericId } from "@/domain/anime-episodes";
-import { parseAnimeOnlineUrl, parseSevenColorMediaUrl } from "@/infrastructure/video/anime-online-sources";
+import { parseAnimeOnlineUrl } from "@/infrastructure/video/anime-online-sources";
 import { newId } from "@/shared/runtime";
 
-const catalogueLine = z.object({ providerId: z.enum(["girigiri", "7sefun"]), lineKey: z.string().min(1).max(256) });
+const catalogueLine = z.object({ providerId: z.literal("girigiri"), lineKey: z.string().min(1).max(256) });
+const storedCatalogueLine = z.discriminatedUnion("providerId", [
+  catalogueLine,
+  catalogueLine.extend({ providerId: z.literal("7sefun") }),
+]);
 const storedSource = z.object({
   id: z.string().min(1), mediaId: z.string(), episodeId: z.string(),
   label: z.string().min(1).max(120), url: z.string(), kind: z.enum(["direct", "hls", "embed"]),
-  verifiedEpisode: z.boolean(), catalogueLine: catalogueLine.optional(),
+  verifiedEpisode: z.boolean(), catalogueLine: storedCatalogueLine.optional(),
 });
 const storedState = z.object({ sources: z.array(storedSource), selected: z.record(z.string(), z.string()),
-  preferred: z.record(z.string(), catalogueLine).default({}) });
+  preferred: z.record(z.string(), storedCatalogueLine).default({}) });
 const readError = "无法读取已保存的在线播放线路。";
 const writeError = "无法保存在线播放线路。";
 
@@ -42,14 +46,27 @@ function readState(): AnimeOnlineState {
     if (raw === null) return emptyState();
     const parsed = storedState.parse(JSON.parse(raw));
     const ids = new Set<string>();
+    const retiredIds = new Set<string>();
     const sources: AnimeOnlineSource[] = [];
-    for (const row of parsed.sources) {
-      const playback = parseAnimeOnlineUrl(row.url, row.kind);
-      if (!playback || !validScope(row.mediaId, row.episodeId) || ids.has(row.id)) throw new Error(readError);
+    for (const { catalogueLine: line, ...row } of parsed.sources) {
+      if (ids.has(row.id)) throw new Error(readError);
       ids.add(row.id);
-      sources.push({ ...row, ...playback, verifiedEpisode: canVerify(row.kind, row.episodeId) && row.verifiedEpisode });
+      if (line?.providerId === "7sefun") {
+        retiredIds.add(row.id);
+        continue;
+      }
+      const playback = parseAnimeOnlineUrl(row.url, row.kind);
+      if (!playback || !validScope(row.mediaId, row.episodeId)) throw new Error(readError);
+      sources.push({
+        ...row, ...playback, verifiedEpisode: canVerify(row.kind, row.episodeId) && row.verifiedEpisode,
+        ...(line ? { catalogueLine: line } : {}),
+      });
     }
-    return { sources, selected: parsed.selected, preferred: parsed.preferred };
+    const selected = Object.fromEntries(Object.entries(parsed.selected).filter(([, id]) => !retiredIds.has(id)));
+    const preferred = Object.fromEntries(Object.entries(parsed.preferred).flatMap(([mediaId, line]) =>
+      line.providerId === "girigiri" ? [[mediaId, line] as const] : [],
+    ));
+    return { sources, selected, preferred };
   } catch (cause) { throw new Error(readError, { cause }); }
 }
 
@@ -57,12 +74,8 @@ function withinEpisode(source: AnimeOnlineSource, mediaId: string, episodeId: st
   return source.mediaId === mediaId && source.episodeId === episodeId;
 }
 
-function isAvailable(source: AnimeOnlineSource): boolean {
-  return source.catalogueLine?.providerId !== "7sefun" || !!parseSevenColorMediaUrl(source.url);
-}
-
 function episodeSources(current: AnimeOnlineState, mediaId: string, episodeId: string): AnimeOnlineSource[] {
-  return current.sources.filter((source) => withinEpisode(source, mediaId, episodeId) && isAvailable(source));
+  return current.sources.filter((source) => withinEpisode(source, mediaId, episodeId));
 }
 
 function selectedSource(current: AnimeOnlineState, mediaId: string, episodeId: string): AnimeOnlineSource | undefined {
@@ -137,7 +150,6 @@ export const useAnimeOnlineStore = defineStore("anime-online", () => {
     const label = input.label?.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 120);
     const line = canVerify(address.kind, episodeId) && catalogueLine.safeParse(input.catalogueLine);
     const identity = line && line.success ? line.data : undefined;
-    if (identity?.providerId === "7sefun" && !parseSevenColorMediaUrl(address.url)) throw new Error("这条七色线路没有可保存的视频地址。");
     return commit((current) => {
       const existing = options.ifEmpty && selectedSource(current, mediaId, episodeId);
       if (existing) return existing;
@@ -145,7 +157,7 @@ export const useAnimeOnlineStore = defineStore("anime-online", () => {
         ((source.kind === address.kind && source.url === address.url) || (identity &&
           source.catalogueLine?.providerId === identity.providerId && source.catalogueLine.lineKey === identity.lineKey)));
       const previous = current.sources[previousIndex];
-      const sourceLine = identity ?? (previous && isAvailable(previous) ? previous.catalogueLine : undefined);
+      const sourceLine = identity ?? previous?.catalogueLine;
       const source: AnimeOnlineSource = {
         ...address, id: previous?.id ?? newId(), mediaId, episodeId,
         label: label || previous?.label || (address.kind === "embed" ? "B 站公开投稿" : new URL(address.url).hostname),

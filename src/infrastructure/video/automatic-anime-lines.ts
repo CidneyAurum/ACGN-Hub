@@ -3,22 +3,17 @@ import { foldUnambiguousHanTitle } from "@/domain/han-title-variants";
 import type { Media } from "@/domain/media";
 import { MemoryCache } from "@/infrastructure/metadata/memory-cache";
 import { throwIfAborted } from "@/shared/abort-signals";
-import {
-  listAnimeFlowEpisode, resolveAnimeFlowLink, searchAnimeFlow, sevenColorEpisodePage,
-  type AnimeFlowWork,
-} from "./animeflow-catalogue";
+import { listAnimeFlowEpisode, searchAnimeFlow, type AnimeFlowWork } from "./animeflow-catalogue";
 import { parseAnimeOnlineUrl } from "./anime-online-sources";
 
-export const automaticAnimeProviderIds = ["girigiri", "7sefun"] as const;
-export type AutomaticAnimeProviderId = typeof automaticAnimeProviderIds[number];
+const providerId = "girigiri";
 
 export interface AutomaticAnimeLine {
   url: string;
   kind: "hls" | "direct";
   label: string;
-  providerId: AutomaticAnimeProviderId;
+  providerId: typeof providerId;
   lineKey: string;
-  pageUrl?: string;
 }
 
 interface TitleIdentity {
@@ -113,11 +108,11 @@ function matchingTitles(media: Media): TitleIdentity[] {
   return [...primary, ...aliases].filter((title) => title.season === season && title.part === part && title.compilation === compilation);
 }
 
-async function matchingWork(providerId: AutomaticAnimeProviderId, media: Media, signal?: AbortSignal): Promise<AnimeFlowWork | undefined> {
+async function matchingWork(media: Media, signal?: AbortSignal): Promise<AnimeFlowWork | undefined> {
   const identities = matchingTitles(media);
   if (!identities.length) return;
   const keys = new Set(identities.map(({ key }) => key));
-  const cacheKey = JSON.stringify([providerId, media.id, [...keys].sort()]);
+  const cacheKey = JSON.stringify([media.id, [...keys].sort()]);
   const cached = catalogues.get<AnimeFlowWork>(cacheKey);
   if (cached) return cached;
 
@@ -153,11 +148,11 @@ function lineLabel(name: string): string {
 }
 
 export async function lookupAutomaticAnimeLines(
-  providerId: AutomaticAnimeProviderId, media: Media, episodeNumber: number, signal?: AbortSignal,
+  media: Media, episodeNumber: number, signal?: AbortSignal,
 ): Promise<AutomaticAnimeLine[]> {
   throwIfAborted(signal);
   if (media.type !== "anime" || !isEpisodeNumber(episodeNumber)) return [];
-  const work = await matchingWork(providerId, media, signal);
+  const work = await matchingWork(media, signal);
   if (!work) return [];
   throwIfAborted(signal);
   const links = (await listAnimeFlowEpisode(providerId, work, episodeNumber, signal)).slice(0, maxLines)
@@ -166,31 +161,18 @@ export async function lookupAutomaticAnimeLines(
       return { entry, name, identity: compactCjk(name).toLowerCase().slice(0, 80) };
     });
   throwIfAborted(signal);
-  const results = await Promise.allSettled(links.map(async ({ entry, name, identity }, index): Promise<AutomaticAnimeLine | undefined> => {
-    const label = lineLabel(name);
-    const pageUrl = providerId === "7sefun" && entry.kind === "page" && entry.needsResolve
-      ? sevenColorEpisodePage(entry.url, work.id)?.href
-      : undefined;
-    if (entry.kind === "page" && !pageUrl) return;
-    const resolved = await resolveAnimeFlowLink(providerId, entry, signal);
-    const address = resolved?.kind === "video" ? parseAnimeOnlineUrl(resolved.url) : undefined;
-    if (!address || address.kind === "embed") return;
+  const distinct = new Map<string, AutomaticAnimeLine>();
+  for (const [index, { entry, name, identity }] of links.entries()) {
+    if (entry.kind !== "video") continue;
+    const address = parseAnimeOnlineUrl(entry.url);
+    if (!address || address.kind === "embed" || distinct.has(address.url)) continue;
     const key: (string | number)[] = [providerId, work.id, identity];
     // Indistinguishable upstream names cannot safely carry a preference across episodes.
     if (links.some((other, otherIndex) => otherIndex !== index && other.identity === identity)) key.push(episodeNumber, index);
-    return {
-      url: address.url, kind: address.kind, label, providerId,
+    distinct.set(address.url, {
+      url: address.url, kind: address.kind, label: lineLabel(name), providerId,
       lineKey: JSON.stringify(key),
-      ...(pageUrl ? { pageUrl } : {}),
-    };
-  }));
-  throwIfAborted(signal);
-  const distinct = new Map<string, AutomaticAnimeLine>();
-  for (const result of results) {
-    const line = result.status === "fulfilled" ? result.value : undefined;
-    if (line && !distinct.has(line.url)) distinct.set(line.url, line);
+    });
   }
-  const failure = results.find((result) => result.status === "rejected");
-  if (!distinct.size && failure) throw failure.reason;
   return [...distinct.values()];
 }

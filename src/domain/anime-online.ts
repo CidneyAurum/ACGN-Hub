@@ -1,7 +1,7 @@
 export type AnimeOnlineSourceKind = "direct" | "hls" | "embed";
 
 export interface AnimeOnlineCatalogueLine {
-  providerId: "girigiri" | "7sefun";
+  providerId: "girigiri";
   lineKey: string;
 }
 

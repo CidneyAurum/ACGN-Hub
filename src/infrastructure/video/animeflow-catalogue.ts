@@ -2,10 +2,10 @@ import { XMLParser } from "fast-xml-parser";
 import { isBangumiNumericId, isEpisodeNumber } from "@/domain/anime-episodes";
 import { decodeNovelEntities } from "@/infrastructure/sources/novel-text";
 import { throwIfAborted } from "@/shared/abort-signals";
-import { parseAnimeOnlineUrl, parseSevenColorMediaUrl } from "./anime-online-sources";
+import { parseAnimeOnlineUrl } from "./anime-online-sources";
 import { fetchBuiltinAnimeSource } from "./builtin-anime-transport";
 
-export type AnimeFlowSourceId = "girigiri" | "7sefun" | "age" | "xfdmnext";
+export type AnimeFlowSourceId = "girigiri" | "age" | "xfdmnext";
 
 export interface AnimeFlowWork {
   id: string;
@@ -18,24 +18,19 @@ export interface AnimeFlowEpisodeLink {
   line: string;
   url: string;
   kind: "video" | "page";
-  needsResolve?: true;
 }
 
 const girigiriApi = "https://m3u8.girigirilove.com/api.php/Vod/";
-const sevenHomepage = "https://www.7sefun.top";
 const ageHomepage = "https://www.agedm.io";
 const xfdmHomepage = "https://next.xifanacg.com";
 const xfdmApi = "https://api.xifanacg.com/rest/v1/rpc/";
 
 export const animeFlowSources = [
   { id: "girigiri", name: "girigiri 愛動漫", homepage: "https://ani.girigirilove.com" },
-  { id: "7sefun", name: "七色动漫", homepage: sevenHomepage },
   { id: "age", name: "AGE 动漫", homepage: ageHomepage },
   { id: "xfdmnext", name: "稀饭动漫", homepage: xfdmHomepage },
 ] as const satisfies readonly { id: AnimeFlowSourceId; name: string; homepage: string }[];
 
-const sevenDetailPath = /^\/voddetail\/([1-9]\d*)\.html$/;
-const sevenEpisodePath = /^\/vodplay\/([1-9]\d*)-\d+-\d+\.html$/;
 const ageDetailPath = /^\/detail\/([1-9]\d*)(?:\.html)?$/;
 const ageEpisodePath = /^\/play\/([1-9]\d*)(?:\.html)?$/;
 
@@ -70,12 +65,6 @@ function siteUrl(address: unknown, origin: string): URL | undefined {
     const url = new URL(address, origin);
     if (url.origin === origin && !url.username && !url.password) return url;
   } catch { return; }
-}
-
-export function sevenColorEpisodePage(address: string, workId?: string): URL | undefined {
-  const url = siteUrl(address, sevenHomepage);
-  const id = url && sevenEpisodePath.exec(url.pathname)?.[1];
-  if (url && id && !url.search && !url.hash && (workId === undefined || id === workId)) return url;
 }
 
 function mediaUrl(address: unknown): string | undefined {
@@ -160,23 +149,18 @@ function htmlText(node?: HtmlNode): string {
   return text(htmlContent(node));
 }
 
-function htmlWorks(body: string, sourceId: "7sefun" | "age"): AnimeFlowWork[] {
+function ageWorks(body: string): AnimeFlowWork[] {
   const nodes = descendants(readHtml(body));
   const seen = new Map<string, AnimeFlowWork>();
-  const origin = sourceId === "7sefun" ? sevenHomepage : ageHomepage;
-  const detailPath = sourceId === "7sefun" ? sevenDetailPath : ageDetailPath;
-  const sections = sourceId === "7sefun"
-    ? nodes.filter((node) => hasClass(node, "video") && hasClass(node, "anim"))
-    : nodes.filter((node) => attribute(node, "id") === "cata_video_list").flatMap((node) => descendants(node).filter(({ tag }) => tag === "h5"));
+  const sections = nodes.filter((node) => attribute(node, "id") === "cata_video_list")
+    .flatMap((node) => descendants(node).filter(({ tag }) => tag === "h5"));
   for (const section of sections) {
-    const parts = descendants(section);
-    const cardTitle = sourceId === "7sefun" ? htmlText(parts.find((node) => hasClass(node, "video-by"))) : "";
-    for (const anchor of parts.filter(({ tag }) => tag === "a")) {
-      const url = siteUrl(attribute(anchor, "href"), origin);
-      const id = url && numericId(detailPath.exec(url.pathname)?.[1]);
-      const title = cardTitle || htmlText(anchor) || text(attribute(anchor, "title"))
+    for (const anchor of descendants(section).filter(({ tag }) => tag === "a")) {
+      const url = siteUrl(attribute(anchor, "href"), ageHomepage);
+      const id = url && numericId(ageDetailPath.exec(url.pathname)?.[1]);
+      const title = htmlText(anchor) || text(attribute(anchor, "title"))
         || text(attribute(descendants(anchor).find(({ tag }) => tag === "img"), "alt"));
-      if (url && id && title && !seen.has(id)) seen.set(id, { id, title, pageUrl: origin + url.pathname });
+      if (url && id && title && !seen.has(id)) seen.set(id, { id, title, pageUrl: ageHomepage + url.pathname });
     }
   }
   return [...seen.values()];
@@ -193,18 +177,9 @@ export async function searchAnimeFlow(sourceId: AnimeFlowSourceId, keyword: stri
       const info = girigiriInfo(await fetchBuiltinAnimeSource(sourceId, url, { signal }));
       return records(info.rows).flatMap((row) => basicWork(row, "vod_id", "vod_name"));
     }
-    case "7sefun": {
-      const read = async (word: string) => {
-        const url = queryUrl(sevenHomepage + "/vodsearch/-------------.html", { wd: word });
-        return htmlWorks(await fetchBuiltinAnimeSource(sourceId, url, { signal }), sourceId);
-      };
-      const works = await read(query);
-      const compact = query.replace(/([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])\s+(?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/gu, "$1");
-      return works.length || compact === query ? works : read(compact);
-    }
     case "age": {
       const url = queryUrl(ageHomepage + "/search", { query });
-      return htmlWorks(await fetchBuiltinAnimeSource(sourceId, url, { signal }), sourceId);
+      return ageWorks(await fetchBuiltinAnimeSource(sourceId, url, { signal }));
     }
     case "xfdmnext": {
       const result = await xfdmRequest("search_animes", { search_term: query, page_number: 1, items_per_page: 24 }, signal);
@@ -229,26 +204,6 @@ function girigiriEpisodes(info: Record<string, unknown>, requested: number): Ani
     }
     return matching.size === 1 ? [...matching.values()] : [];
   });
-}
-
-function sevenEpisodes(body: string, id: string, requested: number): AnimeFlowEpisodeLink[] {
-  const matching = new Map<string, AnimeFlowEpisodeLink>();
-  for (const section of descendants(readHtml(body)).filter((node) => hasClass(node, "chat"))) {
-    let line = "";
-    for (const node of descendants(section)) {
-      if (hasClass(node, "chat-header")) line = htmlText(descendants(node).find((child) => hasClass(child, "chat-stream-bfq")));
-      if (!line || !hasClass(node, "vod-play-list-container")) continue;
-      for (const anchor of descendants(node).filter(({ tag }) => tag === "a")) {
-        const label = htmlText(anchor) || text(attribute(anchor, "title"));
-        if (episodeNumber(label) !== requested) continue;
-        const url = sevenColorEpisodePage(attribute(anchor, "href"), id);
-        if (url) {
-          matching.set(url.href, { label, line, url: url.href, kind: "page", needsResolve: true });
-        }
-      }
-    }
-  }
-  return [...matching.values()];
 }
 
 function ageEpisodes(body: string, id: string, requested: number): AnimeFlowEpisodeLink[] {
@@ -302,10 +257,6 @@ export async function listAnimeFlowEpisode(
       const info = girigiriInfo(await fetchBuiltinAnimeSource(sourceId, url, { signal }));
       return numericId(info.vod_id) === id ? girigiriEpisodes(info, requested) : [];
     }
-    case "7sefun": {
-      const url = `${sevenHomepage}/voddetail/${id}.html`;
-      return sevenEpisodes(await fetchBuiltinAnimeSource(sourceId, url, { signal }), id, requested);
-    }
     case "age": {
       const page = siteUrl(work.pageUrl, ageHomepage);
       const url = page && ageDetailPath.exec(page.pathname)?.[1] === id ? ageHomepage + page.pathname : `${ageHomepage}/detail/${id}`;
@@ -316,36 +267,4 @@ export async function listAnimeFlowEpisode(
       return numericId(record(detail.anime).id) === id ? xfdmEpisodes(detail, id, requested) : [];
     }
   }
-}
-
-function sevenMedia(body: string): string | undefined {
-  for (const script of descendants(readHtml(body)).filter(({ tag }) => tag === "script")) {
-    if (attribute(script, "src")) continue;
-    const raw = script.parts.filter((part): part is string => typeof part === "string").join("");
-    const assignment = /^\s*(?:var\s+)?player_aaaa\s*=\s*(\{[\s\S]*\})\s*;?\s*$/.exec(raw);
-    if (!assignment || assignment[1].length > 32_768) continue;
-    try {
-      const player = record(JSON.parse(assignment[1]));
-      if (player.flag !== "play" || Number(player.points ?? 0) !== 0 || typeof player.url !== "string" || player.url.length > 16_384) continue;
-      switch (String(player.encrypt ?? 0)) {
-        case "0": return parseSevenColorMediaUrl(player.url)?.url;
-        case "1": return parseSevenColorMediaUrl(decodeURIComponent(player.url))?.url;
-        case "2": return parseSevenColorMediaUrl(decodeURIComponent(atob(player.url)))?.url;
-      }
-    } catch { /* An unsupported player declaration does not provide a media URL. */ }
-  }
-}
-
-export async function resolveAnimeFlowLink(sourceId: AnimeFlowSourceId, entry: AnimeFlowEpisodeLink, signal?: AbortSignal): Promise<AnimeFlowEpisodeLink | undefined> {
-  throwIfAborted(signal);
-  if (entry.kind === "video") {
-    const url = sourceId === "7sefun" ? parseSevenColorMediaUrl(entry.url)?.url : mediaUrl(entry.url);
-    return url ? { ...entry, url } : undefined;
-  }
-  if (sourceId !== "7sefun" || !entry.needsResolve) return entry;
-  const url = sevenColorEpisodePage(entry.url);
-  if (!url) return;
-  const media = sevenMedia(await fetchBuiltinAnimeSource(sourceId, url.href, { signal }));
-  throwIfAborted(signal);
-  return { label: entry.label, line: entry.line, url: media ?? url.href, kind: media ? "video" : "page" };
 }

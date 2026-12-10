@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { onBeforeUnmount, ref } from "vue";
 import type { AnimeOnlineSourceInput } from "@/domain/anime-online";
-import { animeFlowSources, searchAnimeFlow, listAnimeFlowEpisode, resolveAnimeFlowLink } from "@/infrastructure/video/animeflow-catalogue";
+import { searchAnimeFlow, listAnimeFlowEpisode } from "@/infrastructure/video/animeflow-catalogue";
 import { parseAnimeOnlineUrl } from "@/infrastructure/video/anime-online-sources";
-import { automaticAnimeProviderIds, type AutomaticAnimeProviderId } from "@/infrastructure/video/automatic-anime-lines";
 import { isAnimeSourceTimeout } from "@/infrastructure/video/builtin-anime-transport";
 
 type SourceWork = Awaited<ReturnType<typeof searchAnimeFlow>>[number];
@@ -14,12 +13,8 @@ interface VideoEntry {
   kind: "direct" | "hls";
 }
 
-const catalogueSources = animeFlowSources.filter(({ id }) => automaticAnimeProviderIds.some((provider) => provider === id));
-
 const props = defineProps<{ title: string; episode?: number; saving?: boolean }>();
 const emit = defineEmits<{ play: [source: AnimeOnlineSourceInput] }>();
-const sourceId = ref<AutomaticAnimeProviderId>("girigiri");
-const selectedSource = computed(() => catalogueSources.find(({ id }) => id === sourceId.value));
 const keyword = ref(props.title);
 const matches = ref<SourceWork[]>([]);
 const selectedWork = ref<SourceWork>();
@@ -42,7 +37,6 @@ function resetResults(): void {
   loading.value = "";
 }
 
-watch(sourceId, resetResults, { flush: "sync" });
 onBeforeUnmount(() => request?.abort());
 
 async function perform<T>(status: string, action: (signal: AbortSignal) => Promise<T>, show: (value: T) => void): Promise<void> {
@@ -71,7 +65,7 @@ function search(): void {
   const query = keyword.value.trim().replace(/[!！?？。]+$/u, "").trim();
   if (!query || loading.value) return;
   resetResults();
-  void perform("正在查询作品…", (signal) => searchAnimeFlow(sourceId.value, query, signal), (result) => {
+  void perform("正在查询作品…", (signal) => searchAnimeFlow("girigiri", query, signal), (result) => {
     matches.value = result;
     searched.value = true;
   });
@@ -83,44 +77,30 @@ function loadEpisodes(work: SourceWork): void {
   selectedWork.value = work;
   entries.value = [];
   loaded.value = false;
-  const provider = sourceId.value;
-  void perform("正在读取本集视频…", async (signal) => {
-    const candidates = await listAnimeFlowEpisode(provider, work, episode, signal);
-    const results = await Promise.allSettled(candidates.map((entry) => resolveAnimeFlowLink(provider, entry, signal)));
-    const videos = results.flatMap((result): VideoEntry[] => {
-      if (result.status !== "fulfilled" || result.value?.kind !== "video") return [];
-      const { url, label, line } = result.value;
+  void perform("正在读取本集视频…", (signal) => listAnimeFlowEpisode("girigiri", work, episode, signal), (result) => {
+    entries.value = result.flatMap(({ kind, url, label, line }): VideoEntry[] => {
+      if (kind !== "video") return [];
       const address = parseAnimeOnlineUrl(url);
       return address && address.kind !== "embed" ? [{ url: address.url, kind: address.kind, label, line }] : [];
     });
-    const failure = results.find((result) => result.status === "rejected");
-    if (!videos.length && failure) throw failure.reason;
-    return videos;
-  }, (result) => {
-    entries.value = result;
     loaded.value = true;
   });
 }
 
 function play(entry: VideoEntry): void {
   if (props.saving || loading.value) return;
-  const label = [selectedSource.value?.name, entry.line, entry.label].filter(Boolean).join(" · ");
+  const label = ["girigiri 愛動漫", entry.line, entry.label].filter(Boolean).join(" · ");
   emit("play", { url: entry.url, kind: entry.kind, label });
 }
 </script>
 
 <template>
   <section class="catalogue-panel" aria-labelledby="animeflow-catalogue-heading">
-    <h3 id="animeflow-catalogue-heading">AnimeFlow 内置片源</h3>
+    <h3 id="animeflow-catalogue-heading">Giri 片源</h3>
     <p v-if="!episode">从选集列表选择一集，即可查找该集的线路。</p>
     <template v-else>
-      <label class="catalogue-source">片源
-        <select v-model="sourceId" aria-label="AnimeFlow 片源">
-          <option v-for="source in catalogueSources" :key="source.id" :value="source.id">{{ source.name }}</option>
-        </select>
-      </label>
       <form class="catalogue-search" @submit.prevent="search">
-        <input v-model="keyword" type="search" maxlength="160" aria-label="AnimeFlow 作品名称" placeholder="输入作品名称" />
+        <input v-model="keyword" type="search" maxlength="160" aria-label="Giri 作品名称" placeholder="输入作品名称" />
         <button type="submit" :disabled="!!loading || !keyword.trim()">搜索作品</button>
       </form>
       <p v-if="loading" role="status">{{ loading }}</p>
@@ -149,11 +129,10 @@ function play(entry: VideoEntry): void {
 .catalogue-panel p { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.55; }
 .catalogue-panel .catalogue-error { color: var(--red); overflow-wrap: anywhere; }
 .catalogue-search { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; align-items: end; }
-.catalogue-source { display: grid; gap: 4px; color: var(--text-muted); font-size: 12px; }
-.catalogue-source select, .catalogue-search input { width: 100%; min-width: 0; }
-.catalogue-panel :is(select, input, button) { min-height: 39px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface); color: var(--text-strong); font: inherit; font-size: 13px; }
+.catalogue-search input { width: 100%; min-width: 0; }
+.catalogue-panel :is(input, button) { min-height: 39px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface); color: var(--text-strong); font: inherit; font-size: 13px; }
 .catalogue-panel button:disabled { opacity: .6; }
-.catalogue-panel :is(select, input, button):focus-visible { outline: 2px solid var(--accent-deep); outline-offset: 2px; }
+.catalogue-panel :is(input, button):focus-visible { outline: 2px solid var(--accent-deep); outline-offset: 2px; }
 .catalogue-list { display: grid; gap: 5px; padding: 0; margin: 0; list-style: none; }
 .catalogue-matches { max-height: 200px; overflow-y: auto; }
 .catalogue-list button { display: grid; gap: 2px; width: 100%; min-height: 39px; align-content: center; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 7px; text-align: start; text-decoration: none; overflow-wrap: anywhere; }

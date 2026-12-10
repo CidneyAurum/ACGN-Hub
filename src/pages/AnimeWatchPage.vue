@@ -10,7 +10,7 @@ import { reachesAnimeWatchThreshold } from "@/domain/anime-playback";
 import type { Media } from "@/domain/media";
 import { loadAnimeEpisodes } from "@/infrastructure/metadata/anime-episode-catalogue";
 import { BangumiProvider } from "@/infrastructure/metadata/bangumi-provider";
-import { automaticAnimeProviderIds, lookupAutomaticAnimeLines, type AutomaticAnimeLine, type AutomaticAnimeProviderId } from "@/infrastructure/video/automatic-anime-lines";
+import { lookupAutomaticAnimeLines, type AutomaticAnimeLine } from "@/infrastructure/video/automatic-anime-lines";
 import { isAnimeSourceTimeout } from "@/infrastructure/video/builtin-anime-transport";
 import { useAnimeOnlineStore } from "@/stores/anime-online";
 import { useMediaLibraryStore } from "@/stores/media-library";
@@ -42,8 +42,8 @@ const actionError = ref("");
 const sourceBusy = ref(false);
 const rate = ref(1);
 const automaticLines = shallowRef<AutomaticAnimeLine[]>([]);
-const lookupPending = ref(0);
-const lookupFailures = shallowRef<Partial<Record<AutomaticAnimeProviderId, string>>>({});
+const lookupPending = ref(false);
+const lookupFailureMessage = ref("");
 let sourceMutation = 0;
 
 interface SourceScope { mediaId: string; episodeId: string }
@@ -79,18 +79,8 @@ const lineChoices = computed<LineChoice[]>(() => {
   }
   return choices;
 });
-const matchedProviderCount = computed(() => {
-  const providers = new Set<AutomaticAnimeProviderId>();
-  for (const { automatic, saved } of lineChoices.value) {
-    const provider = automatic?.providerId ?? saved?.catalogueLine?.providerId;
-    if (provider) providers.add(provider);
-  }
-  return providers.size;
-});
 const activeLineLabel = computed(() => lineChoices.value.find(isActiveLine)?.label
   ?? (lookupPending.value ? "正在找线路…" : "选择线路"));
-const lookupFailureMessage = computed(() => automaticAnimeProviderIds
-  .flatMap((provider) => lookupFailures.value[provider] ?? []).join("，"));
 const filteredEpisodes = computed(() => {
   const query = episodeQuery.value.trim();
   return query ? episodes.value.filter((entry) => String(entry.number).includes(query) || entry.title.includes(query)) : episodes.value;
@@ -227,20 +217,11 @@ function isCurrent(target: SourceScope): boolean {
 function shortLineLabel(label: string): string {
   const legacy = /^girigiri 愛動漫 · (chs|cht)(?: · .+)?$/i.exec(label);
   if (legacy) return `girigiri · ${legacy[1].toLowerCase() === "chs" ? "简中" : "繁中"}`;
-  return label.replace(/^七色动漫 · (?:七色)?(.+?) · 第?\s*\d+\s*集?$/, "七色 · $1");
+  return label;
 }
 
-const sourceNames: Record<AutomaticAnimeProviderId, string> = {
-  girigiri: "girigiri",
-  "7sefun": "七色",
-};
-
 function automaticLineLabel(line: AutomaticAnimeLine): string {
-  const provider = sourceNames[line.providerId];
-  const name = line.providerId === "7sefun"
-    ? line.label.replace(/^七色(?:[动動]漫)?\s*/u, "").replace(/^([a-z])\s*[线線]$/iu, (_, letter: string) => letter.toUpperCase() + "线")
-    : line.label;
-  return name ? `${provider} · ${name}` : provider;
+  return `girigiri · ${line.label}`;
 }
 
 function sameLine(saved: AnimeOnlineCatalogueLine | undefined, line: AutomaticAnimeLine): boolean {
@@ -254,8 +235,8 @@ function lineInput(line: AutomaticAnimeLine): AnimeOnlineSourceInput {
 function cancelLookup(): void {
   lineSearch?.controller.abort();
   lineSearch = undefined;
-  lookupPending.value = 0;
-  lookupFailures.value = {};
+  lookupPending.value = false;
+  lookupFailureMessage.value = "";
 }
 
 function currentLookup(search: LineSearch): boolean {
@@ -273,32 +254,21 @@ async function findLines(): Promise<void> {
   const search: LineSearch = { scope: target, controller: new AbortController() };
   lineSearch = search;
   const preferred = online.preferredLineFor(media.id) ?? selectedSource.value?.catalogueLine;
-  const providers = preferred
-    ? [preferred.providerId, ...automaticAnimeProviderIds.filter((provider) => provider !== preferred.providerId)]
-    : automaticAnimeProviderIds;
-  lookupPending.value = providers.length;
-  const requests = providers.map((provider) =>
-    lookupAutomaticAnimeLines(provider, media, episode.number, search.controller.signal).then((lines) => {
-      if (currentLookup(search)) automaticLines.value = [...automaticLines.value, ...lines];
-      return lines;
-    }).catch((cause): AutomaticAnimeLine[] => {
-      if (currentLookup(search)) {
-        const reason = isAnimeSourceTimeout(cause) ? "查询超时" : "查询失败";
-        lookupFailures.value = { ...lookupFailures.value, [provider]: sourceNames[provider] + reason };
-      }
-      return [];
-    }).finally(() => {
-      if (currentLookup(search)) lookupPending.value--;
-    }));
-
-  for (const request of requests) {
-    const lines = await request;
-    if (!currentLookup(search) || selectedSource.value || sourceBusy.value) return;
-    const first = lines.find((line) => sameLine(preferred, line)) ?? lines[0];
-    if (!first) continue;
-    await changeSource((scope) => online.saveSource(scope.mediaId, scope.episodeId, lineInput(first), { ifEmpty: true }));
+  lookupPending.value = true;
+  let lines: AutomaticAnimeLine[];
+  try {
+    lines = await lookupAutomaticAnimeLines(media, episode.number, search.controller.signal);
+  } catch (cause) {
+    if (currentLookup(search)) lookupFailureMessage.value = isAnimeSourceTimeout(cause) ? "Giri 查询超时" : "Giri 查询失败";
     return;
+  } finally {
+    if (currentLookup(search)) lookupPending.value = false;
   }
+  if (!currentLookup(search)) return;
+  automaticLines.value = lines;
+  if (selectedSource.value || sourceBusy.value) return;
+  const first = lines.find((line) => sameLine(preferred, line)) ?? lines[0];
+  if (first) await changeSource((scope) => online.saveSource(scope.mediaId, scope.episodeId, lineInput(first), { ifEmpty: true }));
 }
 
 function closeLines(restore = false): void {
@@ -530,13 +500,10 @@ onBeforeUnmount(() => {
         </header>
         <div ref="lineMenu" class="watch-line-menu" @keydown.esc.stop="closeLines(true)">
           <button ref="lineButton" class="watch-line-trigger" type="button" aria-label="切换线路" aria-controls="watch-lines"
-            :aria-expanded="lineOpen" :aria-describedby="matchedProviderCount > 1 ? 'watch-source-count' : undefined" @click="toggleLines">
+            :aria-expanded="lineOpen" @click="toggleLines">
             <span class="watch-line-caption">线路</span>
             <strong>{{ activeLineLabel }}</strong>
-            <span class="watch-line-meta">
-              <span v-if="matchedProviderCount > 1" id="watch-source-count">{{ matchedProviderCount }} 个源</span>
-              <span class="watch-chevron" aria-hidden="true"></span>
-            </span>
+            <span class="watch-chevron" aria-hidden="true"></span>
           </button>
           <div v-if="lineOpen" id="watch-lines" class="watch-lines" aria-label="本集播放线路">
             <ul v-if="lineChoices.length" class="watch-lines-list" aria-label="可用线路">
@@ -547,7 +514,7 @@ onBeforeUnmount(() => {
                 </button>
               </li>
             </ul>
-            <p v-if="lookupPending" role="status">正在查找其他片源…</p>
+            <p v-if="lookupPending" role="status">正在查询 Giri…</p>
             <p v-else-if="lookupFailureMessage" role="status">{{ lookupFailureMessage }}</p>
             <p v-else-if="!lineChoices.length">当前没有可用线路。</p>
             <div class="watch-line-actions">
@@ -618,7 +585,6 @@ onBeforeUnmount(() => {
 .watch-line-trigger { display: grid; width: 100%; min-height: 42px; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 9px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-raised); color: var(--text-strong); text-align: start; }
 .watch-line-trigger strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .watch-line-caption { color: var(--text-muted); font-size: 12px; }
-.watch-line-meta { display: flex; align-items: center; gap: 7px; color: var(--text-muted); font-size: 11px; white-space: nowrap; }
 .watch-chevron { width: 6px; height: 6px; border-right: 1.5px solid var(--text-muted); border-bottom: 1.5px solid var(--text-muted); transform: translateY(-2px) rotate(45deg); }
 .watch-line-trigger[aria-expanded='true'] .watch-chevron { transform: translateY(2px) rotate(225deg); }
 .watch-lines { position: absolute; z-index: 2; top: calc(100% + 5px); inset-inline: 0; display: grid; gap: 5px; padding: 5px; max-height: min(56vh, 340px); overflow-y: auto; border: 1px solid var(--border-strong); border-radius: 9px; background: var(--surface); box-shadow: var(--shadow-lift); }

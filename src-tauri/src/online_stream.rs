@@ -18,7 +18,6 @@ const MAX_PLAYLIST_BYTES: usize = 1024 * 1024;
 const MAX_PLAYLIST_ITEMS: usize = 12_000;
 const MAX_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_VIDEO_READ: u64 = 2 * 1024 * 1024;
-const MAX_SEVEN_COLOR_VIDEO_READ: u64 = 256 * 1024;
 const MAX_URL_BYTES: usize = 4096;
 const MAX_IN_FLIGHT: usize = 10;
 const PLAYLIST_TYPE: &str = "application/vnd.apple.mpegurl";
@@ -702,13 +701,7 @@ async fn serve(
     let _permit = IN_FLIGHT.acquire().await.map_err(|_| BUSY)?;
     let clip = resource.kind == RemoteKind::Video;
     let limit = if clip {
-        // This source uses a rate-limited redirect. Smaller reads let WebView
-        // buffer incrementally without waiting for a whole 2 MiB response.
-        if resource.url.host_str() == Some("mao6.jxdunrui.top") {
-            MAX_SEVEN_COLOR_VIDEO_READ
-        } else {
-            MAX_VIDEO_READ
-        }
+        MAX_VIDEO_READ
     } else {
         MAX_SEGMENT_BYTES
     };

@@ -31,20 +31,6 @@ fn source_path_id(path: &str, prefix: &str, suffix: &str) -> bool {
         .is_some_and(source_id)
 }
 
-fn seven_color_episode(path: &str) -> bool {
-    let Some(value) = path
-        .strip_prefix("/vodplay/")
-        .and_then(|value| value.strip_suffix(".html"))
-    else {
-        return false;
-    };
-    let mut pieces = value.split('-');
-    pieces.next().is_some_and(source_id)
-        && pieces.next().is_some_and(decimal)
-        && pieces.next().is_some_and(decimal)
-        && pieces.next().is_none()
-}
-
 fn allowed_request(
     provider: &str,
     url: &Url,
@@ -84,14 +70,6 @@ fn allowed_request(
             }
             _ => None,
         },
-        ("7sefun", "www.7sefun.top", "GET") if body.is_none() => {
-            let search = path == "/vodsearch/-------------.html"
-                && query.len() == 1
-                && value("wd").is_some_and(keyword);
-            let page = query.is_empty()
-                && (source_path_id(path, "/voddetail/", ".html") || seven_color_episode(path));
-            (search || page).then_some(SourceReply::Html)
-        }
         ("age", "www.agedm.io", "GET") if body.is_none() => {
             let search =
                 path == "/search" && query.len() == 1 && value("query").is_some_and(keyword);
@@ -220,26 +198,12 @@ mod tests {
             Some(SourceReply::Json)
         );
         assert_eq!(
-            get("7sefun", "https://www.7sefun.top/vodplay/1091-1-1.html"),
-            Some(SourceReply::Html)
-        );
-        assert_eq!(
             get("age", "https://www.agedm.io/detail/20230001"),
             Some(SourceReply::Html)
         );
         assert_eq!(get("girigiri", "https://m3u8.girigirilove.com/api.php/Vod/get_list?vod_name=x&offset=0&limit=24&extra=x"), None);
         assert_eq!(
-            get(
-                "7sefun",
-                "https://www.7sefun.top/vodplay/1091-1-1.html?redirect=elsewhere"
-            ),
-            None
-        );
-        assert_eq!(
-            get(
-                "7sefun",
-                "https://www.7sefun.example.org/vodplay/1091-1-1.html"
-            ),
+            get("7sefun", "https://www.7sefun.top/vodplay/1091-1-1.html"),
             None
         );
         let url = Url::parse("https://api.xifanacg.com/rest/v1/rpc/get_anime_detail").unwrap();

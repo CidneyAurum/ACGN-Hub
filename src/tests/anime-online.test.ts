@@ -128,37 +128,73 @@ describe("per-episode online source choices", () => {
     await expect(store.saveSource(mediaId, "11", { url: hlsUrl, catalogueLine: preferred }, { ifEmpty: true })).resolves.toMatchObject({ id: manual.id });
     expect(store.sourcesFor(mediaId, "11")).toHaveLength(1);
     const chosen = await store.saveSource(mediaId, "11", { url: hlsUrl, catalogueLine: preferred }, { rememberLine: true });
-    await store.saveSource(mediaId, "12", { url: hlsUrl, catalogueLine: { providerId: "7sefun", lineKey: "fallback" } }, { ifEmpty: true });
+    const fallback = { providerId: "girigiri", lineKey: "work:33:cht" } as const;
+    await store.saveSource(mediaId, "12", { url: hlsUrl, catalogueLine: fallback }, { ifEmpty: true });
     await expect(store.saveSource(mediaId, "11", { url: `${hlsUrl}?renew=1`, catalogueLine: preferred })).resolves.toMatchObject({ id: chosen.id });
     setActivePinia(createPinia());
     const restored = useAnimeOnlineStore();
     expect(restored.preferredLineFor(mediaId)).toEqual(preferred);
     expect(restored.selectedFor(mediaId, "11")).toMatchObject({ id: chosen.id, url: `${hlsUrl}?renew=1` });
-    expect(restored.selectedFor(mediaId, "12")?.catalogueLine?.providerId).toBe("7sefun");
+    expect(restored.selectedFor(mediaId, "12")?.catalogueLine).toEqual(fallback);
   });
 
-  it("replaces a legacy temporary Seven Color catalogue URL without losing its source ID or blocking manual URLs", async () => {
-    const line = { providerId: "7sefun", lineKey: "work:42:B" } as const;
-    const signed = `${directUrl}?dis_k=example&dis_t=1`;
-    const previous = { id: "legacy", mediaId, episodeId: "11", label: "七色 · B线", url: signed, kind: "direct", verifiedEpisode: true, catalogueLine: line };
-    const manualRow = { ...previous, id: "manual", episodeId: "12", catalogueLine: undefined };
+  it("retires marked Seven Color v1 records while preserving other choices and playback positions", async () => {
+    const retired = { providerId: "7sefun", lineKey: "work:42:B" } as const;
+    const giri = { providerId: "girigiri", lineKey: "work:33:chs" } as const;
+    const signed = directUrl + "?dis_k=example&dis_t=1";
+    const oldSigned = { id: "retired-signed", mediaId, episodeId: "11", label: "七色 · B线",
+      url: signed, kind: "direct", verifiedEpisode: true, catalogueLine: retired };
+    const oldPlain = { ...oldSigned, id: "retired-plain", episodeId: "12", url: directUrl };
+    const keptGiri = { ...oldSigned, id: "kept-giri", label: "Giri", url: hlsUrl, kind: "hls", catalogueLine: giri };
+    const manual = { ...oldSigned, id: "manual", episodeId: "13", catalogueLine: undefined };
+    const alternate = { ...manual, id: "alternate", label: "个人备用", url: directUrl };
+    const other = { ...keptGiri, id: "other", mediaId: "bangumi:125" };
     const state = JSON.stringify({
-      sources: [previous, manualRow],
-      selected: { [JSON.stringify([mediaId, "11"])]: previous.id, [JSON.stringify([mediaId, "12"])]: manualRow.id },
-      preferred: { [mediaId]: line },
+      sources: [oldSigned, keptGiri, oldPlain, alternate, manual, other],
+      selected: {
+        [JSON.stringify([mediaId, "11"])]: oldSigned.id,
+        [JSON.stringify([mediaId, "12"])]: oldPlain.id,
+        [JSON.stringify([mediaId, "13"])]: manual.id,
+        [JSON.stringify([other.mediaId, "11"])]: other.id,
+      },
+      preferred: { [mediaId]: retired, [other.mediaId]: giri },
     });
+    const positionKey = "acgn-hub.anime-online-position.v1:" + manual.id;
     records.set(animeOnlineStorageKey, state);
+    records.set(positionKey, "42.5");
     const store = useAnimeOnlineStore();
-    expect(store.sourcesFor(mediaId, "11")).toEqual([]);
-    expect(store.selectedFor(mediaId, "11")).toBeUndefined();
-    expect(store.selectedFor(mediaId, "12")?.url).toBe(signed);
-    expect(store.preferredLineFor(mediaId)).toEqual(line);
+
+    expect(store.readable).toBe(true);
+    expect(store.sourcesFor(mediaId, "11").map((source) => source.id)).toEqual([keptGiri.id]);
+    expect(store.selectedFor(mediaId, "11")).toMatchObject({ id: keptGiri.id, verifiedEpisode: true, catalogueLine: giri });
+    expect(store.sourcesFor(mediaId, "12")).toEqual([]);
+    expect(store.selectedFor(mediaId, "12")).toBeUndefined();
+    expect(store.selectedFor(mediaId, "13")).toMatchObject({ id: manual.id, label: manual.label, url: signed });
+    expect(store.selectedFor(other.mediaId, "11")?.id).toBe(other.id);
+    expect(store.preferredLineFor(mediaId)).toBeUndefined();
+    expect(store.preferredLineFor(other.mediaId)).toEqual(giri);
+    expect(storage.setItem).not.toHaveBeenCalled();
     expect(records.get(animeOnlineStorageKey)).toBe(state);
-    await expect(store.saveSource(mediaId, "11", { url: signed, catalogueLine: line })).rejects.toThrow("没有可保存的视频地址");
-    await expect(store.saveSource(mediaId, "11", { url: directUrl, catalogueLine: line }, { ifEmpty: true })).resolves.toMatchObject({
-      id: previous.id, url: directUrl, verifiedEpisode: true, catalogueLine: line,
+
+    await expect(store.saveSource(mediaId, "13", { url: signed, label: manual.label })).resolves.toMatchObject({
+      id: manual.id, label: manual.label, url: signed, verifiedEpisode: true,
     });
-    expect(store.selectedFor(mediaId, "11")?.url).toBe(directUrl);
+    const normalized = JSON.parse(records.get(animeOnlineStorageKey)!);
+    expect(normalized.sources.map(({ id }: { id: string }) => id)).toEqual([keptGiri.id, alternate.id, manual.id, other.id]);
+    expect(normalized.selected).toEqual({
+      [JSON.stringify([mediaId, "13"])]: manual.id,
+      [JSON.stringify([other.mediaId, "11"])]: other.id,
+    });
+    expect(normalized.preferred).toEqual({ [other.mediaId]: giri });
+    expect(records.get(positionKey)).toBe("42.5");
+
+    const replacement = await store.saveSource(mediaId, "12", { url: hlsUrl, catalogueLine: giri }, { ifEmpty: true });
+    expect(replacement.id).not.toBe(oldPlain.id);
+    setActivePinia(createPinia());
+    const restored = useAnimeOnlineStore();
+    expect(restored.selectedFor(mediaId, "11")?.id).toBe(keptGiri.id);
+    expect(restored.selectedFor(mediaId, "12")).toEqual(replacement);
+    expect(restored.selectedFor(mediaId, "13")?.id).toBe(manual.id);
   });
 
   it("reports unreadable configuration separately and preserves raw records rather than clearing it", async () => {
