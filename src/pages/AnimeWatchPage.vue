@@ -79,19 +79,24 @@ const lineChoices = computed<LineChoice[]>(() => {
   }
   return choices;
 });
-const playableProviders = computed(() => new Set<AutomaticAnimeProviderId>(lineChoices.value
-  .map(({ automatic, saved }) => automatic?.providerId ?? saved?.catalogueLine?.providerId)
-  .filter((provider) => provider !== undefined)));
 const websiteLines = computed(() => {
-  const byProvider = new Map<AutomaticAnimeProviderId, AutomaticAnimeWebLine>();
+  const playablePages = new Set(automaticLines.value.flatMap((line) => line.kind !== "page" && line.pageUrl ? [line.pageUrl] : []));
+  const pages = new Map<string, AutomaticAnimeWebLine>();
   for (const line of automaticLines.value) {
-    if (line.kind === "page" && !playableProviders.value.has(line.providerId) && !byProvider.has(line.providerId)) {
-      byProvider.set(line.providerId, line);
-    }
+    if (line.kind !== "page" || playablePages.has(line.url)) continue;
+    const key = line.providerId === "7sefun" ? line.url : line.providerId;
+    if (!pages.has(key)) pages.set(key, line);
   }
-  return [...byProvider.values()];
+  return [...pages.values()];
 });
-const matchedProviderCount = computed(() => playableProviders.value.size + websiteLines.value.length);
+const matchedProviderCount = computed(() => {
+  const providers = new Set<AutomaticAnimeProviderId>(websiteLines.value.map((line) => line.providerId));
+  for (const { automatic, saved } of lineChoices.value) {
+    const provider = automatic?.providerId ?? saved?.catalogueLine?.providerId;
+    if (provider) providers.add(provider);
+  }
+  return providers.size;
+});
 const activeLineLabel = computed(() => lineChoices.value.find(isActiveLine)?.label
   ?? (lookupPending.value ? "正在找线路…" : "选择线路"));
 const filteredEpisodes = computed(() => {
@@ -240,9 +245,11 @@ const sourceNames: Record<AutomaticAnimeProviderId, string> = {
   xfdmnext: "稀饭动漫",
 };
 
-function automaticLineLabel(line: AutomaticAnimeVideoLine): string {
+function automaticLineLabel(line: AutomaticAnimeLine): string {
   const provider = sourceNames[line.providerId];
-  const name = line.providerId === "7sefun" ? line.label.replace(/^七色(?:动漫)?\s*/, "") : line.label;
+  const name = line.providerId === "7sefun"
+    ? line.label.replace(/^七色(?:[动動]漫)?\s*/u, "").replace(/^([a-z])\s*[线線]$/iu, (_, letter: string) => letter.toUpperCase() + "线")
+    : line.label;
   return name ? `${provider} · ${name}` : provider;
 }
 
@@ -547,9 +554,9 @@ onBeforeUnmount(() => {
               </li>
             </ul>
             <ul v-if="websiteLines.length" class="watch-lines-list watch-website-lines" aria-label="网页播放">
-              <li v-for="line in websiteLines" :key="line.providerId">
+              <li v-for="line in websiteLines" :key="line.url">
                 <a :href="line.url" target="_blank" rel="noopener noreferrer">
-                  <span>{{ sourceNames[line.providerId] }} · 网页播放</span><span aria-hidden="true">↗</span>
+                  <span>{{ line.providerId === '7sefun' ? automaticLineLabel(line) : sourceNames[line.providerId] }} · 网页播放</span><span aria-hidden="true">↗</span>
                 </a>
               </li>
             </ul>

@@ -163,20 +163,42 @@ describe("automatic anime lines", () => {
     expect(resolve).not.toHaveBeenCalled();
   });
 
-  it("keeps the other seven-color lines when one resolver fails", async () => {
+  it("keeps the original seven-color episode page and other lines when one resolver times out", async () => {
     const target = media("七色作品");
     const available = { ...sevenPage, line: "七色线路 B", url: "https://www.7sefun.top/vodplay/42-2-2.html" };
     const external = { ...sevenPage, line: "七色线路 C", url: "https://www.7sefun.top/vodplay/42-3-2.html" };
     search.mockResolvedValue([{ id: "42", title: target.title }]);
     episodes.mockResolvedValue([sevenPage, available, external]);
     resolve.mockImplementation(async (_provider, entry) => {
-      if (entry === sevenPage) throw new Error("片源超时");
+      if (entry === sevenPage) throw new DOMException("片源超时", "TimeoutError");
       return entry === available ? main : entry;
     });
     await expect(lookupAutomaticAnimeLines("7sefun", target, 2)).resolves.toEqual([
+      { url: sevenPage.url, label: sevenPage.line, providerId: "7sefun", kind: "page" },
       { url: main.url, label: available.line, providerId: "7sefun", kind: "hls", pageUrl: available.url, lineKey: expect.any(String) },
       { url: external.url, label: external.line, providerId: "7sefun", kind: "page" },
     ]);
+  });
+
+  it.each([
+    ["a network error", new TypeError("片源网络错误")],
+    ["no resolved link", undefined],
+    ["an invalid media address", { ...main, url: "http://video.example.test/2.mp4" }],
+    ["an unrelated webpage", { ...sevenPage, url: "https://www.7sefun.top/vodplay/43-1-2.html" }],
+  ] as const)("keeps only the validated original seven-color episode page after %s", async (_reason, outcome) => {
+    const target = media("七色线路回退");
+    const otherWork = { ...sevenPage, url: "https://www.7sefun.top/vodplay/43-1-2.html" };
+    const unexpectedQuery = { ...sevenPage, url: sevenPage.url + "?next=unknown" };
+    search.mockResolvedValue([{ id: "42", title: target.title }]);
+    episodes.mockResolvedValue([sevenPage, otherWork, unexpectedQuery]);
+    if (outcome instanceof Error) resolve.mockRejectedValueOnce(outcome);
+    else resolve.mockResolvedValueOnce(outcome);
+
+    await expect(lookupAutomaticAnimeLines("7sefun", target, 2)).resolves.toEqual([
+      { url: sevenPage.url, label: sevenPage.line, providerId: "7sefun", kind: "page" },
+    ]);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith("7sefun", sevenPage, undefined);
   });
 
   it("rejects an episode lookup when the caller aborts a seven-color resolver", async () => {

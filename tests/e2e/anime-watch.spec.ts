@@ -400,7 +400,8 @@ test("finds four catalogues on entry and combines in-app lines with original-sit
   }
 
   await expect(sevenLine).toBeVisible();
-  await expect(lineMenu.getByText("七色 · A线", { exact: true })).toHaveCount(0);
+  await expect(lineMenu.getByRole("link", { name: "七色 · A线 · 网页播放", exact: true })).toHaveAttribute("href", brokenSevenPage);
+  await expect(lineMenu.getByRole("link", { name: "七色 · B线 · 网页播放", exact: true })).toHaveCount(0);
   await expect(video).toHaveAttribute("src", primaryStream);
   await sevenLine.click();
   await expect(lineMenu).toBeHidden();
@@ -477,12 +478,18 @@ test("remembers a seven-color line across episodes and ignores a previous episod
   }
 });
 
-test("uses the public backup catalogue and offers a matching original-site page", async ({ page }) => {
+test("uses the public backup catalogue and keeps both seven-color original-site lines", async ({ page }) => {
   const requestedStreams = await mockDirectStreams(page);
-  const originalSevenPath = "/vodplay/77-1-3.html";
-  const directSevenPath = "/vodplay/77-1-12.html";
-  await mockSevenCatalogue(page, [{ name: "B线", episodePaths: [originalSevenPath, directSevenPath] }]);
-  await page.route(sevenOrigin + originalSevenPath, (route) => route.fulfill(html("<main>原站播放器</main>")));
+  const originalSevenAPath = "/vodplay/77-1-3.html";
+  const originalSevenBPath = "/vodplay/77-2-8.html";
+  const directSevenPath = "/vodplay/77-2-12.html";
+  await mockSevenCatalogue(page, [
+    { name: "A线", episodePaths: [originalSevenAPath] },
+    { name: "B线", episodePaths: [originalSevenBPath, directSevenPath] },
+  ]);
+  for (const path of [originalSevenAPath, originalSevenBPath]) {
+    await page.route(sevenOrigin + path, (route) => route.fulfill(html("<main>原站播放器</main>")));
+  }
   await page.route(sevenOrigin + directSevenPath, (route) => route.fulfill(html(sevenPlayer(nextAlternativeStream))));
 
   const { player, video, lineTrigger, lineMenu, lineList, episode } = watchControls(page);
@@ -502,6 +509,36 @@ test("uses the public backup catalogue and offers a matching original-site page"
   await expect(player.getByText("本集可在原站播放")).toBeVisible();
   await expect(video).toHaveCount(0);
   await lineTrigger.click();
-  await expect(lineMenu.getByRole("link", { name: /七色 · 网页播放/ })).toHaveAttribute("href", sevenOrigin + originalSevenPath);
+  const webLines = lineMenu.getByRole("list", { name: "网页播放", exact: true });
+  await expect(webLines.getByRole("link")).toHaveCount(2);
+  await expect(webLines.getByRole("link", { name: "七色 · A线 · 网页播放", exact: true })).toHaveAttribute("href", sevenOrigin + originalSevenAPath);
+  await expect(webLines.getByRole("link", { name: "七色 · B线 · 网页播放", exact: true })).toHaveAttribute("href", sevenOrigin + originalSevenBPath);
   await expect(page.getByRole("button", { name: "标为已看", exact: true })).toHaveAttribute("aria-pressed", "false");
+});
+
+test("keeps the seven-color B original-site link when resolving it fails beside a playable A line", async ({ page }) => {
+  const requestedStreams = await mockDirectStreams(page);
+  const directSevenPath = "/vodplay/77-1-12.html";
+  const brokenSevenPath = "/vodplay/77-2-8.html";
+  await mockSevenCatalogue(page, [
+    { name: "A线", episodePaths: [undefined, directSevenPath] },
+    { name: "B线", episodePaths: [undefined, brokenSevenPath] },
+  ]);
+  await page.route(sevenOrigin + directSevenPath, (route) => route.fulfill(html(sevenPlayer(nextPrimaryStream))));
+  await page.route(sevenOrigin + brokenSevenPath, (route) => route.fulfill(html("")));
+
+  const { video, lineTrigger, lineMenu, lineList, episode } = watchControls(page);
+  await page.goto(watchRoute + "?episode=8002");
+  await expect(episode(2)).toHaveAttribute("aria-current", "true");
+  await expect(video).toHaveAttribute("src", nextPrimaryStream);
+  await expect(video).toHaveJSProperty("videoWidth", 96);
+  await lineTrigger.click();
+
+  await expect(lineList.getByRole("button", { name: "七色 · A线", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(lineList.getByRole("button", { name: "七色 · B线", exact: true })).toHaveCount(0);
+  const sevenB = lineMenu.getByRole("link", { name: "七色 · B线 · 网页播放", exact: true });
+  await expect(sevenB).toHaveAttribute("href", sevenOrigin + brokenSevenPath);
+  await expect(sevenB).toHaveAttribute("target", "_blank");
+  await expect(lineMenu.getByRole("link", { name: "七色 · A线 · 网页播放", exact: true })).toHaveCount(0);
+  expect([...requestedStreams]).toEqual([nextPrimaryStream]);
 });

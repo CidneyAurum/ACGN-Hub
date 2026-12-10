@@ -188,7 +188,7 @@ async function resolveEpisodeEntry(
   } catch (error) {
     throwIfAborted(signal);
     if (providerId !== "7sefun") throw error;
-    // One failed Seven Color player page should not discard other lines for the episode.
+    // The validated episode page remains usable when public media resolution fails.
   }
 }
 
@@ -209,17 +209,12 @@ export async function lookupAutomaticAnimeLines(
   const lines = await Promise.all(links.map(async ({ entry, name, identity }, index): Promise<AutomaticAnimeLine | undefined> => {
     const label = lineLabel(name);
     const pageUrl = entry.kind === "page" ? episodePageUrl(providerId, work.id, entry.url) : undefined;
-    if (entry.kind === "page") {
-      if (!pageUrl) return;
-      if (!entry.needsResolve || providerId !== "7sefun") return { url: pageUrl, kind: "page", label, providerId };
-    }
+    const page: AutomaticAnimeWebLine | undefined = pageUrl ? { url: pageUrl, kind: "page", label, providerId } : undefined;
+    if (entry.kind === "page" && (!page || !entry.needsResolve || providerId !== "7sefun")) return page;
     if (providerId !== "girigiri" && providerId !== "7sefun") return;
     const resolved = await resolveEpisodeEntry(providerId, entry, signal);
-    if (resolved?.kind === "page" && pageUrl && episodePageUrl(providerId, work.id, resolved.url) === pageUrl) {
-      return { url: pageUrl, kind: "page", label, providerId };
-    }
     const address = resolved?.kind === "video" ? parseAnimeOnlineUrl(resolved.url) : undefined;
-    if (!address || address.kind === "embed") return;
+    if (!address || address.kind === "embed") return page;
     const key: (string | number)[] = [providerId, work.id, identity];
     // Indistinguishable upstream names cannot safely carry a preference across episodes.
     if (links.some((other, otherIndex) => otherIndex !== index && other.identity === identity)) key.push(episodeNumber, index);
