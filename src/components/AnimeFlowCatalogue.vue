@@ -4,6 +4,7 @@ import type { AnimeOnlineSourceInput } from "@/domain/anime-online";
 import { animeFlowSources, searchAnimeFlow, listAnimeFlowEpisode, resolveAnimeFlowLink } from "@/infrastructure/video/animeflow-catalogue";
 import { parseAnimeOnlineUrl } from "@/infrastructure/video/anime-online-sources";
 import { automaticAnimeProviderIds, type AutomaticAnimeProviderId } from "@/infrastructure/video/automatic-anime-lines";
+import { isAnimeSourceTimeout } from "@/infrastructure/video/builtin-anime-transport";
 
 type SourceWork = Awaited<ReturnType<typeof searchAnimeFlow>>[number];
 interface VideoEntry {
@@ -55,7 +56,8 @@ async function perform<T>(status: string, action: (signal: AbortSignal) => Promi
     if (request === operation && !operation.signal.aborted) show(result);
   } catch (cause) {
     if (request === operation && !operation.signal.aborted) {
-      error.value = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "片源暂时无法连接。";
+      error.value = isAnimeSourceTimeout(cause) ? "片源查询超时，请重试。"
+        : cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "片源暂时无法连接。";
     }
   } finally {
     if (request === operation) {
@@ -85,12 +87,15 @@ function loadEpisodes(work: SourceWork): void {
   void perform("正在读取本集视频…", async (signal) => {
     const candidates = await listAnimeFlowEpisode(provider, work, episode, signal);
     const results = await Promise.allSettled(candidates.map((entry) => resolveAnimeFlowLink(provider, entry, signal)));
-    return results.flatMap((result): VideoEntry[] => {
+    const videos = results.flatMap((result): VideoEntry[] => {
       if (result.status !== "fulfilled" || result.value?.kind !== "video") return [];
       const { url, label, line } = result.value;
       const address = parseAnimeOnlineUrl(url);
       return address && address.kind !== "embed" ? [{ url: address.url, kind: address.kind, label, line }] : [];
     });
+    const failure = results.find((result) => result.status === "rejected");
+    if (!videos.length && failure) throw failure.reason;
+    return videos;
   }, (result) => {
     entries.value = result;
     loaded.value = true;

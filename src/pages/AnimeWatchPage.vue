@@ -11,6 +11,7 @@ import type { Media } from "@/domain/media";
 import { loadAnimeEpisodes } from "@/infrastructure/metadata/anime-episode-catalogue";
 import { BangumiProvider } from "@/infrastructure/metadata/bangumi-provider";
 import { automaticAnimeProviderIds, lookupAutomaticAnimeLines, type AutomaticAnimeLine, type AutomaticAnimeProviderId } from "@/infrastructure/video/automatic-anime-lines";
+import { isAnimeSourceTimeout } from "@/infrastructure/video/builtin-anime-transport";
 import { useAnimeOnlineStore } from "@/stores/anime-online";
 import { useMediaLibraryStore } from "@/stores/media-library";
 import { useMediaTitlesStore } from "@/stores/media-titles";
@@ -42,6 +43,7 @@ const sourceBusy = ref(false);
 const rate = ref(1);
 const automaticLines = shallowRef<AutomaticAnimeLine[]>([]);
 const lookupPending = ref(0);
+const lookupFailures = shallowRef<Partial<Record<AutomaticAnimeProviderId, string>>>({});
 let sourceMutation = 0;
 
 interface SourceScope { mediaId: string; episodeId: string }
@@ -87,6 +89,8 @@ const matchedProviderCount = computed(() => {
 });
 const activeLineLabel = computed(() => lineChoices.value.find(isActiveLine)?.label
   ?? (lookupPending.value ? "正在找线路…" : "选择线路"));
+const lookupFailureMessage = computed(() => automaticAnimeProviderIds
+  .flatMap((provider) => lookupFailures.value[provider] ?? []).join("，"));
 const filteredEpisodes = computed(() => {
   const query = episodeQuery.value.trim();
   return query ? episodes.value.filter((entry) => String(entry.number).includes(query) || entry.title.includes(query)) : episodes.value;
@@ -251,6 +255,7 @@ function cancelLookup(): void {
   lineSearch?.controller.abort();
   lineSearch = undefined;
   lookupPending.value = 0;
+  lookupFailures.value = {};
 }
 
 function currentLookup(search: LineSearch): boolean {
@@ -276,7 +281,13 @@ async function findLines(): Promise<void> {
     lookupAutomaticAnimeLines(provider, media, episode.number, search.controller.signal).then((lines) => {
       if (currentLookup(search)) automaticLines.value = [...automaticLines.value, ...lines];
       return lines;
-    }).catch((): AutomaticAnimeLine[] => []).finally(() => {
+    }).catch((cause): AutomaticAnimeLine[] => {
+      if (currentLookup(search)) {
+        const reason = isAnimeSourceTimeout(cause) ? "查询超时" : "查询失败";
+        lookupFailures.value = { ...lookupFailures.value, [provider]: sourceNames[provider] + reason };
+      }
+      return [];
+    }).finally(() => {
       if (currentLookup(search)) lookupPending.value--;
     }));
 
@@ -490,7 +501,7 @@ onBeforeUnmount(() => {
           </div>
           <div v-else class="watch-stage-message">
             <AppIcon name="film" :size="25" />
-            <strong>{{ currentEpisode && isScheduled(currentEpisode) ? '该集尚未放送' : currentEpisode ? '没有找到可播放线路' : '选择剧集即可播放' }}</strong>
+            <strong>{{ lookupFailureMessage || (currentEpisode && isScheduled(currentEpisode) ? '该集尚未放送' : currentEpisode ? '没有找到可播放线路' : '选择剧集即可播放') }}</strong>
             <div class="watch-actions">
               <button v-if="currentEpisode && !isScheduled(currentEpisode)" class="watch-button" type="button" @click="findLines">重新查找</button>
               <button class="watch-button" type="button" @click="openMore('address')">添加地址</button>
@@ -537,6 +548,7 @@ onBeforeUnmount(() => {
               </li>
             </ul>
             <p v-if="lookupPending" role="status">正在查找其他片源…</p>
+            <p v-else-if="lookupFailureMessage" role="status">{{ lookupFailureMessage }}</p>
             <p v-else-if="!lineChoices.length">当前没有可用线路。</p>
             <div class="watch-line-actions">
               <button v-if="currentEpisode && !isScheduled(currentEpisode)" type="button" :disabled="!!lookupPending" @click="findLines">重新查找</button>

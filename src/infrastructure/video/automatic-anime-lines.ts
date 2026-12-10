@@ -5,7 +5,7 @@ import { MemoryCache } from "@/infrastructure/metadata/memory-cache";
 import { throwIfAborted } from "@/shared/abort-signals";
 import {
   listAnimeFlowEpisode, resolveAnimeFlowLink, searchAnimeFlow, sevenColorEpisodePage,
-  type AnimeFlowEpisodeLink, type AnimeFlowWork,
+  type AnimeFlowWork,
 } from "./animeflow-catalogue";
 import { parseAnimeOnlineUrl } from "./anime-online-sources";
 
@@ -152,17 +152,6 @@ function lineLabel(name: string): string {
   return [...name].slice(0, 24).join("") || "线路";
 }
 
-async function resolveEpisodeEntry(
-  providerId: AutomaticAnimeProviderId, entry: AnimeFlowEpisodeLink, signal?: AbortSignal,
-): Promise<AnimeFlowEpisodeLink | undefined> {
-  try {
-    return await resolveAnimeFlowLink(providerId, entry, signal);
-  } catch (error) {
-    throwIfAborted(signal);
-    if (providerId !== "7sefun") throw error;
-  }
-}
-
 export async function lookupAutomaticAnimeLines(
   providerId: AutomaticAnimeProviderId, media: Media, episodeNumber: number, signal?: AbortSignal,
 ): Promise<AutomaticAnimeLine[]> {
@@ -177,13 +166,13 @@ export async function lookupAutomaticAnimeLines(
       return { entry, name, identity: compactCjk(name).toLowerCase().slice(0, 80) };
     });
   throwIfAborted(signal);
-  const lines = await Promise.all(links.map(async ({ entry, name, identity }, index): Promise<AutomaticAnimeLine | undefined> => {
+  const results = await Promise.allSettled(links.map(async ({ entry, name, identity }, index): Promise<AutomaticAnimeLine | undefined> => {
     const label = lineLabel(name);
     const pageUrl = providerId === "7sefun" && entry.kind === "page" && entry.needsResolve
       ? sevenColorEpisodePage(entry.url, work.id)?.href
       : undefined;
     if (entry.kind === "page" && !pageUrl) return;
-    const resolved = await resolveEpisodeEntry(providerId, entry, signal);
+    const resolved = await resolveAnimeFlowLink(providerId, entry, signal);
     const address = resolved?.kind === "video" ? parseAnimeOnlineUrl(resolved.url) : undefined;
     if (!address || address.kind === "embed") return;
     const key: (string | number)[] = [providerId, work.id, identity];
@@ -197,8 +186,11 @@ export async function lookupAutomaticAnimeLines(
   }));
   throwIfAborted(signal);
   const distinct = new Map<string, AutomaticAnimeLine>();
-  for (const line of lines) {
+  for (const result of results) {
+    const line = result.status === "fulfilled" ? result.value : undefined;
     if (line && !distinct.has(line.url)) distinct.set(line.url, line);
   }
+  const failure = results.find((result) => result.status === "rejected");
+  if (!distinct.size && failure) throw failure.reason;
   return [...distinct.values()];
 }

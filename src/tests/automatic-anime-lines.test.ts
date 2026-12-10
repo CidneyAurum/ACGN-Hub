@@ -168,8 +168,18 @@ describe("automatic anime lines", () => {
     ]);
   });
 
+  it("propagates a seven-color network failure when no playable line resolved", async () => {
+    const target = media("暂时无法连接的作品");
+    const pageOnly = { ...sevenPage, line: "七色线路 B", url: "https://www.7sefun.top/vodplay/42-2-2.html" };
+    const failure = new DOMException("片源超时", "TimeoutError");
+    search.mockResolvedValue([{ id: "42", title: target.title }]);
+    episodes.mockResolvedValue([sevenPage, pageOnly]);
+    resolve.mockRejectedValueOnce(failure);
+
+    await expect(lookupAutomaticAnimeLines("7sefun", target, 2)).rejects.toBe(failure);
+  });
+
   it.each([
-    ["a network error", new TypeError("片源网络错误")],
     ["no resolved link", undefined],
     ["an invalid media address", { ...main, url: "http://video.example.test/2.mp4" }],
     ["an unrelated webpage", { ...sevenPage, url: "https://www.7sefun.top/vodplay/43-1-2.html" }],
@@ -185,8 +195,7 @@ describe("automatic anime lines", () => {
     ].map((url) => ({ ...sevenPage, url }));
     search.mockResolvedValue([{ id: "42", title: target.title }]);
     episodes.mockResolvedValue([sevenPage, ...invalidPages]);
-    if (outcome instanceof Error) resolve.mockRejectedValueOnce(outcome);
-    else resolve.mockResolvedValueOnce(outcome);
+    resolve.mockResolvedValueOnce(outcome);
 
     await expect(lookupAutomaticAnimeLines("7sefun", target, 2)).resolves.toEqual([]);
     expect(resolve).toHaveBeenCalledExactlyOnceWith("7sefun", sevenPage, undefined);

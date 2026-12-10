@@ -366,6 +366,47 @@ test("lists resolved video lines while the active Giri line keeps playing", asyn
   await expect.poll(() => [...requestedStreams].sort()).toEqual([alternativeStream, primaryStream]);
 });
 
+test("shows a failed Seven Color search and can recover it without interrupting Giri", async ({ page }) => {
+  await mockDirectStreams(page);
+  await mockGirigiriMainLine(page, [primaryStream]);
+  const episodePath = "/vodplay/77-2-7.html";
+  await mockSevenCatalogue(page, [{ name: "B线", episodePaths: [episodePath] }]);
+  await page.route(sevenOrigin + episodePath, (route) => route.fulfill(html(sevenPlayer(alternativeStream))));
+  const searchCountKey = "playwright.seven-search-count";
+  await page.addInitScript(({ origin, searchCountKey }) => {
+    const originalFetch = window.fetch.bind(window);
+    let searches = 0;
+    window.fetch = (input, init) => {
+      if (String(input).startsWith(origin + "/vodsearch/-------------.html?")) {
+        sessionStorage.setItem(searchCountKey, String(++searches));
+        if (searches <= 2) return Promise.reject(new TypeError("Failed to fetch"));
+      }
+      return originalFetch(input, init);
+    };
+  }, { origin: sevenOrigin, searchCountKey });
+  const searchCount = () => page.evaluate((key) => Number(sessionStorage.getItem(key)), searchCountKey);
+
+  const { player, video, lineTrigger, lineMenu, lineList } = watchControls(page);
+  await page.goto(watchRoute);
+  await expect(video).toHaveAttribute("src", primaryStream);
+  await expect(video).toHaveJSProperty("videoWidth", 96);
+  await lineTrigger.click();
+  await expect(lineMenu.getByRole("status")).toHaveText("七色查询失败");
+  await expect(lineList.getByRole("button")).toHaveCount(1);
+  expect(await searchCount()).toBe(2);
+
+  await lineMenu.getByRole("button", { name: "重新查找", exact: true }).click();
+  const seven = lineList.getByRole("button", { name: "七色 · B线", exact: true });
+  await expect(seven).toBeVisible();
+  await expect(lineMenu.getByRole("status")).toHaveCount(0);
+  expect(await searchCount()).toBe(3);
+  await expect(video).toHaveAttribute("src", primaryStream);
+  await seven.click();
+  await expect(video).toHaveAttribute("src", alternativeStream);
+  await expect(video).toHaveJSProperty("videoWidth", 96);
+  await expect(player.locator("iframe")).toHaveCount(0);
+});
+
 test("remembers a seven-color line across episodes and ignores a previous episode's late result", async ({ page }) => {
   const requestedStreams = await mockDirectStreams(page);
   await mockGirigiriMainLine(page, [primaryStream, nextPrimaryStream]);
