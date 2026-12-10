@@ -17,9 +17,9 @@ ACGN Hub 使用下列第三方组件及公开服务。本文件保留已核对�
 
 ## JavaScript 与 Rust 依赖
 
-主要前端运行组件包括 Vue、Vue Router、Pinia、Zod、pinyin-pro、fast-xml-parser，以及 Tauri API / dialog / opener / sql。下面保留当前安装版本中相关许可文件的原文；同一许可文本合并时列出对应组件与路径。源码来自正常包依赖，没有复制这些库的实现到应用自有源码。
+主要前端运行组件包括 Vue、Vue Router、Pinia、Zod、pinyin-pro、fast-xml-parser、hls.js，以及 Tauri API / dialog / opener / sql。下面保留当前安装版本中相关许可文件的原文；同一许可文本合并时列出对应组件与路径。源码来自正常包依赖，没有复制这些库的实现到应用自有源码。
 
-Rust 使用 Tauri、serde、serde_json、reqwest、tokio、sqlx、zip、sha1、sha2、dunce、base64 等锁定依赖。各 crate 的上游版权、许可和附带通知继续适用；本文件中的选列不代表对 Cargo.lock 所有平台、构建及传递依赖完成了全量许可核查。发布者应随实际分发组件保留相应通知。
+Rust 使用 Tauri、serde、serde_json、reqwest、tokio、sqlx、zip、sha1、sha2、dunce、base64、getrandom 等锁定依赖。各 crate 的上游版权、许可和附带通知继续适用；本文件中的选列不代表对 Cargo.lock 所有平台、构建及传递依赖完成了全量许可核查。发布者应随实际分发组件保留相应通知。
 
 ## Android 客户端组件
 
@@ -82,6 +82,8 @@ authorization of the copyright holder.
 Bangumi、VNDB、MangaDex、KUN Galgame、LNovel、真红小站、ShionLib、Wenku8 社区 EPUB 目录及 itch.io 作者免费发布页等仅通过公开接口或网页访问资料，不把服务端实现复制为本项目代码。Wenku8 目录的来源项目为 [mojimoon/wenku8](https://github.com/mojimoon/wenku8)；itch.io 精选文件由各作品作者在官网发布，免费本体与付费附件分开处理。作品封面、简介、翻译和站点内容属于各自权利人，不是 ACGN Hub 自有资产。接口接入及 TXT / EPUB 下载均不改变作者与平台的内容归属。
 
 当前暖粉紫电视 SVG、奶白屏幕与轻微笑脸标识，以及图标生成代码由本项目绘制，无人物或 AI 图像。其他产品的设计研究截图仅作研究引用，应按研究文档保留出处，不能作为本产品品牌图像。
+
+[AnimeFlow](https://github.com/openAnimeFlow/AnimeFlow) 与 [AniCh](https://github.com/Sle2p/AniCh) 为动画页交互和播放流程的设计参考。ACGN Hub 自行实现播放和公开片源适配，使用各来源提供的服务。
 
 ## 原始许可文本
 
@@ -620,3 +622,38 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+### hls.js 1.7.5
+
+[上游许可](https://github.com/video-dev/hls.js/blob/v1.7.5/LICENSE) · [Apache License 2.0 全文](third_party/android/Apache-2.0.txt)。
+
+````text
+Copyright (c) 2017 Dailymotion (http://www.dailymotion.com)
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+src/remux/mp4-generator.js and src/demux/exp-golomb.ts implementation in this project
+are derived from the HLS library for video.js (https://github.com/videojs/videojs-contrib-hls)
+
+That work is also covered by the Apache 2 License, following copyright:
+Copyright (c) 2013-2015 Brightcove
+
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+````

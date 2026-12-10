@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { loadSettings, saveSettings } from "@/shared/settings";
+import { APP_SETTINGS_KEY, loadSettings, saveSettings, saveThemePreference } from "@/shared/settings";
+import { resolveAppTheme } from "@/shared/theme";
 
 class MemoryStorage {
   private readonly values = new Map<string, string>();
@@ -10,6 +11,21 @@ class MemoryStorage {
 
 describe("settings", () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it("follows the system for legacy or invalid themes and preserves other settings when changing appearance", () => {
+    const storage = new MemoryStorage();
+    const existing = { incomingDirectory: "D:\\Incoming", aria2Endpoint: "http://127.0.0.1:6800/jsonrpc", customField: "keep" };
+    storage.setItem(APP_SETTINGS_KEY, JSON.stringify(existing));
+    vi.stubGlobal("localStorage", storage);
+    expect(resolveAppTheme(loadSettings().theme, true)).toBe("dark");
+    saveThemePreference("light");
+    expect(resolveAppTheme(loadSettings().theme, true)).toBe("light");
+    expect(JSON.parse(storage.getItem(APP_SETTINGS_KEY)!)).toEqual({ ...existing, theme: "light" });
+
+    storage.setItem(APP_SETTINGS_KEY, JSON.stringify({ ...existing, theme: "sepia" }));
+    expect(loadSettings().theme).toBe("system");
+    expect(resolveAppTheme(loadSettings().theme, false)).toBe("light");
+  });
 
   it("loads bounded download scheduling settings", () => {
     const storage = new MemoryStorage();

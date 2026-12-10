@@ -205,21 +205,21 @@ async function removeBinding(): Promise<void> {
 </template>
 
 <style scoped>
-summary { cursor: pointer; color: var(--ink-soft, #675383); }
+summary { cursor: pointer; color: var(--ink-soft, var(--accent-deep)); }
 .binding-manager-content, .binding-list { display: grid; gap: .75rem; margin-top: .75rem; }
 .binding-list { margin-bottom: 0; padding: 0; list-style: none; }
 .binding-toolbar, .binding-actions { display: flex; flex-wrap: wrap; gap: .5rem .75rem; align-items: center; }
 .binding-toolbar { align-items: end; }
 .binding-toolbar label { display: grid; gap: .3rem; min-width: 0; }
-.binding-row { display: grid; grid-template-columns: 1fr auto; align-items: start; gap: .5rem .75rem; border-top: 1px solid var(--line-soft, #e8deee); padding: .75rem 0 0; }
+.binding-row { display: grid; grid-template-columns: 1fr auto; align-items: start; gap: .5rem .75rem; border-top: 1px solid var(--line-soft, var(--border)); padding: .75rem 0 0; }
 .binding-description { min-width: 0; display: grid; gap: .2rem; }
 .binding-description h3, .binding-description p, .binding-confirm p { margin: 0; }
 .binding-description h3 { font-size: 1rem; }
 .binding-identities { display: flex; flex-wrap: wrap; gap: .25rem .75rem; font-size: .83rem; overflow-wrap: anywhere; }
 .binding-address { font-size: .83rem; overflow-wrap: anywhere; }
-.binding-status { color: #326151; font-size: .85rem; }
-.binding-status-muted { color: #825941; }
+.binding-status { color: var(--green); font-size: .85rem; }
+.binding-status-muted { color: var(--warning-text); }
 .binding-row .binding-actions, .binding-confirm { grid-column: 1 / -1; }
 .binding-confirm { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
-.binding-actions a, .binding-toolbar a { color: var(--ink-soft, #675383); }
+.binding-actions a, .binding-toolbar a { color: var(--ink-soft, var(--accent-deep)); }
 </style>

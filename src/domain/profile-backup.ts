@@ -1,4 +1,5 @@
 import type { Media } from "./media";
+import { animeSubjectId, readAnimeEpisodeProgress, watchedEpisodeCount } from "./anime-episodes";
 import { isMedia } from "@/infrastructure/library/local-storage-media-repository";
 import { getLocalViewerKind, isLocalFileHash, LOCAL_VIEWER_PROGRESS_PREFIX, parseLocalViewerProgress, type ViewerProgressOwner } from "./local-viewer";
 import { normalizeReadingNotes, type ReadingNote } from "./reading-notes";
@@ -64,10 +65,13 @@ export function portableShelfRecords(library: readonly Media[]): Media[] {
 
 function portableMedia(media: Media): Media {
   const raw = media.metadata.tracking as Record<string, unknown> | undefined;
+  const episodeProgress = animeSubjectId(media) ? readAnimeEpisodeProgress(raw?.episodeProgress) : undefined;
   const tracking = raw && ["wish", "watching", "completed", "on_hold", "dropped"].includes(String(raw.status)) ? {
-    status: raw.status, episode: Number.isSafeInteger(raw.episode) ? Math.min(99_999, Math.max(0, Number(raw.episode))) : 0,
+    status: raw.status, episode: episodeProgress ? watchedEpisodeCount(episodeProgress)
+      : Number.isSafeInteger(raw.episode) ? Math.min(99_999, Math.max(0, Number(raw.episode))) : 0,
     ...(Number.isSafeInteger(raw.total) && Number(raw.total) > 0 ? { total: Math.min(99_999, Number(raw.total)) } : {}),
     ...(typeof raw.updatedAt === "string" && Number.isFinite(Date.parse(raw.updatedAt)) ? { updatedAt: raw.updatedAt } : {}),
+    ...(episodeProgress ? { episodeProgress } : {}),
   } : undefined;
   const { sourceConfigId, sourceType, sourceItemId, sourceProviderId } = media.metadata;
   const source = isConfirmedSourceType(sourceType) && isConfirmedSourceItemId(sourceType, sourceItemId) && portableBackupIdentifier(sourceConfigId, 240) ? {

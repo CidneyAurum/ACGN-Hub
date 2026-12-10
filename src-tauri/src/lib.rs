@@ -5,12 +5,14 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use zip::write::SimpleFileOptions;
+mod builtin_anime;
 mod completed_rename;
 mod database;
 mod diagnostics;
 mod downloaded_media;
 mod image_format;
 mod local_viewer;
+mod online_stream;
 mod local_backup;
 mod epub_reader;
 mod itch_freeware;
@@ -1607,6 +1609,7 @@ pub fn run() {
         .on_page_load(|_webview, payload| {
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 local_viewer::reset_local_viewer_sessions();
+                online_stream::reset_online_streams();
             }
         })
         .register_asynchronous_uri_scheme_protocol("acgn-image", |context, request, responder| {
@@ -1614,6 +1617,9 @@ pub fn run() {
         })
         .register_asynchronous_uri_scheme_protocol("acgn-local", |context, request, responder| {
             local_viewer::respond_local_viewer_protocol(context.app_handle().clone(), request, responder);
+        })
+        .register_asynchronous_uri_scheme_protocol("acgn-stream", |_context, request, responder| {
+            online_stream::respond_online_stream_protocol(request, responder);
         })
         .plugin(tauri_plugin_sql::Builder::default().build())
         .plugin(tauri_plugin_dialog::init())
@@ -1641,6 +1647,8 @@ pub fn run() {
             local_viewer::cancel_local_viewer_preparation,
             local_viewer::check_local_media_files,
             local_viewer::close_local_viewer,
+            online_stream::prepare_online_stream,
+            online_stream::close_online_stream,
             local_backup::save_local_backup,
             local_backup::save_reading_notes_markdown,
             public_video::inspect_public_video,
@@ -1664,6 +1672,7 @@ pub fn run() {
             portable_profile::relocate_portable_profile,
             qbittorrent::qbittorrent_request,
             metadata_json_request,
+            builtin_anime::builtin_anime_source_request,
             copymanga_login,
             jmcomic_bridge,
             feed_text_request,

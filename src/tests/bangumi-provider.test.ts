@@ -53,6 +53,47 @@ describe("BangumiProvider", () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
+  it("paginates and caches regular episodes by their subject-local number", async () => {
+    const regular = { subject_id: 12345, type: 0, name: "Original title" };
+    const request = fetcher(
+      response(200, { total: 5, offset: 0, data: [
+        { ...regular, id: 502, ep: 2, sort: 14, name_cn: "新的一天", airdate: "2026-02-14" },
+        { ...regular, id: 503, type: 1, sort: 1, name: "Special" },
+      ] }),
+      response(200, { total: 5, offset: 2, data: [
+        { ...regular, id: 501, ep: 1, sort: 13 },
+        { ...regular, id: 504, ep: null, sort: 3 },
+        { ...regular, id: 505, ep: 3.5, sort: 4 },
+      ] }),
+    );
+    const provider = new BangumiProvider({ fetcher: request, minIntervalMs: 0 });
+    const expected = [
+      { id: "501", number: 1, title: "Original title" },
+      { id: "502", number: 2, title: "新的一天", airDate: "2026-02-14" },
+      { id: "504", number: 3, title: "Original title" },
+    ];
+    await expect(provider.getAnimeEpisodes("bangumi:12345")).resolves.toEqual(expected);
+    await expect(provider.getAnimeEpisodes("12345")).resolves.toEqual(expected);
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      "https://api.bgm.tv/v0/episodes?subject_id=12345&type=0&limit=100&offset=0",
+      "https://api.bgm.tv/v0/episodes?subject_id=12345&type=0&limit=100&offset=2",
+    ]);
+  });
+
+  it("rejects another subject's episodes and leaves conflicting numbers out of the catalogue", async () => {
+    const regular = { type: 0, ep: 1, sort: 1 };
+    const request = fetcher(
+      response(200, { total: 1, data: [{ ...regular, id: 501, subject_id: 12346 }] }),
+      response(200, { total: 2, data: [
+        { ...regular, id: 501, subject_id: 12345 },
+        { ...regular, id: 502, subject_id: 12345 },
+      ] }),
+    );
+    const provider = new BangumiProvider({ fetcher: request, minIntervalMs: 0 });
+    await expect(provider.getAnimeEpisodes("12345")).rejects.toMatchObject({ code: "invalid_response" });
+    await expect(provider.getAnimeEpisodes("12345")).resolves.toEqual([]);
+  });
+
   it.each(["getById", "getDetails"] as const)("rejects the wrong subject ID in %s before caching or supplementary requests", async (method) => {
     const request = fetcher(
       response(200, { ...bangumiDetailsFixture, id: 54321 }),

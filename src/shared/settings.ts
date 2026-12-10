@@ -2,9 +2,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { isAndroidRuntime, isTauriRuntime, setRuntimePlatform } from "./runtime";
 import { joinWindowsPath } from "@/domain/organization";
 import { initializePortableProfile } from "./portable-profile";
+import { readAppTheme, type AppTheme } from "./theme";
 
 export type DownloadEngineKind = "aria2" | "qbittorrent";
 export interface AppSettings {
+  theme: AppTheme;
   /** Kept for old configurations; the protocol determines the actual engine. */
   downloadEngine: DownloadEngineKind;
   btDownloadEngine: DownloadEngineKind;
@@ -27,9 +29,10 @@ export interface AppSettings {
 export interface QbittorrentCredentials { username: string; password: string }
 interface RuntimeDefaults { incomingDirectory: string; libraryDirectory: string; backupDirectory: string; aria2Endpoint: string; platform?: string; desktopEngineAvailable?: boolean }
 
-const SETTINGS_KEY = "acgn-hub.settings.v1";
+export const APP_SETTINGS_KEY = "acgn-hub.settings.v1";
 export const SETTINGS_CHANGED_EVENT = "acgn-hub:settings-changed";
 const DEFAULT_SETTINGS: AppSettings = {
+  theme: "system",
   downloadEngine: "aria2",
   btDownloadEngine: "aria2",
   aria2Endpoint: "http://127.0.0.1:16800/jsonrpc",
@@ -47,7 +50,7 @@ const DEFAULT_SETTINGS: AppSettings = {
 };
 
 function savedValues(): Record<string, unknown> {
-  const raw = localStorage.getItem(SETTINGS_KEY);
+  const raw = localStorage.getItem(APP_SETTINGS_KEY);
   if (raw === null) return {};
   let value: unknown;
   try { value = JSON.parse(raw); }
@@ -59,6 +62,7 @@ function savedValues(): Record<string, unknown> {
 export function loadSettings(): AppSettings {
   const saved = savedValues();
   const settings = { ...DEFAULT_SETTINGS };
+  settings.theme = readAppTheme(saved.theme);
   for (const key of ["aria2Endpoint", "qbittorrentEndpoint", "downloadDirectory", "incomingDirectory", "libraryDirectory", "obsidianEbookDirectory", "backupDirectory"] as const) {
     if (typeof saved[key] === "string") settings[key] = saved[key].trim();
   }
@@ -100,9 +104,15 @@ function boundedNumber(value: unknown, minimum: number, maximum: number, fallbac
   return Number.isFinite(parsed) ? Math.min(maximum, Math.max(minimum, Math.round(parsed))) : fallback;
 }
 
-export function saveSettings(settings: AppSettings): void {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+function writeSettings(settings: AppSettings | Record<string, unknown>): void {
+  localStorage.setItem(APP_SETTINGS_KEY, JSON.stringify(settings));
   if (typeof window !== "undefined") window.dispatchEvent(new Event(SETTINGS_CHANGED_EVENT));
+}
+
+export function saveSettings(settings: AppSettings): void { writeSettings(settings); }
+
+export function saveThemePreference(theme: AppTheme): void {
+  writeSettings({ ...savedValues(), theme });
 }
 export function loadSessionSecret(): string { return sessionStorage.getItem("acgn-hub.aria2-secret") ?? ""; }
 export function saveSessionSecret(secret: string): void {

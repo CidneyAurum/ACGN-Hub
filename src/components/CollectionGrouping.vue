@@ -101,13 +101,13 @@ function split(first: Media, second: Media): void {
 
 <style scoped>
 .collection-grouping{margin-bottom:1.3rem;min-width:0}
-summary{cursor:pointer;color:#675383}
+summary{cursor:pointer;color:var(--accent-deep)}
 .collection-grouping p{margin:.7rem 0;font-size:.8rem}
 .grouping-form,.grouping-preview,.grouping-pairs li{display:flex;align-items:end;flex-wrap:wrap;gap:.7rem}
 .grouping-form label{flex:1 1 15rem;min-width:0;display:grid;gap:.25rem}
-.grouping-preview{flex-basis:100%;padding:.7rem;background:#f8f4fb;border-radius:.5rem}
+.grouping-preview{flex-basis:100%;padding:.7rem;background:var(--surface-2);border-radius:.5rem}
 .grouping-preview div,.grouping-pairs li div{flex:1 1 12rem;min-width:0;overflow-wrap:anywhere}
-.grouping-preview small,.grouping-pairs small{display:block;color:#746283}
+.grouping-preview small,.grouping-pairs small{display:block;color:var(--text-muted)}
 .grouping-pairs{list-style:none;padding:0;margin:.8rem 0}
-.grouping-pairs li{padding:.6rem 0;border-top:1px solid #ede6f2}
+.grouping-pairs li{padding:.6rem 0;border-top:1px solid var(--border)}
 </style>

@@ -2,10 +2,11 @@ import { timeoutSignal } from "@/shared/abort-signals";
 import { z } from "zod";
 import type { MetadataProvider, MetadataSearchQuery } from "@/application/metadata-ports";
 import type { Media, MediaDetails, MediaStaffMember, MediaType } from "@/domain/media";
+import { isEpisodeNumber, maxTrackedEpisodes, type AnimeEpisode } from "@/domain/anime-episodes";
 import { parseJsonResponse, isTimeoutError, isInvalidJsonError } from "./response-errors";
 import { MemoryCache } from "./memory-cache";
 import { MinIntervalLimiter, type Sleep } from "./rate-limiter";
-import { createJsonFetcher, type JsonFetcher } from "./json-transport";
+import { createJsonFetcher, tauriJsonFetcher, type JsonFetcher } from "./json-transport";
 import { classifyBangumiBook } from "./bangumi-book-kind";
 import { applyReviewedMediaTitle, findReviewedMediaTitle, verifiedSearchIdentity } from "@/domain/media-titles";
 
@@ -46,6 +47,23 @@ const pagedSubjectSchema = z.object({
   limit: z.number().int().nonnegative().optional().default(0),
   offset: z.number().int().nonnegative().optional().default(0),
   data: z.array(subjectSchema).default([]),
+});
+
+const episodeSchema = z.object({
+  id: z.number().int().positive(),
+  subject_id: z.number().int().positive(),
+  type: z.number().int().nonnegative(),
+  ep: z.number().nullish(),
+  sort: z.number(),
+  name: z.string().nullish(),
+  name_cn: z.string().nullish(),
+  airdate: z.string().nullish(),
+});
+
+const episodePageSchema = z.object({
+  total: z.number().int().nonnegative().max(maxTrackedEpisodes),
+  offset: z.number().int().nonnegative().optional(),
+  data: z.array(episodeSchema).max(100),
 });
 
 export type BangumiErrorCode =
@@ -159,6 +177,44 @@ export class BangumiProvider implements MetadataProvider {
     });
   }
 
+  async getAnimeEpisodes(externalId: string): Promise<AnimeEpisode[]> {
+    const subjectId = parseBangumiId(externalId);
+    return this.cache.getOrLoad(`bangumi:episodes:${subjectId}`, 10 * 60 * 1000, async () => {
+      const catalogue = new Map<string, AnimeEpisode>();
+      let offset = 0;
+      let total: number;
+      do {
+        const response = await this.request(`${BANGUMI_API}/episodes?subject_id=${subjectId}&type=0&limit=100&offset=${offset}`, "GET");
+        const parsed = episodePageSchema.safeParse(response.body);
+        if (!parsed.success || (parsed.data.offset ?? offset) !== offset) {
+          throw new BangumiProviderError("invalid_response", "Bangumi 剧集目录格式无效");
+        }
+        const { data } = parsed.data;
+        total = parsed.data.total;
+        if (data.some((episode) => episode.subject_id !== subjectId) || (!data.length && offset < total) || offset + data.length > total) {
+          throw new BangumiProviderError("invalid_response", "Bangumi 剧集目录或分页不一致");
+        }
+        offset += data.length;
+        for (const episode of data) {
+          // ep is numbered within this title; sort may continue the numbering of another season.
+          const number = episode.ep ?? episode.sort;
+          if (episode.type !== 0 || !isEpisodeNumber(number)) continue;
+          const id = String(episode.id);
+          const known = catalogue.get(id);
+          if (known && known.number !== number) throw new BangumiProviderError("invalid_response", "Bangumi 剧集编号不一致");
+          const airDate = episode.airdate?.trim();
+          const title = episode.name_cn?.trim() || episode.name?.trim() || "";
+          catalogue.set(id, { id, number, title, ...(airDate && /^\d{4}-\d{2}-\d{2}$/.test(airDate) ? { airDate } : {}) });
+        }
+      } while (offset < total);
+      const occurrences = new Map<number, number>();
+      for (const { number } of catalogue.values()) occurrences.set(number, (occurrences.get(number) ?? 0) + 1);
+      return [...catalogue.values()]
+        .filter(({ number }) => occurrences.get(number) === 1)
+        .sort((left, right) => left.number - right.number);
+    });
+  }
+
   /**
    * Rich introduction assembled from the subject detail plus its character
    * and staff lists. Character/person endpoints are best-effort: a failure
@@ -217,17 +273,16 @@ export class BangumiProvider implements MetadataProvider {
   }
 
   private async request(url: string, method: "GET" | "POST", body?: unknown): Promise<{ status: number; body: unknown }> {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (this.fetcher === tauriJsonFetcher) headers["User-Agent"] = this.userAgent;
     let attempt = 0;
     while (true) {
       await this.limiter.wait();
       try {
         const response = await this.fetcher(url, {
           method,
-          headers: {
-            Accept: "application/json",
-            "Content-Type": "application/json",
-            "X-ACGN-Hub-Client": this.userAgent,
-          },
+          headers,
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
           signal: timeoutSignal(10_000),
         });

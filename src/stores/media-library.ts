@@ -57,11 +57,12 @@ export const useMediaLibraryStore = defineStore("media-library", () => {
     return refreshing ?? (repository ? Promise.resolve() : refresh());
   }
 
-  async function writeMedia(resolve: (repository: MediaLibraryRepository) => Media | Promise<Media>): Promise<Media> {
+  async function writeMedia<T extends Media | undefined>(resolve: (repository: MediaLibraryRepository) => T | Promise<T>): Promise<T> {
     await initialize();
     return enqueue(() => withRepositoryWriteLock("library", async () => {
       if (!repository) throw new Error("本地作品库尚未初始化");
       const media = await resolve(repository);
+      if (!media) return media;
       await repository.upsert(media);
       items.value = [media, ...items.value.filter((item) => item.id !== media.id)];
       notifyRepositoryChange("library");
@@ -71,6 +72,13 @@ export const useMediaLibraryStore = defineStore("media-library", () => {
 
   async function save(media: Media): Promise<void> {
     await writeMedia(() => media);
+  }
+
+  async function updateMedia(media: Media, change: (current: Media) => Media | undefined): Promise<void> {
+    await writeMedia(async (current) => {
+      const saved = (await current.list()).find((item) => item.id === media.id);
+      return change(saved ?? media);
+    });
   }
 
   async function restoreBackup(incoming: readonly Media[]) {
@@ -119,5 +127,5 @@ export const useMediaLibraryStore = defineStore("media-library", () => {
 
   onScopeDispose(watchRepositoryChanges("library", () => { if (started) void refresh(); }));
 
-  return { items: sortedItems, loading, error, initialize, refresh, save, restoreBackup, saveSourceSelection, remove, isSaved };
+  return { items: sortedItems, loading, error, initialize, refresh, save, updateMedia, restoreBackup, saveSourceSelection, remove, isSaved };
 });

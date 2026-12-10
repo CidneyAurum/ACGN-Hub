@@ -1,11 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { RouterLink, useRoute } from "vue-router";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from "vue-router";
 import type { Media, MediaDetails } from "@/domain/media";
+import { animeSubjectId, isEpisodeNumber } from "@/domain/anime-episodes";
+import { unassignedAnimeEpisode } from "@/domain/anime-online";
+import { downloadOutputPathKey, getCompletedDownloadOutputs } from "@/domain/download-output";
+import { getLocalViewerKind } from "@/domain/local-viewer";
 import { applyReviewedMediaTitle, exactTitleKey, mediaTitleVariants } from "@/domain/media-titles";
 import { inferSourceDisplayTitle, sourceAuthorEvidence, sourceDisplayTitleEvidence, sourceDisplayTitleOptions } from "@/domain/source-title-evidence";
 import { LocalMediaIndex } from "@/infrastructure/metadata/search-matcher";
 import { BangumiProvider } from "@/infrastructure/metadata/bangumi-provider";
+import { loadAnimeEpisodes } from "@/infrastructure/metadata/anime-episode-catalogue";
 import { VndbProvider } from "@/infrastructure/metadata/vndb-provider";
 import { useMediaLibraryStore } from "@/stores/media-library";
 import { useMediaTitlesStore, type RejectedSourceCandidate } from "@/stores/media-titles";
@@ -46,14 +51,19 @@ import { discoverResources, getResourceWarnings, loadSourceItemResources, type S
 import { getSourceCapability, getSourcePriority, sourcePlatformUnavailableReason, sourceSupportsType } from "@/infrastructure/sources/source-catalog";
 import SubjectHero from "@/components/SubjectHero.vue";
 import SubjectResourcePanel from "@/components/SubjectResourcePanel.vue";
+import AppIcon from "@/components/AppIcon.vue";
 import BookEditionPanel from "@/components/BookEditionPanel.vue";
+import AnimeEpisodePanel from "@/components/AnimeEpisodePanel.vue";
+import { useAnimeOnlineStore } from "@/stores/anime-online";
 import { useTrackingStore, type TrackingStatus } from "@/stores/tracking";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { animeOnlineCandidateFromResource } from "@/infrastructure/video/anime-online-sources";
 import { downloadPublicVideo } from "@/infrastructure/video/tauri-public-video-service";
 import { isAndroidRuntime, isTauriRuntime } from "@/shared/runtime";
 import { compareGalgameResources, emptyGalgameResourceFilters, galgameDownloadDirectory, galgameDownloadFileName, matchesGalgameResource, resourceMatchesKeywords } from "@/domain/galgame-resource";
 
 const route = useRoute();
+const router = useRouter();
 const updateScope = computed(() => {
   const { resources, updateBinding, updateItem } = route.query;
   if (resources !== "linked" || (updateBinding === undefined && updateItem === undefined)) return;
@@ -77,6 +87,8 @@ const searchSession = useSearchSessionStore();
 const trackingStore = useTrackingStore();
 const saving = ref(false);
 const resourcePanelOpen = ref(false);
+const openingOnline = ref("");
+const detailPage = ref<HTMLElement>();
 const sourceNamesView = ref<Record<string, string>>({});
 const resourceGroupTitles = ref<Record<string, string>>({});
 const resourceWarnings = ref<Record<string, string[]>>({});
@@ -86,6 +98,42 @@ const providers = {
 } as const;
 const media = ref<Media>();
 const displayMedia = computed(() => media.value ? mediaTitles.apply(media.value) : undefined);
+const watchPath = computed(() => media.value?.type === "anime" && media.value.id === route.params.id ? "/watch/" + encodeURIComponent(media.value.id) : "");
+const hasAnimeEpisodes = computed(() => !!media.value && media.value.id === route.params.id && !!animeSubjectId(media.value));
+const animeVideos = computed(() => {
+  const work = media.value;
+  if (!hasAnimeEpisodes.value || !work || !isTauriRuntime()) return [];
+  const workId = work.id;
+  const settings = loadSettings();
+  const roots = [settings.libraryDirectory, settings.incomingDirectory, settings.downloadDirectory].filter(Boolean);
+  const videos: { key: string; label: string; to: RouteLocationRaw }[] = [];
+  const seen = new Set<string>();
+
+  function addVideo(collection: "local" | "engine", id: string, path: string): void {
+    const key = downloadOutputPathKey(path);
+    if (!key || seen.has(key) || getLocalViewerKind(path) !== "video") return;
+    seen.add(key);
+    videos.push({
+      key,
+      label: path.split(/[\\/]/).pop() ?? path,
+      to: {
+        path: "/viewer/" + collection + "/" + encodeURIComponent(id),
+        query: { fromAnime: workId, ...(collection === "engine" ? { file: path } : {}) },
+      },
+    });
+  }
+
+  for (const task of localDownloadStore.tasks) {
+    if (task.reading?.mediaId !== workId || task.stage !== "completed") continue;
+    const path = localDownloadStore.ownedOutputPath(task.id);
+    if (path) addVideo("local", task.id, path);
+  }
+  for (const task of downloadStore.tasks) {
+    if (task.mediaId !== workId || downloadStore.namingBusy.has(task.id)) continue;
+    for (const { path } of getCompletedDownloadOutputs(task, roots)) addVideo("engine", task.id, path);
+  }
+  return videos;
+});
 const titleOptions = computed(() => {
   const target = displayMedia.value;
   if (!target) return [];
@@ -103,6 +151,26 @@ function editTitle(): void {
   preferredTitle.value = displayMedia.value?.title ?? "";
   titleError.value = "";
   editingTitle.value = true;
+  void nextTick(() => focusDetailSection("#preferred-work-title"));
+}
+
+function focusDetailSection(selector: string): void {
+  const element = detailPage.value?.querySelector<HTMLElement>(selector);
+  element?.focus({ preventScroll: true });
+  element?.scrollIntoView({ block: "start" });
+}
+
+watch([() => route.hash, hasAnimeEpisodes], async ([hash, ready]) => {
+  if (!ready || hash !== "#subject-episodes") return;
+  await nextTick();
+  if (route.hash === "#subject-episodes" && hasAnimeEpisodes.value) focusDetailSection("#subject-episodes-title");
+}, { flush: "post" });
+
+function openEditionSection(): void {
+  const section = detailPage.value?.querySelector<HTMLDetailsElement>("#subject-editions > details");
+  if (!section) return;
+  section.open = true;
+  focusDetailSection("#subject-editions summary");
 }
 
 async function writeDisplayTitle(reset: boolean): Promise<void> {
@@ -325,6 +393,16 @@ const visibleResources = computed(() => {
     return focusedFirst || (isGalgame ? compareGalgameResources(left, right) : resourceLanguageScore(right) - resourceLanguageScore(left));
   });
 });
+const playableResources = computed(() => {
+  const found = new Map<string, NonNullable<ReturnType<typeof animeOnlineCandidateFromResource>>>();
+  if (!watchPath.value) return found;
+  for (const resource of visibleResources.value) {
+    if (resource.mediaId && resource.mediaId !== media.value?.id) continue;
+    const candidate = animeOnlineCandidateFromResource(resource);
+    if (candidate) found.set(resource.id, candidate);
+  }
+  return found;
+});
 const bookKind = computed(() => media.value?.type === "novel" || media.value?.type === "manga" ? media.value.type : undefined);
 const bookEditions = computed(() => !media.value || !bookKind.value ? [] : buildBookEditionGroups({
   mediaId: media.value.id, kind: bookKind.value,
@@ -416,6 +494,7 @@ async function load(): Promise<void> {
   titleError.value = "";
   titleSaving.value = false;
   addingResourceId.value = "";
+  openingOnline.value = "";
   manualResourceUrl.value = "";
   manualResourceTitle.value = "";
   resourceQuery.value = "";
@@ -512,7 +591,7 @@ async function loadDetails(targetId: string, generation: number): Promise<void> 
 
 async function initializeDetailSections(targetMedia: Media, generation: number): Promise<void> {
   const searchGeneration = resourceSearchGeneration;
-  if (targetMedia.type === "novel" || targetMedia.type === "manga") {
+  if (targetMedia.type === "novel" || targetMedia.type === "manga" || (isTauriRuntime() && animeSubjectId(targetMedia))) {
     localDownloadStore.initialize();
     void downloadStore.initialize().catch(() => undefined);
   }
@@ -768,6 +847,30 @@ function rememberBindingTarget(): void {
   if (media.value) searchSession.remember([{ media: media.value, score: 100, reason: "exact" }]);
 }
 
+async function playResource(resource: ResourceItem): Promise<void> {
+  const target = media.value;
+  const path = watchPath.value;
+  const candidate = playableResources.value.get(resource.id);
+  if (!target || !path || !candidate || openingOnline.value) return;
+  const generation = loadGeneration;
+  const current = () => loadGeneration === generation && route.params.id === target.id;
+  openingOnline.value = resource.id;
+  resourceError.value = "";
+  try {
+    const entries = isEpisodeNumber(resource.episode) ? await loadAnimeEpisodes(target).catch(() => []) : [];
+    if (!current() || !playableResources.value.has(resource.id)) return;
+    const episode = entries.find(({ number }) => number === resource.episode)?.id ?? unassignedAnimeEpisode;
+    await useAnimeOnlineStore().saveSource(target.id, episode, candidate);
+    if (!current()) return;
+    rememberBindingTarget();
+    await router.push({ path, query: { episode } });
+  } catch (cause) {
+    if (current()) resourceError.value = cause instanceof Error ? cause.message : "暂时无法打开这条播放线路。";
+  } finally {
+    if (current()) openingOnline.value = "";
+  }
+}
+
 async function removeSourceBinding(binding: ConfirmedSourceWork, revision: string): Promise<void> {
   if (media.value?.id !== binding.mediaId || resourceLoading.value || removingBinding.value) return;
   const generation = loadGeneration;
@@ -812,17 +915,22 @@ async function enableSourceAndSearch(config: SourceConfig): Promise<void> {
   await requestResourceSearch();
 }
 
-function openResources(): void {
+function openResources(focus = false): void {
+  const generation = loadGeneration;
   resourcePanelOpen.value = true;
   if (!resourceSourceFilter.value) resourceSourceFilter.value = "all";
-  requestAnimationFrame(() => document.getElementById("subject-resources")?.scrollIntoView({ behavior: "smooth", block: "start" }));
+  void nextTick(() => {
+    if (generation !== loadGeneration) return;
+    if (focus) focusDetailSection("#subject-resources-title");
+    else detailPage.value?.querySelector("#subject-resources")?.scrollIntoView({ block: "start" });
+  });
   if (!resourceSearchRequested.value && (updateScope.value || resourceSourceOptions.value.some((option) => option.config.enabled))) void requestResourceSearch();
 }
 
 function searchBookEditions(): void {
   if (resourceLoading.value || !media.value) return;
   if (!exactSource.value) resourceSourceFilter.value = "all";
-  openResources();
+  openResources(true);
   if (!resourceLoading.value && resourceSourceOptions.value.some(({ config }) => config.enabled)) void requestResourceSearch();
 }
 
@@ -1251,9 +1359,7 @@ async function advanceTracking(): Promise<void> {
   if (!media.value || saving.value) return;
   saving.value = true; saveError.value = "";
   try {
-    const next = tracking.value.episode + 1;
-    const total = tracking.value.total || details.value?.episodes;
-    await trackingStore.update(media.value, { episode: next, status: total && next >= total ? "completed" : "watching", ...(total ? { total } : {}) });
+    await trackingStore.advance(media.value, tracking.value.total ?? details.value?.episodes);
   } catch (cause) { saveError.value = cause instanceof Error ? cause.message : "进度保存失败"; }
   finally { saving.value = false; }
 }
@@ -1303,12 +1409,21 @@ function isAbsoluteWindowsPath(value: string): boolean {
 </script>
 
 <template>
-  <div class="subject-detail-page">
-    <nav class="subject-breadcrumb"><RouterLink :to="searchReturnLocation">← {{ exactSource ? '返回资源搜索' : '返回作品搜索' }}</RouterLink><span v-if="displayMedia">{{ typeLabel(displayMedia.type) }} <i>/</i> {{ displayMedia.title }}</span></nav>
+  <div ref="detailPage" class="subject-detail-page" :class="{ 'anime-detail-page': watchPath }">
+    <nav class="subject-breadcrumb" aria-label="返回搜索"><RouterLink :to="searchReturnLocation">← {{ exactSource ? '返回资源搜索' : '返回作品搜索' }}</RouterLink></nav>
     <div v-if="loading && !media" class="subject-loading-shell" role="status"><div></div><section><i></i><i></i><i></i><p>正在打开作品资料…</p></section></div>
     <section v-if="error && !media" class="subject-load-failed" role="alert"><h1>这次没能打开作品</h1><p>{{ error }}</p><div><button type="button" @click="load">重新加载</button><RouterLink to="/resources">从来源查找作品 →</RouterLink></div></section>
     <template v-if="media && displayMedia">
-      <SubjectHero :media="displayMedia" :details="details" :saved="saved" :tracking="tracking" :busy="saving" @save="toggleSaved" @resources="openResources" @status="setTrackingStatus" @advance="advanceTracking">
+      <SubjectHero :media="displayMedia" :details="details" :saved="saved" :tracking="tracking" :busy="saving" @save="toggleSaved" @resources="openResources(true)" @status="setTrackingStatus" @advance="advanceTracking">
+        <template #watch>
+          <RouterLink v-if="watchPath" class="subject-watch-link" :to="watchPath" @click="rememberBindingTarget">
+            <AppIcon name="play" :size="17" /> 在线观看
+          </RouterLink>
+        </template>
+        <template #primary>
+          <RouterLink v-if="completedLocalTaskId && localDownloadStore.ownedOutputPath(completedLocalTaskId)" class="subject-offline-link"
+            :to="'/viewer/local/' + encodeURIComponent(completedLocalTaskId)">{{ media.type === 'anime' ? '播放本地文件' : '立即阅读' }}</RouterLink>
+        </template>
         <template #actions>
           <div class="subject-extra-actions">
             <button class="subject-title-button" type="button" :aria-expanded="editingTitle" :disabled="titleSaving" @click="editingTitle ? editingTitle = false : editTitle()">选择显示名称</button>
@@ -1316,6 +1431,11 @@ function isAbsoluteWindowsPath(value: string): boolean {
           </div>
         </template>
       </SubjectHero>
+      <nav class="subject-sections" aria-label="作品分区">
+        <button type="button" @click="focusDetailSection('#subject-overview-title')">简介</button>
+        <button v-if="hasAnimeEpisodes" type="button" @click="focusDetailSection('#subject-episodes-title')">剧集</button>
+        <button v-if="bookKind && !updateScope" type="button" @click="openEditionSection">卷章与版本</button>
+      </nav>
       <form v-if="editingTitle" class="card display-title-form" aria-label="选择显示名称" :aria-busy="titleSaving" @submit.prevent="writeDisplayTitle(false)">
         <p v-if="titleBasis" class="title-evidence">当前依据：{{ titleBasisLabels[titleBasis.kind] }}<template v-if="titleBasis.sources.length">（{{ titleBasis.sources.join('、') }}）</template></p>
         <label for="preferred-work-title">偏好的名称</label>
@@ -1338,10 +1458,19 @@ function isAbsoluteWindowsPath(value: string): boolean {
       </form>
       <p v-if="saveError || library.error || media.metadata.sourceSaveError" class="subject-inline-error" role="alert">{{ saveError || library.error || media.metadata.sourceSaveError }}；这不会影响当前作品的资料浏览。</p>
       <p v-if="metadataNotice" class="subject-inline-note">{{ metadataNotice }}</p>
-      <BookEditionPanel v-if="bookKind && !updateScope" :key="media.id" :groups="bookEditions" :kind="bookKind" :busy="resourceLoading || !!addingResourceId || batchAdding"
-        :readings="bookReadingHistory" :feedback="bookDownloadFeedback" @search="searchBookEditions" @download="downloadEditionVolume" />
-      <SubjectResourcePanel :media-id="media.id" :media-type="media.type" v-if="resourcePanelOpen || resources.length" v-model:source="resourceSourceFilter" v-model:work="resourceWorkFilter" v-model:keyword="sourceSearchKeyword" v-model:filter="resourceQuery" v-model:protocol="resourceProtocol" v-model:galgame-filters="galgameFilters" v-model:manual-url="manualResourceUrl" v-model:manual-title="manualResourceTitle" :options="resourceSourceOptions" :resources="visibleResources" :total-count="resources.length" :selected="selectedResourceIds" :book-retry-ids="bookRetryIds.length ? bookRetryIds : undefined" :loading="resourceLoading" :queried="resourceSearchRequested" :error="resourceError" :notice="resourceNotice" :adding="addingResourceId" :batch-adding="batchAdding" :source-names="sourceNamesView" :group-titles="resourceGroupTitles" :warnings="resourceWarnings" :manual-adding="manualAdding" :exact="!!exactSource" :update-scope="!!updateScope" :focused-resource-id="focusedResourceId" @search="requestResourceSearch" @enable="enableSourceAndSearch" @add="addResource" @batch="addSelectedResources" @confirm-book-download="addSelectedResources" @toggle="toggleResource" @toggle-all="toggleAllVisible" @manual="addManualResource">
+      <AnimeEpisodePanel v-if="hasAnimeEpisodes" :key="media.id" :media="media" :total="details?.episodes" :local-videos="animeVideos"
+        :watch-path="watchPath" @watch="rememberBindingTarget" @resources="openResources(true)">
+        <template #back><button type="button" class="subject-return-top" aria-label="从剧集返回作品页首" @click="focusDetailSection('#subject-title')">返回作品页首</button></template>
+      </AnimeEpisodePanel>
+      <div v-if="bookKind && !updateScope" id="subject-editions">
+        <BookEditionPanel :key="media.id" :groups="bookEditions" :kind="bookKind" :busy="resourceLoading || !!addingResourceId || batchAdding"
+          :readings="bookReadingHistory" :feedback="bookDownloadFeedback" @search="searchBookEditions" @download="downloadEditionVolume" />
+      </div>
+      <SubjectResourcePanel :media-id="media.id" :media-type="media.type" v-if="resourcePanelOpen || resources.length" v-model:source="resourceSourceFilter" v-model:work="resourceWorkFilter" v-model:keyword="sourceSearchKeyword" v-model:filter="resourceQuery" v-model:protocol="resourceProtocol" v-model:galgame-filters="galgameFilters" v-model:manual-url="manualResourceUrl" v-model:manual-title="manualResourceTitle" :options="resourceSourceOptions" :resources="visibleResources" :total-count="resources.length" :selected="selectedResourceIds" :book-retry-ids="bookRetryIds.length ? bookRetryIds : undefined" :loading="resourceLoading" :queried="resourceSearchRequested" :error="resourceError" :notice="resourceNotice" :adding="addingResourceId" :batch-adding="batchAdding" :source-names="sourceNamesView" :group-titles="resourceGroupTitles" :warnings="resourceWarnings" :manual-adding="manualAdding" :exact="!!exactSource" :update-scope="!!updateScope" :focused-resource-id="focusedResourceId"
+        :playable-resource-ids="playableResources" :opening-online="openingOnline" @play="playResource"
+        @search="requestResourceSearch" @enable="enableSourceAndSearch" @add="addResource" @batch="addSelectedResources" @confirm-book-download="addSelectedResources" @toggle="toggleResource" @toggle-all="toggleAllVisible" @manual="addManualResource">
         <template #update-scope><RouterLink :to="allResourcesLocation">查看全部资源</RouterLink></template>
+        <template #back><button type="button" class="subject-return-top" @click="focusDetailSection('#subject-title')">返回作品页首</button></template>
         <template #confirmed-sources>
           <div v-if="bindingLocation || bindingRecords.length" class="subject-source-bindings">
             <RouterLink v-if="bindingLocation" :to="bindingLocation" @click="rememberBindingTarget">绑定来源作品</RouterLink>
@@ -1371,10 +1500,15 @@ function isAbsoluteWindowsPath(value: string): boolean {
           </details>
         </template>
       </SubjectResourcePanel>
-      <div v-if="completedLocalTaskId && localDownloadStore.ownedOutputPath(completedLocalTaskId)" class="form-footer"><span class="success-message">下载完成，已可离线观看</span><RouterLink class="primary-button" :to="'/viewer/local/' + encodeURIComponent(completedLocalTaskId)">{{ media.type === 'anime' ? '立即播放' : '立即阅读' }}</RouterLink></div>
       <div class="subject-information-grid">
-        <section class="subject-story"><header><h2>关于这部作品</h2><span>{{ details?.airDate || (media.releaseYear ? media.releaseYear + ' 年' : '') }}</span></header><p>{{ details?.summary || media.description || '暂时没有简介。来源作品可以先查看章节和文件，资料后续仍可补充。' }}</p><div v-if="details?.tags.length" class="subject-topic-tags"><span v-for="tag in details.tags.slice(0, 12)" :key="tag">{{ tag }}</span></div><p v-if="detailsError" class="subject-inline-note">{{ detailsError }}</p></section>
-        <aside class="subject-facts"><h2>作品信息</h2><dl><template v-if="details?.episodes"><dt>话数</dt><dd>{{ details.episodes }} 话</dd></template><template v-if="details?.studios.length"><dt>制作</dt><dd>{{ details.studios.join(' / ') }}</dd></template><template v-if="details?.developers.length"><dt>开发</dt><dd>{{ details.developers.join(' / ') }}</dd></template><template v-if="details?.platforms.length"><dt>平台</dt><dd>{{ details.platforms.join(' / ') }}</dd></template><template v-if="details?.durationMinutes"><dt>时长</dt><dd>{{ formatDuration(details.durationMinutes) }}</dd></template><dt>类型</dt><dd>{{ typeLabel(media.type) }}</dd><template v-if="media.aliases.length"><dt>别名</dt><dd>{{ media.aliases.slice(0, 4).join(' / ') }}</dd></template></dl></aside>
+        <section class="subject-story" aria-labelledby="subject-overview-title">
+          <header><h2 id="subject-overview-title" tabindex="-1">关于这部作品</h2><button type="button" class="subject-return-top" @click="focusDetailSection('#subject-title')">返回作品页首</button></header>
+          <p v-if="details?.airDate || media.releaseYear" class="subject-date">{{ details?.airDate || media.releaseYear + ' 年' }}</p>
+          <p class="subject-summary">{{ details?.summary || media.description || '暂时没有简介。' }}</p>
+          <div v-if="details?.tags.length" class="subject-topic-tags"><span v-for="tag in details.tags.slice(0, 12)" :key="tag">{{ tag }}</span></div>
+          <p v-if="detailsError" class="subject-inline-note">{{ detailsError }}</p>
+        </section>
+        <aside class="subject-facts"><h2>作品信息</h2><dl><template v-if="details?.episodes"><dt>{{ watchPath ? '集数' : '话数' }}</dt><dd>{{ details.episodes }} {{ watchPath ? '集' : '话' }}</dd></template><template v-if="details?.studios.length"><dt>制作</dt><dd>{{ details.studios.join(' / ') }}</dd></template><template v-if="details?.developers.length"><dt>开发</dt><dd>{{ details.developers.join(' / ') }}</dd></template><template v-if="details?.platforms.length"><dt>平台</dt><dd>{{ details.platforms.join(' / ') }}</dd></template><template v-if="details?.durationMinutes"><dt>时长</dt><dd>{{ formatDuration(details.durationMinutes) }}</dd></template><dt>类型</dt><dd>{{ typeLabel(media.type) }}</dd><template v-if="media.aliases.length"><dt>别名</dt><dd>{{ media.aliases.slice(0, 4).join(' / ') }}</dd></template></dl></aside>
       </div>
       <section v-if="details?.characters.length" class="subject-characters"><header><h2>登场角色</h2><span>{{ details.characters.length }} 位角色</span></header><div><article v-for="character in details.characters.slice(0, 12)" :key="character.name"><strong>{{ character.name }}</strong><small v-if="character.role">{{ character.role }}</small><p v-if="character.actors.length">CV {{ character.actors.map(actor => actor.name).join(' / ') }}</p></article></div></section>
       <details v-if="details?.staff.length || media.externalIds.length || metadataEntries.length" class="subject-extra"><summary>制作人员与更多资料</summary><div v-if="details?.staff.length" class="subject-staff"><article v-for="member in details.staff.slice(0, 24)" :key="member.name + member.role"><span>{{ member.role || '制作' }}</span><strong>{{ member.name }}</strong></article></div><div class="subject-raw-info"><p v-for="externalId in media.externalIds" :key="externalId.provider + externalId.value"><span>{{ externalId.provider }}</span><code>{{ externalId.value }}</code></p><details v-if="metadataEntries.length"><summary>本机补充记录</summary><p v-for="[key, value] in metadataEntries" :key="key"><span>{{ key }}</span><code>{{ metadataText(value) }}</code></p></details></div></details>
@@ -1384,21 +1518,97 @@ function isAbsoluteWindowsPath(value: string): boolean {
 
 <style scoped>
 .subject-source-bindings{display:grid;gap:.5rem;margin:0 0 1rem;font-size:.8rem}
-.subject-source-bindings>a{width:fit-content;color:#775394}
+.subject-source-bindings>a{width:fit-content}
+.subject-source-bindings a{color:var(--accent-deep)}
 .subject-source-bindings>div{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}
-.subject-source-bindings small{color:#81677f}
-.title-evidence{font-size:.85rem;margin:0;color:var(--muted,#756582)}
+.subject-source-bindings small{color:var(--text-muted)}
+.title-evidence{font-size:.85rem;margin:0;color:var(--text-muted)}
 .title-corrections,.subject-source-review{font-size:.85rem}
 .subject-source-review{margin-bottom:1rem}
 .title-corrections>summary,.subject-source-review>summary{cursor:pointer}
 .title-corrections ul,.subject-source-review ul{list-style:none;display:grid;gap:.35rem;padding:0;margin:.55rem 0}
 .title-corrections li,.subject-source-review li{display:flex;align-items:center;flex-wrap:wrap;gap:.5rem .75rem}
-.subject-source-review small{color:var(--muted,#756582)}
+.subject-source-review small{color:var(--text-muted)}
 .subject-extra-actions{display:flex;align-items:center;flex-wrap:wrap;gap:4px 16px}
-.subject-title-button,.subject-updates-link{padding:4px 0;border:0;background:none;color:#675383;text-decoration:underline;text-underline-offset:3px;font:inherit;font-size:12px;cursor:pointer}
+.subject-title-button,.subject-updates-link{padding:4px 0;border:0;background:none;color:var(--accent-deep);text-decoration:underline;text-underline-offset:3px;font:inherit;font-size:12px;cursor:pointer}
 .display-title-form{margin-bottom:24px;display:grid;gap:10px}
 .display-title-form input{max-width:35rem;width:100%}
 .display-title-form .form-footer{display:flex;flex-wrap:wrap;gap:8px;justify-content:start}
-.display-title-form [aria-pressed="true"]{border-color:#8065a0;font-weight:600}
-.subject-detail-page{max-width:1400px;margin:0 auto}.subject-breadcrumb{display:flex;align-items:center;gap:20px;margin:0 0 23px;font-size:11px}.subject-breadcrumb>a{white-space:nowrap;color:#ab94bc;text-decoration:none}.subject-breadcrumb>span{color:#c0b2ca;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px}.subject-breadcrumb i{font-style:normal;margin:0 8px;color:#d7cbdc}.subject-inline-error{font-size:11px;line-height:1.8;color:#c789a1;margin:-10px 0 20px}.subject-inline-note{font-size:10px;color:#b8a4c5;line-height:1.8;margin:0 0 18px}.subject-information-grid{display:grid;grid-template-columns:1.8fr 1fr;gap:42px;margin:34px 0}.subject-story header,.subject-characters header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:15px}.subject-story h2,.subject-facts h2,.subject-characters h2{color:#82688f;font-size:15px;margin:0;font-weight:600}.subject-story header>span,.subject-characters header>span{font-size:10px;color:#c4b4cf}.subject-story>p{font-size:12px;color:#a38db0;line-height:2;white-space:pre-wrap}.subject-story>p.subject-inline-note{font-size:10px;color:#c3b2cf;margin-top:15px}.subject-topic-tags{display:flex;flex-wrap:wrap;gap:7px;margin-top:17px}.subject-topic-tags span{border:1px solid #ebe1f2;color:#b29ac3;font-size:9px;border-radius:6px;padding:5px 9px;background:#fdfafe}.subject-facts{border-left:1px solid #ece3f3;padding-left:27px}.subject-facts dl{display:grid;grid-template-columns:45px 1fr;gap:13px 15px;font-size:10px;margin-top:18px}.subject-facts dt{color:#c2afce}.subject-facts dd{color:#a189af;margin:0;line-height:1.7;overflow-wrap:anywhere}.subject-characters{margin-top:34px}.subject-characters>div{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}.subject-characters article{border:1px solid #ece4f2;border-radius:10px;padding:15px;background:#ffffff80}.subject-characters article strong{font-size:11px;color:#9e80af;font-weight:600}.subject-characters article small{font-size:8px;display:block;color:#c3afd0;margin-top:6px}.subject-characters article p{font-size:9px;color:#b39ac2;margin-top:10px;line-height:1.7}.subject-extra{border-top:1px solid #ece4f2;padding-top:21px;margin-top:35px}.subject-extra>summary,.subject-raw-info summary{font-size:11px;color:#b39ac3;cursor:pointer}.subject-staff{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:14px;margin:23px 0}.subject-staff article{display:flex;gap:15px;font-size:10px}.subject-staff article span{color:#c7b3d2;min-width:40px}.subject-staff strong{color:#ac91bc;font-weight:500}.subject-raw-info{font-size:10px;margin-top:20px}.subject-raw-info p{display:flex;gap:18px;padding:8px 0;color:#c1afcd}.subject-raw-info code{color:#b59ac3;overflow-wrap:anywhere}.subject-raw-info p>span{min-width:90px}.subject-loading-shell{display:grid;grid-template-columns:185px 1fr;gap:30px;padding:32px;border-radius:18px;background:#f0eaf5;margin-bottom:25px}.subject-loading-shell>div{aspect-ratio:2/2.92;background:#e4daec;border-radius:12px}.subject-loading-shell section{display:flex;flex-direction:column;gap:20px;padding-top:15px}.subject-loading-shell i{height:14px;width:55%;background:#e5dbed;border-radius:6px}.subject-loading-shell i:first-child{height:27px;width:70%}.subject-loading-shell section p{color:#b7a3c6;font-size:11px;margin-top:15px}.subject-load-failed{text-align:center;padding:75px 20px;color:#ad96bf}.subject-load-failed h1{font-size:20px;color:#8f72a2;font-weight:550;margin-bottom:17px}.subject-load-failed p{font-size:12px;line-height:1.9;max-width:500px;margin:0 auto}.subject-load-failed>div{display:flex;align-items:center;justify-content:center;gap:20px;margin-top:25px}.subject-load-failed button{border:0;background:#a88dc6;color:white;padding:10px 20px;border-radius:8px;font-size:11px}.subject-load-failed a{font-size:11px;color:#b091c7;text-decoration:none}@media(max-width:750px){.subject-information-grid{grid-template-columns:1fr;gap:25px}.subject-facts{border-left:0;border-top:1px solid #eee5f4;padding:22px 0 0}.subject-facts dl{grid-template-columns:60px 1fr}.subject-breadcrumb>span{display:none}.subject-loading-shell{grid-template-columns:110px 1fr;padding:22px;gap:20px}}
+.display-title-form [aria-pressed="true"]{border-color:var(--accent-deep);background:var(--accent-soft);color:var(--accent-deep);font-weight:600}
+.subject-detail-page { max-width: 1400px; margin: 0 auto; color: var(--text); }
+.subject-breadcrumb { margin-bottom: 11px; }
+.subject-breadcrumb > a {
+  display: inline-flex; align-items: center; min-height: 32px;
+  color: var(--accent-deep); text-decoration: none; font-size: 13px;
+}
+.subject-breadcrumb > a:hover { text-decoration: underline; }
+.subject-sections { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 15px; }
+.subject-sections > button, .subject-return-top, .subject-offline-link {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 5px 10px; min-height: 38px; border: 1px solid var(--border-strong); border-radius: 8px;
+  background: var(--surface); color: var(--accent-deep); font-size: 13px; white-space: nowrap; text-decoration: none; cursor: pointer;
+}
+.subject-sections > button { background: var(--surface-raised); }
+.subject-return-top:hover,.subject-sections > button:hover,.subject-offline-link:hover { background: var(--surface-hover); }
+.subject-offline-link { min-height: 42px; border-color: var(--success-border); background: var(--success-bg); color: var(--green); font-weight: 700; }
+.subject-detail-page :is(#preferred-work-title,#subject-overview-title) { scroll-margin-top: 84px; }
+#subject-editions :deep(summary) { scroll-margin-top: 84px; }
+.subject-inline-error,.subject-inline-note { line-height: 1.6; font-size: 13px; margin: 8px 0 14px; overflow-wrap: anywhere; }
+.subject-inline-error { color: var(--red); }
+.subject-inline-note { color: var(--text-muted); }
+.subject-information-grid {
+  display: grid; align-items: start; grid-template-columns: minmax(0, 2fr) minmax(220px, 1fr);
+  gap: 14px; margin: 16px 0;
+}
+.subject-story,.subject-facts,.subject-characters,.subject-extra {
+  min-width: 0; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text);
+}
+.subject-story header,.subject-characters header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.subject-story h2,.subject-facts h2,.subject-characters h2 { margin: 0; color: var(--text-strong); font-size: 18px; font-weight: 700; }
+.subject-characters header > span,.subject-date { color: var(--text-muted); font-size: 12px; }
+.subject-date { margin: 3px 0 8px; }
+.subject-summary { margin: 0; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
+.subject-topic-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 12px; }
+.subject-topic-tags span { padding: 4px 7px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-raised); color: var(--accent-deep); font-size: 12px; }
+.subject-facts dl { display: grid; grid-template-columns: max-content minmax(0,1fr); gap: 9px 11px; margin: 12px 0 0; font-size: 13px; }
+.subject-facts dt { font-weight: 650; }
+.subject-facts dd { margin: 0; line-height: 1.5; overflow-wrap: anywhere; }
+.subject-characters,.subject-extra { margin-top: 14px; }
+.subject-characters > div { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(145px,100%),1fr)); gap: 8px; }
+.subject-characters article { padding: 9px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); overflow-wrap: anywhere; font-size: 13px; }
+.subject-characters article small { display: block; margin-top: 3px; color: var(--text-muted); }
+.subject-characters article p { margin: 6px 0 0; }
+.subject-extra > summary,.subject-raw-info summary { cursor: pointer; color: var(--accent-deep); }
+.subject-staff { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(190px,100%),1fr)); gap: 8px; margin: 12px 0; }
+.subject-staff article,.subject-raw-info p { display: flex; flex-wrap: wrap; gap: 7px; margin: 6px 0; }
+.subject-staff,.subject-raw-info { font-size: 13px; overflow-wrap: anywhere; }
+.subject-loading-shell { display: grid; grid-template-columns: 125px minmax(0,1fr); gap: 15px; padding: 20px; border-radius: 14px; background: var(--surface-2); }
+.subject-loading-shell > div { aspect-ratio: 2 / 2.92; border-radius: 9px; background: var(--surface-raised); }
+.subject-loading-shell section { display: grid; align-content: center; gap: 7px; color: var(--text-muted); }
+.subject-loading-shell i { height: 12px; width: 70%; border-radius: 5px; background: var(--surface-raised); }
+.subject-loading-shell i:first-child { height: 24px; width: 85%; }
+.subject-load-failed { padding: 30px 15px; color: var(--text-muted); text-align: center; }
+.subject-load-failed h1,.subject-load-failed a { color: var(--accent-deep); }
+.subject-load-failed > div { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 10px; }
+.subject-load-failed button { padding: 7px 11px; min-height: 38px; border: 0; border-radius: 8px; background: var(--accent-strong); color: var(--accent-contrast); }
+.anime-detail-page {
+  min-width: 0;
+  padding: clamp(9px, 2.2vw, 26px);
+  border-radius: 16px;
+  background: var(--bg);
+}
+.subject-watch-link { display: inline-flex; align-items: center; gap: 7px; min-height: 44px; padding: 7px 15px; border-radius: 8px; background: var(--accent-strong); color: var(--accent-contrast); font-size: 14px; font-weight: 750; text-decoration: none; }
+.subject-watch-link svg { fill: currentColor; }
+.subject-watch-link:hover, .subject-load-failed button:hover { background: var(--accent-hover); }
+.anime-detail-page .subject-sections { border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+.anime-detail-page :is(.subject-title-button, .subject-updates-link) { min-height: 30px; }
+.subject-detail-page :is(button, a, [tabindex='-1']):focus-visible { outline: 2px solid var(--accent-deep); outline-offset: 2px; }
+@media (max-width: 750px) {
+  .subject-information-grid { grid-template-columns: minmax(0,1fr); }
+}
+@media (max-width: 700px), (max-width:1000px) and (max-height:500px) {
+  :global(body:has(.subject-detail-page)) { min-width: 0; }
+  .subject-sections > button,.subject-return-top,.subject-offline-link { min-height: 44px; }
+  .subject-loading-shell { grid-template-columns: minmax(60px,85px) minmax(0,1fr); padding: 13px; }
+}
 </style>

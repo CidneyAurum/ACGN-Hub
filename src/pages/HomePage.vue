@@ -15,6 +15,7 @@ import { useSearchSessionStore } from "@/stores/search-session";
 import { readTracking, useTrackingStore } from "@/stores/tracking";
 import type { Media } from "@/domain/media";
 import { getMediaRating } from "@/domain/media-rating";
+import { animeSubjectId } from "@/domain/anime-episodes";
 import { getCurrentAnimeSeason, getAnimeSeasonLabel, listAnimeSeasons, type AnimeSeason } from "@/domain/anime-season";
 import { getSeasonDiscovery, type SeasonDiscoveryResult } from "@/infrastructure/metadata/season-discovery-provider";
 
@@ -63,12 +64,16 @@ const bookSort = computed(() => route.query.bookSort === "score" || route.query.
 const galSort = computed(() => route.query.galSort === "recent" ? "recent" : "rating");
 const weekdays = ["一", "二", "三", "四", "五", "六", "日"];
 const allMedia = computed(() => [...new Map([...(calendar.value?.days.flatMap((value) => value.items) ?? []), ...seasonItems.value].map((item) => [item.id, item])).values()]);
-const popular = computed(() => seasonItems.value);
-const spotlight = computed(() => popular.value.slice(0, 5));
+const spotlight = computed(() => seasonItems.value.slice(0, 5));
 const mediaTitles = useMediaTitlesStore();
 const featured = computed(() => spotlight.value[picked.value % Math.max(1, spotlight.value.length)]);
 const dailyMedia = computed(() => calendar.value?.days.find((value) => value.id === day.value)?.items ?? []);
-const following = computed(() => library.items.filter((item) => item.type === "anime" && readTracking(item).status === "watching"));
+const animeContent = ref<HTMLElement>();
+const following = computed(() => library.items.flatMap((media) => {
+  if (media.type !== "anime") return [];
+  const progress = readTracking(media);
+  return progress.status === "watching" ? [{ media, progress, hasEpisodeDirectory: Boolean(animeSubjectId(media)) }] : [];
+}).slice(0, 4));
 const savedByType = computed(() => library.items.filter((item) => item.type === mode.value));
 const typeNames = { anime: "动画", manga: "漫画", novel: "轻小说", visual_novel: "Galgame" };
 onMounted(() => {
@@ -176,67 +181,210 @@ async function toggleSaved(media: Media): Promise<void> {
 async function nextEpisode(media: Media): Promise<void> {
   try { await tracking.advance(media); } catch (cause) { saveError.value = String(cause); }
 }
-function score(media: Media): string { const number = getMediaRating(media); return number !== undefined && number > 0 ? number.toFixed(1) : "暂无"; }
-function summary(media: Media): string { return media.description?.replace(/\s+/g, " ").trim() || "打开作品详情，看看这一次会遇见怎样的故事。"; }
+function score(media: Media): string | undefined {
+  const rating = getMediaRating(media);
+  return rating !== undefined && rating > 0 ? rating.toFixed(1) : undefined;
+}
+function summary(media: Media): string { return media.description?.replace(/\s+/g, " ").trim() ?? ""; }
+function mediaLocation(media: Media): string { return "/media/" + encodeURIComponent(media.id); }
+function watchLocation(media: Media): string { return "/watch/" + encodeURIComponent(media.id); }
+function goToAnimeSection(id: string): void {
+  const heading = animeContent.value?.querySelector<HTMLElement>(id);
+  heading?.focus({ preventScroll: true });
+  heading?.scrollIntoView({ block: "start" });
+}
 function remember(media: Media): void { session.remember([{ media, score: 100, reason: "exact" }]); }
 </script>
 
-
-
 <template>
-  <div class="discovery-page">
-    <header class="discover-heading"><div><p>DISCOVER YOUR NEXT STORY</p><h1>发现好故事<span>✧</span></h1></div><nav class="discover-kind-switch" aria-label="发现作品分类"><button v-for="(label, key) in typeNames" :key="key" type="button" :class="{ active: mode === key }" :aria-pressed="mode === key" @click="chooseMode(key)">{{ label }}</button></nav></header>
+  <div class="discovery-page" :class="{ 'anime-discovery': mode === 'anime' }">
+    <header class="discover-heading">
+      <div>
+        <p v-if="mode !== 'anime'">DISCOVER YOUR NEXT STORY</p>
+        <h1>发现好故事<span v-if="mode !== 'anime'">✧</span></h1>
+      </div>
+      <nav class="discover-kind-switch" aria-label="发现作品分类">
+        <button v-for="(label, key) in typeNames" :key="key" type="button" :class="{ active: mode === key }"
+          :aria-pressed="mode === key" @click="chooseMode(key)">{{ label }}</button>
+      </nav>
+    </header>
     <p v-if="saveError" class="error-message" role="alert">{{ saveError }}</p>
-    <ContinueReading />
+    <ContinueReading v-if="mode !== 'anime'" />
 
-    <template v-if="mode === 'anime'">
-      <section class="season-toolbar" aria-label="季度新番设置">
-        <div><p class="season-kicker">随季更新 · Bangumi</p><h2>{{ seasonLabel }}新番</h2><p>{{ followCurrentSeason ? '正在跟随当前季度，新一季到来时自动更新。' : '正在查看所选季度，可随时回到当前季度。' }}</p></div>
-        <div class="season-controls"><label><span>首播季度</span><select aria-label="番剧季度" :value="seasonKey(selectedSeason)" @change="chooseSeason"><option v-for="season in seasonOptions" :key="seasonKey(season)" :value="seasonKey(season)">{{ getAnimeSeasonLabel(season) }}</option></select></label><button v-if="!followCurrentSeason" class="ghost-button" type="button" @click="returnToCurrentSeason">回到本季</button><button class="ghost-button" type="button" :disabled="seasonLoading" @click="loadSeason(true)">{{ seasonLoading ? '更新中…' : '刷新季度' }}</button></div>
-      </section>
-      <p v-if="seasonResult?.cached" class="discovery-cache-note" role="status"><template v-if="seasonResult.stale">网络暂不可用，正在显示 {{ seasonLabel }}的已保存目录。</template>更新于 {{ new Date(seasonResult.updatedAt).toLocaleString() }}。</p>
-      <p v-if="seasonError && featured" class="error-message" role="alert">{{ seasonError }}</p>
-      <section v-if="featured" class="anime-spotlight" aria-label="热门番剧">
-        <div class="spotlight-backdrop"><MediaPoster :src="featured.coverUrl" :alt="mediaTitles.displayTitle(featured)" loading="eager" /></div>
-        <div class="spotlight-copy"><span class="spotlight-eyebrow"><i></i> 大家在关注</span><h2>{{ mediaTitles.displayTitle(featured) }}</h2><p v-if="featured.originalTitle" class="spotlight-original">{{ featured.originalTitle }}</p><div class="spotlight-meta"><strong>★ {{ score(featured) }}</strong><span>{{ featured.releaseYear || '放送年份待定' }}</span><span>Bangumi</span></div><p class="spotlight-description">{{ summary(featured) }}</p><div class="spotlight-actions"><RouterLink class="spotlight-open" :to="'/media/' + encodeURIComponent(featured.id)" @click="remember(featured)">探索这部作品 <AppIcon name="arrow" :size="16" /></RouterLink><button class="spotlight-wish" :disabled="saving.has(featured.id)" @click="toggleSaved(featured)">{{ saving.has(featured.id) ? '保存中…' : library.isSaved(featured.id) ? '♥ 已想看' : '＋ 加入想看' }}</button></div><div class="spotlight-dots"><button v-for="(item, index) in spotlight" :key="item.id" :class="{ active: picked === index }" :aria-label="'切换到' + mediaTitles.displayTitle(item)" :aria-pressed="picked === index" @click="picked = index"></button></div></div>
-        <RouterLink class="spotlight-poster" :to="'/media/' + encodeURIComponent(featured.id)" :aria-label="'查看' + mediaTitles.displayTitle(featured)" @click="remember(featured)"><MediaPoster :src="featured.coverUrl" :alt="mediaTitles.displayTitle(featured) + '封面'" loading="eager" /></RouterLink>
-      </section>
-      <section v-else-if="seasonLoading" class="spotlight-skeleton" role="status"><div></div><p>正在载入季度新番…</p></section>
-      <section v-else class="discovery-load-error"><AppIcon name="warning" :size="24" /><div><h2>{{ seasonError ? '季度新番暂时未能加载' : '这个季度暂时没有收录作品' }}</h2><p>{{ seasonError || '可以切换其它季度，或稍后刷新。' }}</p></div><button class="ghost-button" @click="loadSeason(true)">重新加载</button><RouterLink to="/search">直接搜索作品 →</RouterLink></section>
+    <div v-if="mode === 'anime'" ref="animeContent" class="anime-workspace">
+      <nav class="anime-section-nav" aria-label="动画首页分区">
+        <button type="button" @click="goToAnimeSection('#anime-spotlight-title')">推荐</button>
+        <button type="button" @click="goToAnimeSection('#anime-schedule-title')">放送表</button>
+        <button v-if="following.length" type="button" @click="goToAnimeSection('#anime-following-title')">继续追番</button>
+        <button type="button" @click="goToAnimeSection('#anime-season-title')">季度索引</button>
+      </nav>
 
-      <section class="discovery-section season-catalog" aria-label="季度新番">
-        <div class="discovery-section-heading"><div><span class="section-marker pink"></span><h2>这一季，想追什么？</h2><small>按首播季度 · 人气排序<template v-if="seasonResult"> · 已显示 {{ seasonItems.length }} / {{ seasonResult.total }} 部</template></small></div></div>
-        <div v-if="seasonLoading && !seasonItems.length" class="poster-wall"><div v-for="number in 6" :key="number" class="poster-skeleton"></div></div>
-        <div v-else-if="seasonItems.length" class="poster-wall"><MediaCard v-for="media in seasonItems" :key="media.id" :media="media" :saved="library.isSaved(media.id)" @toggle-save="toggleSaved" /></div>
-        <div v-if="seasonResult?.hasMore" class="season-more"><button class="ghost-button" type="button" :disabled="seasonLoading" @click="loadSeason(false, true)">{{ seasonLoading ? '正在加载…' : '加载更多新番' }}</button></div>
+      <div class="anime-dashboard-grid">
+        <section v-if="featured" class="anime-spotlight" aria-label="热门番剧">
+          <div v-if="featured.coverUrl" class="spotlight-backdrop" aria-hidden="true">
+            <MediaPoster :src="featured.coverUrl" alt="" loading="eager" />
+          </div>
+          <div class="spotlight-layout">
+            <div class="spotlight-copy">
+              <p class="spotlight-topic">{{ seasonLabel }} · 推荐番剧</p>
+              <h2 id="anime-spotlight-title" tabindex="-1">{{ mediaTitles.displayTitle(featured) }}</h2>
+              <p v-if="featured.originalTitle && featured.originalTitle !== mediaTitles.displayTitle(featured)" class="spotlight-original">
+                {{ featured.originalTitle }}
+              </p>
+              <p v-if="featured.releaseYear || score(featured)" class="spotlight-meta">
+                <strong v-if="score(featured)">★ {{ score(featured) }}</strong>
+                <span v-if="featured.releaseYear">{{ featured.releaseYear }}</span>
+              </p>
+              <p v-if="summary(featured)" class="spotlight-description">{{ summary(featured) }}</p>
+            </div>
+            <RouterLink class="spotlight-poster" :to="mediaLocation(featured)" :aria-label="'查看' + mediaTitles.displayTitle(featured)"
+              @click="remember(featured)">
+              <MediaPoster :src="featured.coverUrl" :alt="mediaTitles.displayTitle(featured) + '封面'" loading="eager" />
+            </RouterLink>
+            <div class="spotlight-actions">
+              <RouterLink v-if="animeSubjectId(featured)" class="anime-action anime-action-primary" :to="watchLocation(featured)" @click="remember(featured)">
+                <span class="anime-play-icon" aria-hidden="true"></span> 在线观看
+              </RouterLink>
+              <RouterLink class="anime-action" :to="mediaLocation(featured)" @click="remember(featured)">作品详情</RouterLink>
+              <button type="button" class="anime-action spotlight-wish" :disabled="saving.has(featured.id)" :aria-pressed="library.isSaved(featured.id)"
+                @click="toggleSaved(featured)">{{ saving.has(featured.id) ? '保存中…' : library.isSaved(featured.id) ? '已想看' : '加入想看' }}</button>
+            </div>
+          </div>
+          <div v-if="spotlight.length > 1" class="spotlight-select" aria-label="切换推荐番剧">
+            <button v-for="(item, index) in spotlight" :key="item.id" type="button"
+              :aria-label="'切换到' + mediaTitles.displayTitle(item)" :aria-pressed="picked === index" @click="picked = index">
+              <span aria-hidden="true"></span>
+            </button>
+          </div>
+        </section>
+        <section v-else-if="seasonLoading" class="anime-spotlight anime-feed-state" role="status">
+          <p id="anime-spotlight-title" tabindex="-1">正在载入季度新番…</p>
+        </section>
+        <section v-else class="anime-spotlight anime-feed-state" aria-labelledby="anime-spotlight-title">
+          <AppIcon name="warning" :size="24" />
+          <h2 id="anime-spotlight-title" tabindex="-1">{{ seasonError ? '季度新番暂时未能加载' : '这个季度暂时没有收录作品' }}</h2>
+          <p v-if="seasonError">{{ seasonError }}</p>
+          <div class="spotlight-actions">
+            <button type="button" class="anime-action" @click="loadSeason(true)">重新加载</button>
+            <RouterLink class="anime-action" to="/search">搜索作品</RouterLink>
+          </div>
+        </section>
+
+        <section class="anime-schedule" id="schedule" aria-labelledby="anime-schedule-title">
+          <header class="anime-section-heading">
+            <h2 id="anime-schedule-title" tabindex="-1">每周放送</h2>
+            <button type="button" class="anime-text-action" :disabled="loading" @click="load(true)">
+              <AppIcon name="refresh" :size="16" /> {{ loading ? '刷新中' : '刷新' }}
+            </button>
+          </header>
+          <div class="schedule-days" aria-label="选择放送日">
+            <button v-for="(label, index) in weekdays" :key="label" type="button" :aria-pressed="day === index + 1"
+              :aria-current="today === index + 1 ? 'date' : undefined" @click="day = index + 1">周{{ label }}</button>
+          </div>
+          <p class="anime-schedule-caption">{{ today === day ? '今日放送' : '周' + weekdays[day - 1] + '放送' }}<template v-if="calendar && !error"> · {{ dailyMedia.length }} 部</template></p>
+          <p v-if="calendar?.cached" class="discovery-cache-note" role="status">正在显示 {{ new Date(calendar.updatedAt).toLocaleDateString() }} 缓存的放送表。</p>
+          <div v-if="loading && !calendar" class="anime-schedule-list" aria-label="正在加载放送列表">
+            <div v-for="number in 3" :key="number" class="anime-schedule-skeleton"></div>
+          </div>
+          <ul v-else-if="dailyMedia.length" class="anime-schedule-list">
+            <li v-for="media in dailyMedia.slice(0, 12)" :key="media.id">
+              <RouterLink class="anime-airing" :to="mediaLocation(media)" @click="remember(media)">
+                <MediaPoster :src="media.coverUrl" alt="" />
+                <span class="anime-airing-copy">
+                  <strong>{{ mediaTitles.displayTitle(media) }}</strong>
+                  <small v-if="score(media)">★ {{ score(media) }}</small>
+                  <small v-else-if="media.releaseYear">{{ media.releaseYear }}</small>
+                </span>
+                <AppIcon name="arrow" :size="15" />
+              </RouterLink>
+            </li>
+          </ul>
+          <p v-else class="anime-schedule-empty">{{ error || '这一天暂无放送计划。' }}</p>
+        </section>
+      </div>
+
+      <section v-if="following.length" class="continue-section" aria-labelledby="anime-following-title">
+        <header class="anime-section-heading">
+          <h2 id="anime-following-title" tabindex="-1">继续追番</h2>
+          <RouterLink class="anime-text-action" to="/library?status=watching">全部在看 <AppIcon name="arrow" :size="15" /></RouterLink>
+        </header>
+        <div class="continue-row">
+          <article v-for="{ media, progress, hasEpisodeDirectory } in following" :key="media.id" class="continue-card">
+            <RouterLink class="continue-preview" :to="hasEpisodeDirectory ? watchLocation(media) : mediaLocation(media)"
+              :aria-label="(hasEpisodeDirectory ? '继续看 ' : '查看 ') + mediaTitles.displayTitle(media)" @click="remember(media)">
+              <MediaPoster :src="media.coverUrl" alt="" />
+              <span class="continue-preview-caption">
+                <strong>{{ mediaTitles.displayTitle(media) }}</strong>
+                <span v-if="hasEpisodeDirectory" class="continue-play"><span class="anime-play-icon" aria-hidden="true"></span></span>
+              </span>
+            </RouterLink>
+            <progress v-if="progress.total" :value="progress.episode" :max="progress.total" :aria-label="mediaTitles.displayTitle(media) + '观看进度'"></progress>
+            <div class="continue-card-detail">
+              <p>已看 {{ progress.episode }}<template v-if="progress.total"> / {{ progress.total }}</template> 集</p>
+              <RouterLink class="anime-text-action" :to="{ path: mediaLocation(media), hash: hasEpisodeDirectory ? '#subject-episodes' : '' }">
+                {{ hasEpisodeDirectory ? '查看剧集' : '作品详情' }}
+              </RouterLink>
+              <button type="button" class="continue-step" :aria-label="mediaTitles.displayTitle(media) + '进度加一集'" @click="nextEpisode(media)">＋1 集</button>
+            </div>
+          </article>
+        </div>
       </section>
 
-      <section v-if="following.length" class="discovery-section continue-section">
-        <div class="discovery-section-heading"><div><span class="section-marker pink"></span><h2>继续追番</h2><small>上次的故事，还在等你</small></div><RouterLink to="/library?status=watching">全部在看 <AppIcon name="arrow" :size="15" /></RouterLink></div>
-        <div class="continue-row"><article v-for="media in following.slice(0, 4)" :key="media.id" class="continue-card"><RouterLink :to="'/media/' + encodeURIComponent(media.id)"><MediaPoster :src="media.coverUrl" :alt="mediaTitles.displayTitle(media)" /><div><h3>{{ mediaTitles.displayTitle(media) }}</h3><p>看到第 {{ tracking.get(media).episode }} 集<template v-if="tracking.get(media).total"> / {{ tracking.get(media).total }} 集</template></p><span>继续了解作品 →</span></div></RouterLink><button :aria-label="mediaTitles.displayTitle(media) + '进度加一集'" @click="nextEpisode(media)">＋1 集</button></article></div>
-      </section>
+      <ContinueReading />
 
-      <section class="discovery-section schedule-section" id="schedule">
-        <div class="discovery-section-heading"><div><span class="section-marker"></span><h2>每周放送</h2><small>这周，也有值得期待的相遇</small></div><button class="discovery-text-button" :disabled="loading" @click="load(true)"><AppIcon name="refresh" :size="14" /> {{ loading ? '刷新中' : '刷新' }}</button></div>
-        <div class="schedule-days" aria-label="选择放送日"><button v-for="(label, index) in weekdays" :key="label" :class="{ active: day === index + 1, today: today === index + 1 }" @click="day = index + 1"><span>周{{ label }}</span><small v-if="today === index + 1">今天</small><i v-else></i></button><span class="schedule-origin">放送计划 · Bangumi</span></div>
-        <p v-if="calendar?.cached" class="discovery-cache-note">网络暂不可用，正在显示 {{ new Date(calendar.updatedAt).toLocaleDateString() }} 缓存的放送表。</p>
-        <div v-if="loading && !calendar" class="poster-wall"><div v-for="number in 6" :key="number" class="poster-skeleton"></div></div>
-        <div v-else-if="dailyMedia.length" class="poster-wall"><MediaCard v-for="media in dailyMedia.slice(0, 12)" :key="media.id" :media="media" :saved="library.isSaved(media.id)" @toggle-save="toggleSaved"><template #footer><span>{{ media.releaseYear || '待定' }}</span><span>{{ Number(media.metadata.watching) > 0 ? media.metadata.watching + ' 人在看' : '放送计划' }}</span></template></MediaCard></div>
-        <div v-else class="schedule-empty">{{ error || '这一天暂时没有放送计划。可以看看其它日期，或者搜索喜欢的作品。' }}</div>
+      <section class="season-catalog" aria-label="季度新番">
+        <header class="anime-section-heading season-heading">
+          <div>
+            <h2 id="anime-season-title" tabindex="-1">季度新番</h2>
+            <p>{{ seasonLabel }}<template v-if="seasonResult"> · {{ seasonItems.length }} / {{ seasonResult.total }} 部</template></p>
+          </div>
+          <div class="season-controls" aria-label="季度新番设置">
+            <select aria-label="番剧季度" :value="seasonKey(selectedSeason)" @change="chooseSeason">
+              <option v-for="season in seasonOptions" :key="seasonKey(season)" :value="seasonKey(season)">{{ getAnimeSeasonLabel(season) }}</option>
+            </select>
+            <button v-if="!followCurrentSeason" class="anime-action" type="button" @click="returnToCurrentSeason">回到本季</button>
+            <button class="anime-action" type="button" :disabled="seasonLoading" @click="loadSeason(true)">{{ seasonLoading ? '更新中…' : '刷新季度' }}</button>
+          </div>
+        </header>
+        <p v-if="seasonResult?.cached" class="discovery-cache-note" role="status"><template v-if="seasonResult.stale">网络暂不可用，正在显示 {{ seasonLabel }}的已保存目录。</template>更新于 {{ new Date(seasonResult.updatedAt).toLocaleString() }}。</p>
+        <p v-if="seasonError && featured" class="error-message" role="alert">{{ seasonError }}</p>
+        <div v-if="seasonLoading && !seasonItems.length" class="poster-wall" aria-label="正在加载新番列表">
+          <div v-for="number in 6" :key="number" class="poster-skeleton"></div>
+        </div>
+        <div v-else-if="seasonItems.length" class="poster-wall">
+          <MediaCard v-for="media in seasonItems" :key="media.id" :media="media" :saved="library.isSaved(media.id)" @toggle-save="toggleSaved" />
+        </div>
+        <div v-if="seasonResult?.hasMore" class="season-more">
+          <button class="anime-action" type="button" :disabled="seasonLoading" @click="loadSeason(false, true)">{{ seasonLoading ? '正在加载…' : '加载更多新番' }}</button>
+        </div>
       </section>
-    </template>
+    </div>
     <BookDiscovery v-else-if="mode === 'manga' || mode === 'novel'" :type="mode" :sort="bookSort" :saved="savedByType" :saving="saving" :is-saved="library.isSaved" @toggle-save="toggleSaved" @change-sort="chooseBookSort" />
     <GalgameDiscovery v-else :sort="galSort" :saved="savedByType" :saving="saving" :is-saved="library.isSaved" @toggle-save="toggleSaved" @change-sort="chooseGalSort"><template #resources><GalgameResourceGuide /></template></GalgameDiscovery>
   </div>
 </template>
 <style scoped>
-.discovery-page{max-width:1280px;margin:0 auto}.discover-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:24px;gap:15px}.discover-heading p{font-size:9px;letter-spacing:1.8px;color:#aaa0ba;margin:0 0 8px;font-weight:600}.discover-heading h1{font-size:27px;font-weight:700;letter-spacing:-1px;color:#3e344b;margin:0}.discover-heading h1>span{font-size:24px;color:#c9a8d6;margin-left:10px;font-weight:400}.discover-kind-switch{display:flex;gap:4px;border-radius:10px;background:#eeecf3;padding:4px}.discover-kind-switch button{border:0;border-radius:7px;background:transparent;color:#93889f;padding:8px 14px;font-size:11px;cursor:pointer}.discover-kind-switch button.active{background:white;color:#7f68b6;box-shadow:0 2px 5px #44315d0c;font-weight:650}.anime-spotlight{height:294px;position:relative;border-radius:19px;overflow:hidden;background:#eee9f5;isolation:isolate;margin-bottom:33px;box-shadow:0 8px 25px #52316009}.spotlight-backdrop{position:absolute;inset:-30% -5% -30% 27%;z-index:-2;opacity:.4;filter:blur(18px)}.spotlight-backdrop :deep(img){object-position:center 38%}.anime-spotlight:after{content:'';position:absolute;inset:0;z-index:-1;background:linear-gradient(95deg,#f1ecf8 1%,#f1ecf8eb 32%,#f2eef6a6 55%,#ebe8f354)}.spotlight-copy{padding:27px 35px;width:69%;height:100%;position:relative;z-index:2}.spotlight-eyebrow{display:flex;gap:6px;align-items:center;color:#a082b4;font-size:10px}.spotlight-eyebrow i{width:5px;height:5px;border-radius:50%;background:#c58fba}.spotlight-copy h2{font-size:28px;letter-spacing:-.6px;color:#4a385a;margin:13px 0 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.spotlight-original{font-size:11px;color:#a18ba9;margin:0}.spotlight-meta{display:flex;gap:13px;align-items:center;margin-top:13px;font-size:10px;color:#a18ca7}.spotlight-meta strong{color:#b48270;font-size:12px;font-weight:600}.spotlight-meta span+span{border-left:1px solid #d6c9dd;padding-left:13px}.spotlight-description{font-size:11px;line-height:1.9;color:#8e7c99;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin:11px 0 16px;max-width:510px}.spotlight-actions{display:flex;gap:10px;align-items:center}.spotlight-open,.spotlight-wish{display:inline-flex;gap:9px;align-items:center;padding:10px 15px;border-radius:7px;text-decoration:none;font-size:11px;border:0;cursor:pointer}.spotlight-open{background:#8d78ba;color:white;box-shadow:0 3px 9px #8a6bb127}.spotlight-wish{background:#ffffff7a;color:#9984a8;border:1px solid #d8cde4}.spotlight-dots{display:flex;gap:5px;margin-top:17px}.spotlight-dots button{height:4px;width:13px;border-radius:5px;border:0;background:#cdbedb;padding:0;cursor:pointer}.spotlight-dots button.active{width:25px;background:#9c83ba}.spotlight-poster{position:absolute;right:9%;top:19px;width:174px;height:255px;border-radius:9px;overflow:hidden;transform:rotate(5deg);box-shadow:0 10px 28px #3f255b35;z-index:1}.discovery-section{margin:0 0 35px}.discovery-section-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px}.discovery-section-heading>div{display:flex;align-items:center;gap:9px}.discovery-section-heading h2{font-size:17px;font-weight:650;color:#46394f;margin:0;letter-spacing:-.3px}.discovery-section-heading small{font-size:10px;color:#afa3b7;margin-left:5px}.discovery-section-heading>a,.discovery-text-button{display:flex;gap:6px;align-items:center;color:#9c8baf;font-size:10px;text-decoration:none}.discovery-text-button{border:0;background:none;cursor:pointer;padding:0}.section-marker{height:14px;width:4px;border-radius:3px;background:#baa6d7}.section-marker.pink{background:#eab2c4}.schedule-days{display:flex;align-items:center;gap:7px;margin:0 0 18px;padding:0 0 15px;border-bottom:1px solid #eae6ef}.schedule-days button{display:flex;align-items:center;gap:5px;justify-content:center;border:0;border-radius:7px;background:none;color:#9b8ea8;min-width:62px;padding:9px 12px;font-size:11px;cursor:pointer}.schedule-days button.active{background:#eee6f7;color:#9874bb;font-weight:650}.schedule-days small{font-size:8px;padding:2px 3px;border-radius:3px;background:#e8d8f2;color:#a381b9}.schedule-origin{margin-left:auto;font-size:9px;color:#bbb1c3}.poster-wall{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:22px 17px}.schedule-empty{border:1px dashed #e4ddeb;border-radius:12px;padding:35px;text-align:center;color:#ac9db7;font-size:12px;line-height:1.9}.discovery-cache-note{font-size:10px;color:#b59476;margin:0 0 13px}.continue-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}.continue-card{position:relative;border:1px solid #eee6ef;border-radius:11px;background:white;padding:10px}.continue-card>a{display:flex;gap:11px;text-decoration:none;align-items:center}.continue-card :deep(.media-poster){width:49px;height:69px;border-radius:6px;flex-shrink:0}.continue-card h3{font-size:12px;color:#776380;margin:0 0 8px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;max-width:170px}.continue-card p{font-size:10px;color:#ad9eb8;margin:0 0 6px}.continue-card a>div>span{font-size:9px;color:#bc9cb6}.continue-card>button{position:absolute;bottom:12px;right:10px;border:0;background:#f8eef4;color:#c28da6;border-radius:5px;padding:5px;font-size:9px;cursor:pointer}.spotlight-skeleton{height:294px;border-radius:19px;background:linear-gradient(110deg,#ece7f1,#f7f4fa,#eee8f4);display:grid;place-items:center;color:#ad9cbb;font-size:12px;margin-bottom:33px}.poster-skeleton{aspect-ratio:2/3;background:linear-gradient(100deg,#eeeaf3,#f8f6fb,#eeeaf3);border-radius:12px;animation:skeleton-pulse 1.5s infinite alternate}.discovery-load-error{display:flex;gap:15px;align-items:center;padding:30px;border:1px solid #e8dfed;background:#fff9fd;border-radius:15px;margin-bottom:30px;color:#b394b7;flex-wrap:wrap}.discovery-load-error h2{font-size:16px;color:#8e6c95;margin:0 0 5px}.discovery-load-error p{font-size:11px;margin:0}.discovery-load-error>a{font-size:11px;color:#b085ae;margin-left:auto}.other-type-intro{border:1px solid #e8e0f1;background:linear-gradient(115deg,#f4effa,#fcf7fb);border-radius:16px;display:flex;justify-content:space-between;align-items:center;padding:35px;margin-bottom:35px;gap:20px}.other-type-intro span{font-size:11px;color:#b19aba}.other-type-intro h2{font-size:24px;color:#75617f;letter-spacing:-.5px}.other-type-intro p{font-size:12px;color:#a495ad;margin-bottom:25px}.other-type-intro>svg{color:#d9cce5}.other-type-intro>div>div{display:flex;gap:10px}.other-type-intro .primary-button,.other-type-intro .ghost-button{text-decoration:none;font-size:11px}@keyframes skeleton-pulse{to{opacity:.5}}@media(min-width:1500px){.anime-spotlight{height:315px}.spotlight-copy{padding-top:34px}.spotlight-poster{height:277px;width:190px}.spotlight-description{max-width:600px}}@media(max-width:1100px){.poster-wall{grid-template-columns:repeat(5,minmax(0,1fr));gap:17px 14px}.discovery-section-heading small{display:none}.spotlight-poster{right:5%;width:153px;height:224px;top:34px}.spotlight-copy{padding-left:25px;width:70%}.spotlight-copy h2{font-size:24px}.schedule-days{gap:3px}.schedule-days button{min-width:53px;padding:8px}.continue-row{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:800px){.poster-wall{grid-template-columns:repeat(4,minmax(0,1fr))}.discover-kind-switch button{padding:7px 9px}.discover-heading h1{font-size:23px}.schedule-origin{display:none}.spotlight-poster{right:4%;width:125px;height:187px;top:46px}.spotlight-copy{width:72%;padding:25px 20px}.anime-spotlight{height:280px}.spotlight-copy h2{font-size:22px}.spotlight-description{max-width:300px}.continue-row{grid-template-columns:1fr}.other-type-intro>svg{display:none}}@media(max-width:600px){.discover-heading{align-items:flex-start;flex-direction:column;gap:14px}.discover-heading p{font-size:8px}.discover-kind-switch{width:100%;justify-content:space-around}.anime-spotlight{height:272px}.spotlight-poster{width:95px;height:143px;top:40px;right:15px;opacity:.8}.spotlight-copy{width:100%;padding:22px 18px}.spotlight-copy h2{max-width:70%;font-size:20px}.spotlight-original{max-width:70%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.spotlight-description{max-width:68%;-webkit-line-clamp:3;font-size:10px;min-height:50px}.spotlight-actions{margin-top:15px}.spotlight-wish,.spotlight-open{font-size:10px;padding:9px}.poster-wall{grid-template-columns:repeat(3,minmax(0,1fr));gap:18px 11px}.schedule-days{justify-content:space-between;gap:0;overflow:auto}.schedule-days button{min-width:38px;padding:7px 4px}.schedule-days small{display:none}.discovery-section-heading h2{font-size:16px}.discovery-section-heading>a{font-size:9px}.other-type-intro{padding:24px}.other-type-intro h2{font-size:21px}}
+.discovery-page { max-width: 1280px; margin: 0 auto; }
+.discover-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 24px; gap: 15px; }
+.discover-heading p { font-size: 9px; letter-spacing: 1.8px; color: var(--text-muted); margin: 0 0 8px; font-weight: 600; }
+.discover-heading h1 { font-size: 27px; font-weight: 700; letter-spacing: -1px; color: var(--text-strong); margin: 0; }
+.discover-heading h1 > span { font-size: 24px; color: var(--accent-deep); margin-left: 10px; font-weight: 400; }
+.discover-kind-switch { display: flex; gap: 4px; border-radius: 10px; background: var(--surface-raised); padding: 4px; }
+.discover-kind-switch button {
+  border: 0; border-radius: 7px; background: transparent; color: var(--text-muted);
+  font-size: 13px; min-height: 38px; padding: 9px 16px; cursor: pointer;
+}
+.discover-kind-switch button.active { background: var(--surface); color: var(--accent-deep); box-shadow: 0 2px 5px #44315d0c; font-weight: 650; }
+.discover-kind-switch button:focus-visible { outline: 2px solid var(--accent-deep); outline-offset: 3px; }
+@media (max-width: 800px) {
+  .discover-heading h1 { font-size: 23px; }
+  .discover-kind-switch button { font-size: 12px; padding: 8px 11px; }
+}
+@media (max-width: 600px) {
+  .discover-heading { align-items: flex-start; flex-direction: column; gap: 14px; }
+  .discover-heading p { font-size: 8px; }
+  .discover-kind-switch { width: 100%; justify-content: space-around; }
+  .discover-kind-switch button { padding: 8px 10px; }
+}
 </style>
-
-<style scoped>
-.season-toolbar{display:flex;align-items:center;justify-content:space-between;gap:22px;padding:19px 23px;margin-bottom:20px;border:1px solid #e9e1f0;border-radius:14px;background:linear-gradient(115deg,#fcfaff,#fffafc)}.season-kicker{font-size:10px;letter-spacing:1px;color:#ac95bb!important;margin:0 0 7px!important}.season-toolbar h2{font-size:20px;letter-spacing:-.4px;color:#69517e;margin:0 0 7px}.season-toolbar p{font-size:11px;color:#a18eae;line-height:1.6;margin:0}.season-controls{display:flex;align-items:flex-end;gap:9px;flex-wrap:wrap}.season-controls label{display:flex;flex-direction:column;gap:6px;font-size:10px;color:#a28aaf}.season-controls select{background:#fff;color:#755c89;border:1px solid #e3d6ed;border-radius:8px;padding:9px 30px 9px 11px;font:inherit;font-size:12px;min-width:165px}.season-controls .ghost-button{font-size:11px;padding:9px 12px;white-space:nowrap}.season-more{display:flex;justify-content:center;margin-top:25px}.season-more button{min-width:170px;font-size:12px}.season-catalog{margin-top:28px}@media(max-width:800px){.season-toolbar{align-items:flex-start;flex-direction:column;gap:15px;padding:18px}.season-controls{width:100%;gap:8px}.season-controls label{flex:1}.season-controls select{width:100%;min-width:140px}.season-toolbar h2{font-size:18px}}
-</style>
-
-<style scoped>
-.discover-kind-switch button{font-size:13px;min-height:38px;padding:9px 16px}.discover-kind-switch button:focus-visible,.spotlight-dots button:focus-visible{outline:2px solid #a082bd;outline-offset:3px}.spotlight-eyebrow,.spotlight-original,.spotlight-meta,.spotlight-open,.spotlight-wish{font-size:12px}.spotlight-description{font-size:13px;line-height:1.8}.anime-spotlight{min-height:335px;height:auto}.spotlight-copy{padding-top:29px;padding-bottom:24px}.spotlight-poster{top:36px}.spotlight-wish:disabled{opacity:.65;cursor:wait}.discovery-section-heading small,.discovery-section-heading>a,.discovery-text-button,.season-toolbar p,.season-controls .ghost-button{font-size:12px}.discovery-section-heading{gap:16px}.season-toolbar h2{font-size:22px}.season-controls select{font-size:13px}.discovery-cache-note{font-size:12px;line-height:1.7}.schedule-empty{font-size:13px}.schedule-days button{font-size:12px}@media(max-width:800px){.discover-kind-switch button{font-size:12px;padding:8px 11px}.anime-spotlight{min-height:330px}.spotlight-poster{top:42px}.spotlight-description{font-size:12px}}@media(max-width:600px){.discover-kind-switch button{padding:8px 10px}.anime-spotlight{min-height:310px}.spotlight-copy{padding:22px 18px}.spotlight-description{font-size:11px}.spotlight-open,.spotlight-wish{font-size:11px}.discovery-section-heading>a{font-size:11px}.season-toolbar h2{font-size:20px}}
-</style>
+<style scoped src="./anime-discovery.css"></style>

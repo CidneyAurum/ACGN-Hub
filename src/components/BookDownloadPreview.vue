@@ -171,13 +171,13 @@ function submit(): void {
 </template>
 
 <style scoped>
-dialog{width:min(42rem,calc(100% - 1.5rem));border:1px solid #e4d9ec;border-radius:12px;padding:1rem;color:#493653;background:white}
-dialog::backdrop{background:#2e233c70}
+dialog{width:min(42rem,calc(100% - 1.5rem));border:1px solid var(--border-strong);border-radius:12px;padding:1rem;color:var(--text-strong);background:var(--surface-solid)}
+dialog::backdrop{background:var(--scrim)}
 header,footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem}
 h2{margin:0;font-size:1.2rem}
-p,small{font-size:.8rem;color:#765e86}
+p,small{font-size:.8rem;color:var(--text-muted)}
 .preview-rows{max-height:55vh;overflow:auto;margin:.75rem 0}
-.preview-rows label{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(4rem,auto);align-items:center;gap:.55rem;padding:.6rem .15rem;border-top:1px solid #eee8f2;font-size:.8rem}
+.preview-rows label{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(4rem,auto);align-items:center;gap:.55rem;padding:.6rem .15rem;border-top:1px solid var(--border);font-size:.8rem}
 .preview-rows input{width:auto}
 small{display:block;overflow-wrap:anywhere}
 </style>

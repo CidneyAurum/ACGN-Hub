@@ -8,6 +8,7 @@ version = "0.5.5"
 dependencies = [
  "base64 0.22.1",
  "dunce",
+ "getrandom 0.3.4",
  "libc",
  "quick-xml",
  "reqwest 0.12.28",
