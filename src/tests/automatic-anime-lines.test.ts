@@ -3,9 +3,12 @@ import type { Media } from "@/domain/media";
 import {
   listAnimeFlowEpisode, resolveAnimeFlowLink, searchAnimeFlow, type AnimeFlowEpisodeLink,
 } from "@/infrastructure/video/animeflow-catalogue";
-import { automaticAnimeProviderIds, lookupAutomaticAnimeLines } from "@/infrastructure/video/automatic-anime-lines";
+import {
+  automaticAnimeProviderIds, lookupAutomaticAnimeLines, type AutomaticAnimeLine, type AutomaticAnimeVideoLine,
+} from "@/infrastructure/video/automatic-anime-lines";
 
-vi.mock("@/infrastructure/video/animeflow-catalogue", () => ({
+vi.mock(import("@/infrastructure/video/animeflow-catalogue"), async (importOriginal) => ({
+  ...await importOriginal(),
   listAnimeFlowEpisode: vi.fn(),
   resolveAnimeFlowLink: vi.fn(),
   searchAnimeFlow: vi.fn(),
@@ -25,6 +28,10 @@ function media(title: string, other: Partial<Media> = {}): Media {
   return { id: "bangumi:" + nextId++, type: "anime", title, aliases: [], metadata: {}, externalIds: [], ...other };
 }
 
+function videoLines(lines: AutomaticAnimeLine[]): AutomaticAnimeVideoLine[] {
+  return lines.filter((line) => line.kind !== "page");
+}
+
 beforeEach(() => {
   vi.resetAllMocks();
   search.mockResolvedValue([]);
@@ -33,8 +40,8 @@ beforeEach(() => {
 });
 
 describe("automatic anime lines", () => {
-  it("prefers the two directly playable providers and keeps simplified and traditional labels short", async () => {
-    expect(automaticAnimeProviderIds).toEqual(["girigiri", "7sefun"]);
+  it("queries the four supported providers and keeps simplified and traditional labels short", async () => {
+    expect(automaticAnimeProviderIds).toEqual(["girigiri", "7sefun", "age", "xfdmnext"]);
     const title = "胆大党 第二季";
     const work = { id: "42", title: "胆 大 党（第２季）！" };
     search.mockResolvedValue([
@@ -49,7 +56,8 @@ describe("automatic anime lines", () => {
       { url: backup.url, kind: "direct", providerId: "girigiri", label: "繁中", lineKey: expect.any(String) },
     ]);
     expect(episodes).toHaveBeenCalledWith("girigiri", expect.objectContaining({ id: "42" }), 2, signal);
-    expect(lines[0].lineKey).not.toBe(lines[1].lineKey);
+    const [first, second] = videoLines(lines);
+    expect(first.lineKey).not.toBe(second.lineKey);
   });
 
   it.each([
@@ -95,8 +103,8 @@ describe("automatic anime lines", () => {
     const target = media("测试番");
     search.mockResolvedValue([{ id: "42", title: target.title }]);
     episodes.mockResolvedValueOnce([main]).mockResolvedValueOnce([{ ...main, url: "https://video.example.test/3.m3u8" }]);
-    const [first] = await lookupAutomaticAnimeLines("girigiri", target, 2);
-    const [next] = await lookupAutomaticAnimeLines("girigiri", target, 3);
+    const [first] = videoLines(await lookupAutomaticAnimeLines("girigiri", target, 2));
+    const [next] = videoLines(await lookupAutomaticAnimeLines("girigiri", target, 3));
     expect(search).toHaveBeenCalledTimes(1);
     expect(episodes.mock.calls.map(([, , number]) => number)).toEqual([2, 3]);
     expect(next.url).not.toBe(first.url);
@@ -111,25 +119,85 @@ describe("automatic anime lines", () => {
     const repeated = '长线路"'.repeat(60);
     search.mockResolvedValue([{ id: "42", title: target.title }]);
     episodes.mockResolvedValue([{ ...main, line: repeated }, { ...backup, line: repeated }]);
-    const first = await lookupAutomaticAnimeLines("girigiri", target, 2);
-    const next = await lookupAutomaticAnimeLines("girigiri", target, 3);
+    const first = videoLines(await lookupAutomaticAnimeLines("girigiri", target, 2));
+    const next = videoLines(await lookupAutomaticAnimeLines("girigiri", target, 3));
     expect(new Set(first.map(({ lineKey }) => lineKey)).size).toBe(2);
     expect(first.every(({ lineKey }) => lineKey.length <= 256)).toBe(true);
     expect(next.every(({ lineKey }) => !first.some((line) => line.lineKey === lineKey))).toBe(true);
   });
 
-  it("keeps the original page only as metadata for a publicly resolved video", async () => {
+  it("keeps the original page as metadata for a resolved video and shows explicit webpage fallbacks separately", async () => {
     const target = media("可播放作品");
-    const pageOnly = { ...sevenPage, needsResolve: undefined, url: "https://www.7sefun.top/vodplay/42-2-2.html" };
+    const pageOnly = { ...sevenPage, line: "七色线路 B", needsResolve: undefined, url: "https://www.7sefun.top/vodplay/42-2-2.html" };
+    const duplicateVideo = { ...sevenPage, line: "七色线路 C", url: "https://www.7sefun.top/vodplay/42-3-2.html" };
     search.mockResolvedValue([{ id: "42", title: target.title }]);
-    episodes.mockResolvedValue([sevenPage, pageOnly, { ...main, url: "https://www.bilibili.com/video/BV1A11111111/" }]);
-    resolve.mockImplementation(async (_provider, entry) => entry === sevenPage ? main : entry);
-    await expect(lookupAutomaticAnimeLines("7sefun", target, 2)).resolves.toEqual([{
-      url: main.url, label: "七色线路 A", providerId: "7sefun", kind: "hls", pageUrl: sevenPage.url, lineKey: expect.any(String),
-    }]);
+    episodes.mockResolvedValue([sevenPage, pageOnly, duplicateVideo, { ...pageOnly, line: "duplicate" },
+      { ...main, url: "https://www.bilibili.com/video/BV1A11111111/" }]);
+    resolve.mockImplementation(async (_provider, entry) => entry === sevenPage || entry === duplicateVideo ? main : entry);
+    const external = { url: pageOnly.url, label: "七色线路 B", providerId: "7sefun", kind: "page" };
+    await expect(lookupAutomaticAnimeLines("7sefun", target, 2)).resolves.toEqual([
+      { url: main.url, label: "七色线路 A", providerId: "7sefun", kind: "hls", pageUrl: sevenPage.url, lineKey: expect.any(String) },
+      external,
+    ]);
     expect(resolve).not.toHaveBeenCalledWith("7sefun", pageOnly, undefined);
-    resolve.mockResolvedValue(sevenPage);
-    await expect(lookupAutomaticAnimeLines("7sefun", target, 2)).resolves.toEqual([]);
+    resolve.mockImplementation(async (_provider, entry) => entry);
+    await expect(lookupAutomaticAnimeLines("7sefun", target, 2)).resolves.toEqual([
+      { url: sevenPage.url, label: "七色线路 A", providerId: "7sefun", kind: "page" },
+      external,
+      { url: duplicateVideo.url, label: "七色线路 C", providerId: "7sefun", kind: "page" },
+    ]);
+  });
+
+  it.each([
+    ["age", "https://www.agedm.io/play/42?playid=2_7", "https://www.agedm.io/play/43?playid=2_7"],
+    ["xfdmnext", "https://next.xifanacg.com/anime/42/play/210", "https://next.xifanacg.com/anime/43/play/210"],
+  ] as const)("returns only the matched episode's own HTTPS watch pages for %s", async (provider, url, otherWork) => {
+    const target = media("有官网的作品");
+    const entry: AnimeFlowEpisodeLink = { kind: "page", label: "第 2 集", line: "原站播放", url };
+    search.mockResolvedValue([{ id: "42", title: target.title }]);
+    episodes.mockResolvedValue([entry, { ...entry, line: "同一原站页" }, { ...entry, url: otherWork },
+      { ...entry, url: url.replace("https:", "http:") }, { ...entry, url: url.replace("https://", "https://name@") },
+      { ...entry, url: new URL(url).origin }, { ...entry, url: url.replace(new URL(url).origin, "https://evil.example.test") }, main]);
+    await expect(lookupAutomaticAnimeLines(provider, target, 2)).resolves.toEqual([{ url, label: entry.line, providerId: provider, kind: "page" }]);
+    expect(episodes).toHaveBeenCalledWith(provider, { id: "42", title: target.title }, 2, undefined);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("keeps the other seven-color lines when one resolver fails", async () => {
+    const target = media("七色作品");
+    const available = { ...sevenPage, line: "七色线路 B", url: "https://www.7sefun.top/vodplay/42-2-2.html" };
+    const external = { ...sevenPage, line: "七色线路 C", url: "https://www.7sefun.top/vodplay/42-3-2.html" };
+    search.mockResolvedValue([{ id: "42", title: target.title }]);
+    episodes.mockResolvedValue([sevenPage, available, external]);
+    resolve.mockImplementation(async (_provider, entry) => {
+      if (entry === sevenPage) throw new Error("片源超时");
+      return entry === available ? main : entry;
+    });
+    await expect(lookupAutomaticAnimeLines("7sefun", target, 2)).resolves.toEqual([
+      { url: main.url, label: available.line, providerId: "7sefun", kind: "hls", pageUrl: available.url, lineKey: expect.any(String) },
+      { url: external.url, label: external.line, providerId: "7sefun", kind: "page" },
+    ]);
+  });
+
+  it("rejects an episode lookup when the caller aborts a seven-color resolver", async () => {
+    const target = media("切集测试");
+    const controller = new AbortController();
+    let resolverStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => { resolverStarted = resolve; });
+    search.mockResolvedValue([{ id: "42", title: target.title }]);
+    episodes.mockResolvedValue([main, sevenPage]);
+    resolve.mockImplementation(async (_provider, entry, signal) => {
+      if (entry === main) return entry;
+      return new Promise((_, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("响应已取消")), { once: true });
+        resolverStarted?.();
+      });
+    });
+    const pending = lookupAutomaticAnimeLines("7sefun", target, 2, controller.signal);
+    const cancellation = expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    await started;
+    controller.abort();
+    await cancellation;
   });
 
   it("propagates failures and cancellation instead of caching an empty result", async () => {

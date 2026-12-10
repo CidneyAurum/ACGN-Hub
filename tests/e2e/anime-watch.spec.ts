@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import type { Page, Route } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { animeTitle, expect, publicVideoBvid, publicVideoTitle, publicVideoUrl, test } from "./fixtures";
 
@@ -11,12 +11,20 @@ const nextPrimaryStream = streamOrigin + "/next-main.webm";
 const nextAlternativeStream = streamOrigin + "/next-alternative.webm";
 const girigiriSearchUrl = "https://m3u8.girigirilove.com/api.php/Vod/get_list?**";
 const girigiriDetailUrl = "https://m3u8.girigirilove.com/api.php/Vod/get_detail?**";
-const sevenSearchUrl = "https://www.7sefun.top/vodsearch/-------------.html?**";
+const sevenOrigin = "https://www.7sefun.top";
+const sevenSearchUrl = sevenOrigin + "/vodsearch/-------------.html?**";
+const ageOrigin = "https://www.agedm.io";
+const ageSearchUrl = ageOrigin + "/search?**";
+const xifanApi = "https://api.xifanacg.com/rest/v1/rpc/";
+const xifanSearchUrl = xifanApi + "search_animes";
+const xifanDetailUrl = xifanApi + "get_anime_detail";
 const episodeOptions = ["启程", "雨中的街道", "海边约定"];
 
 test.beforeEach(async ({ page }) => {
   await page.route(girigiriSearchUrl, (route) => route.fulfill({ json: { code: 1, info: { rows: [] } } }));
-  await page.route(sevenSearchUrl, (route) => route.fulfill({ contentType: "text/html; charset=utf-8", body: "<main></main>" }));
+  await page.route(sevenSearchUrl, (route) => route.fulfill(html("<main></main>")));
+  await page.route(ageSearchUrl, (route) => route.fulfill(html("<main></main>")));
+  await page.route(xifanSearchUrl, (route) => fulfillXifan(route, []));
   await page.route("https://api.bgm.tv/v0/episodes?**", (route) => {
     const params = new URL(route.request().url()).searchParams;
     expect(params.get("subject_id")).toBe("12345");
@@ -28,6 +36,54 @@ test.beforeEach(async ({ page }) => {
     return route.fulfill({ json: { data, total: data.length, limit: 100, offset: 0 } });
   });
 });
+
+function html(body: string) {
+  return { contentType: "text/html; charset=utf-8", body };
+}
+
+function fulfillXifan(route: Route, json: unknown): Promise<void> {
+  const headers = {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "POST, OPTIONS",
+    "access-control-allow-headers": "apikey, content-type",
+  };
+  return route.request().method() === "OPTIONS"
+    ? route.fulfill({ status: 204, headers })
+    : route.fulfill({ json, headers });
+}
+
+async function mockSevenCatalogue(page: Page, lines: { name: string; episodePaths: (string | undefined)[] }[]): Promise<void> {
+  await page.route(sevenSearchUrl, (route) => {
+    expect(new URL(route.request().url()).searchParams.get("wd")).toBe(animeTitle);
+    return route.fulfill(html('<div class="video anim"><a class="video-by" href="/voddetail/77.html">' + animeTitle + "！</a></div>"));
+  });
+  const catalogue = lines.map(({ name, episodePaths }) => {
+    const links = episodePaths.flatMap((path, index) => path
+      ? ['<a href="' + path + '">第 ' + (index + 1) + " 集</a>"]
+      : []);
+    return '<div class="chat"><div class="chat-header"><span class="chat-stream-bfq">' + name
+      + '</span></div><div class="vod-play-list-container">' + links.join("") + "</div></div>";
+  });
+  await page.route(sevenOrigin + "/voddetail/77.html", (route) => route.fulfill(html(catalogue.join(""))));
+}
+
+async function mockGirigiriMainLine(page: Page, streams: string[]): Promise<void> {
+  await page.route(girigiriSearchUrl, (route) => route.fulfill({
+    json: { code: 1, info: { rows: [{ vod_id: 33, vod_name: animeTitle }] } },
+  }));
+  await page.route(girigiriDetailUrl, (route) => {
+    expect(new URL(route.request().url()).searchParams.get("vod_id")).toBe("33");
+    return route.fulfill({ json: { code: 1, info: {
+      vod_id: 33,
+      vod_play_from: "chs",
+      vod_play_url: streams.map((stream, index) => "第" + (index + 1) + "集$" + stream).join("#"),
+    } } });
+  });
+}
+
+function sevenPlayer(stream: string): string {
+  return "<script>var player_aaaa=" + JSON.stringify({ flag: "play", points: 0, encrypt: 0, url: stream }) + ";</script>";
+}
 
 async function mockDirectStreams(page: Page): Promise<Set<string>> {
   const movie = await readFile(new URL("./fixtures/anime-playback.webm", import.meta.url));
@@ -53,6 +109,7 @@ function watchControls(page: Page) {
   return {
     player, more, video: player.locator("video"),
     lineTrigger: page.getByRole("button", { name: "切换线路", exact: true }),
+    lineMenu: page.locator("#watch-lines"),
     lineList: page.getByRole("list", { name: "可用线路", exact: true }),
     moreTrigger: page.getByRole("button", { name: "更多播放选项", exact: true }),
     episode: (number: number) => page.getByRole("button", { name: `第 ${number} 集 · ${episodeOptions[number - 1]}`, exact: true }),
@@ -267,29 +324,168 @@ test("automatically starts the first episode, then remembers an explicit source 
   await expect(page.getByRole("button", { name: "标为已看", exact: true })).toHaveAttribute("aria-pressed", "false");
 });
 
-test("uses the public backup catalogue when the primary source has no match", async ({ page }) => {
+test("finds four catalogues on entry and combines in-app lines with original-site links", async ({ page }) => {
   const requestedStreams = await mockDirectStreams(page);
-  await page.route(sevenSearchUrl, (route) => {
-    expect(new URL(route.request().url()).searchParams.get("wd")).toBe(animeTitle);
-    return route.fulfill({ contentType: "text/html; charset=utf-8", body: `
-      <div class="video anim"><a class="video-by" href="/voddetail/77.html">${animeTitle}！</a></div>` });
+  await mockGirigiriMainLine(page, [primaryStream]);
+  await mockSevenCatalogue(page, [
+    { name: "A线", episodePaths: ["/vodplay/77-1-3.html"] },
+    { name: "B线", episodePaths: ["/vodplay/77-2-7.html"] },
+  ]);
+
+  const brokenSevenPage = sevenOrigin + "/vodplay/77-1-3.html";
+  const sevenPage = sevenOrigin + "/vodplay/77-2-7.html";
+  let brokenRequested = false;
+  let sevenRequested = false;
+  let releaseSeven!: () => void;
+  const sevenReady = new Promise<void>((resolve) => { releaseSeven = resolve; });
+  await page.route(brokenSevenPage, (route) => {
+    brokenRequested = true;
+    // An empty response rejects in the production transport without a browser console error.
+    return route.fulfill(html(""));
   });
-  await page.route("https://www.7sefun.top/voddetail/77.html", (route) => route.fulfill({
-    contentType: "text/html; charset=utf-8",
-    body: `<div class="chat">
-      <div class="chat-header"><span class="chat-stream-bfq">B线</span></div>
-      <div class="vod-play-list-container">
-        <a href="/vodplay/77-1-3.html">第 1 集</a>
-        <a href="/vodplay/77-1-12.html">第 2 集</a>
-      </div>
-    </div>`,
-  }));
-  await page.route("https://www.7sefun.top/vodplay/77-1-12.html", (route) => route.fulfill({
-    contentType: "text/html; charset=utf-8",
-    body: "<script>var player_aaaa=" + JSON.stringify({ flag: "play", points: 0, encrypt: 0, url: nextAlternativeStream }) + ";</script>",
+  await page.route(sevenPage, async (route) => {
+    sevenRequested = true;
+    await sevenReady;
+    await route.fulfill(html(sevenPlayer(alternativeStream)));
+  });
+
+  const agePage = ageOrigin + "/play/92?playid=1_4";
+  await page.route(ageSearchUrl, (route) => route.fulfill(html(
+    '<div id="cata_video_list"><h5><a href="/detail/92">' + animeTitle + "</a></h5></div>",
+  )));
+  await page.route(ageOrigin + "/detail/92", (route) => route.fulfill(html(
+    '<ul class="nav nav-pills"><li><button data-bs-target="#first">原站线路</button></li></ul>'
+    + '<div class="tab-content"><div id="first"><a href="/play/92?playid=1_4">第1话</a>'
+    + '<a href="/play/92?playid=1_5">第2话</a></div></div>',
+  )));
+  await page.route(xifanSearchUrl, (route) => fulfillXifan(route, [{ id: 96, title: animeTitle }]));
+  await page.route(xifanDetailUrl, (route) => fulfillXifan(route, {
+    anime: { id: 96 },
+    sources: [{ name: "原站线路", episodes: [
+      { id: 140, kind: "special", episode_number: 1, title: "特别篇" },
+      { id: 141, kind: "main", episode_number: 1, title: episodeOptions[0] },
+      { id: 142, kind: "main", episode_number: 2, title: episodeOptions[1] },
+    ] }],
   }));
 
-  const { video, lineTrigger, lineList, episode } = watchControls(page);
+  const catalogueUrls = [girigiriSearchUrl, sevenSearchUrl, ageSearchUrl, xifanSearchUrl].map((url) => url.replace("?**", "")).sort();
+  const requestedCatalogues = new Set<string>();
+  page.on("request", (request) => {
+    const catalogue = catalogueUrls.find((url) => request.url().startsWith(url));
+    if (catalogue && request.method() !== "OPTIONS") requestedCatalogues.add(catalogue);
+  });
+
+  const { video, more, lineTrigger, lineMenu, lineList, episode } = watchControls(page);
+  const sevenLine = lineList.getByRole("button", { name: "七色 · B线", exact: true });
+  try {
+    await page.goto(watchRoute);
+    await expect(episode(1)).toHaveAttribute("aria-current", "true");
+    await expect(video).toHaveAttribute("src", primaryStream);
+    await expect(video).toHaveJSProperty("videoWidth", 96);
+    await expect.poll(() => [...requestedCatalogues].sort()).toEqual(catalogueUrls);
+    await expect.poll(() => brokenRequested && sevenRequested).toBe(true);
+    await expect(more).toBeHidden();
+
+    await lineTrigger.click();
+    await expect(lineList.getByRole("button", { name: "girigiri · 简中", exact: true })).toHaveAttribute("aria-pressed", "true");
+    const ageLink = lineMenu.getByRole("link", { name: /AGE 动漫 · 网页播放/ });
+    await expect(ageLink).toHaveAttribute("href", agePage);
+    await expect(ageLink).toHaveAttribute("target", "_blank");
+    const xifanLink = lineMenu.getByRole("link", { name: /稀饭动漫 · 网页播放/ });
+    await expect(xifanLink).toHaveAttribute("href", "https://next.xifanacg.com/anime/96/play/141");
+    await expect(xifanLink).toHaveAttribute("target", "_blank");
+    await expect(sevenLine).toHaveCount(0);
+  } finally {
+    releaseSeven();
+  }
+
+  await expect(sevenLine).toBeVisible();
+  await expect(lineMenu.getByText("七色 · A线", { exact: true })).toHaveCount(0);
+  await expect(video).toHaveAttribute("src", primaryStream);
+  await sevenLine.click();
+  await expect(lineMenu).toBeHidden();
+  await expect(video).toHaveAttribute("src", alternativeStream);
+  await expect(video).toHaveJSProperty("videoWidth", 96);
+  await expect.poll(() => [...requestedStreams].sort()).toEqual([alternativeStream, primaryStream]);
+});
+
+test("remembers a seven-color line across episodes and ignores a previous episode's late result", async ({ page }) => {
+  const requestedStreams = await mockDirectStreams(page);
+  await mockGirigiriMainLine(page, [primaryStream, nextPrimaryStream]);
+  const firstSevenPath = "/vodplay/77-2-7.html";
+  const secondSevenPath = "/vodplay/77-2-12.html";
+  const lateSevenPath = "/vodplay/77-1-24.html";
+  await mockSevenCatalogue(page, [
+    { name: "B线", episodePaths: [firstSevenPath, secondSevenPath] },
+    { name: "旧集专线", episodePaths: [undefined, undefined, lateSevenPath] },
+  ]);
+  await page.route(sevenOrigin + firstSevenPath, (route) => route.fulfill(html(sevenPlayer(alternativeStream))));
+  await page.route(sevenOrigin + secondSevenPath, (route) => route.fulfill(html(sevenPlayer(nextAlternativeStream))));
+
+  const latePage = sevenOrigin + lateSevenPath;
+  const lateStream = streamOrigin + "/late.webm";
+  let lateRequested = false;
+  let releaseLate!: () => void;
+  const lateReady = new Promise<void>((resolve) => { releaseLate = resolve; });
+  await page.addInitScript((pendingUrl) => {
+    // The desktop transport can finish after the caller's request was cancelled.
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = (input, init) => String(input) === pendingUrl
+      ? originalFetch(input, { ...init, signal: undefined })
+      : originalFetch(input, init);
+  }, latePage);
+  await page.route(latePage, async (route) => {
+    lateRequested = true;
+    await lateReady;
+    await route.fulfill(html(sevenPlayer(lateStream)));
+  });
+
+  const { video, lineList, lineTrigger, episode } = watchControls(page);
+  const sevenLine = lineList.getByRole("button", { name: "七色 · B线", exact: true });
+  try {
+    await page.goto(watchRoute);
+    await expect(video).toHaveAttribute("src", primaryStream);
+    await lineTrigger.click();
+    await sevenLine.click();
+    await expect(video).toHaveAttribute("src", alternativeStream);
+
+    await episode(2).click();
+    await expect(episode(2)).toHaveAttribute("aria-current", "true");
+    await expect(lineTrigger).toContainText("七色 · B线");
+    await expect(video).toHaveAttribute("src", nextAlternativeStream);
+    await expect(video).toHaveJSProperty("videoWidth", 96);
+
+    await episode(3).click();
+    await expect(episode(3)).toHaveAttribute("aria-current", "true");
+    await expect.poll(() => lateRequested).toBe(true);
+    await episode(2).click();
+    await expect(episode(2)).toHaveAttribute("aria-current", "true");
+    await expect(video).toHaveAttribute("src", nextAlternativeStream);
+    await lineTrigger.click();
+    await expect(sevenLine).toHaveAttribute("aria-pressed", "true");
+
+    const oldResponse = page.waitForResponse(latePage);
+    releaseLate();
+    expect(await (await oldResponse).finished()).toBeNull();
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    await expect(lineList.getByRole("button", { name: "七色 · 旧集专线", exact: true })).toHaveCount(0);
+    await expect(episode(2)).toHaveAttribute("aria-current", "true");
+    await expect(video).toHaveAttribute("src", nextAlternativeStream);
+    expect(requestedStreams.has(lateStream)).toBe(false);
+  } finally {
+    releaseLate();
+  }
+});
+
+test("uses the public backup catalogue and offers a matching original-site page", async ({ page }) => {
+  const requestedStreams = await mockDirectStreams(page);
+  const originalSevenPath = "/vodplay/77-1-3.html";
+  const directSevenPath = "/vodplay/77-1-12.html";
+  await mockSevenCatalogue(page, [{ name: "B线", episodePaths: [originalSevenPath, directSevenPath] }]);
+  await page.route(sevenOrigin + originalSevenPath, (route) => route.fulfill(html("<main>原站播放器</main>")));
+  await page.route(sevenOrigin + directSevenPath, (route) => route.fulfill(html(sevenPlayer(nextAlternativeStream))));
+
+  const { player, video, lineTrigger, lineMenu, lineList, episode } = watchControls(page);
   await page.goto(watchRoute + "?episode=8002");
   await expect(episode(2)).toHaveAttribute("aria-current", "true");
   await expect(video).toHaveAttribute("src", nextAlternativeStream);
@@ -298,4 +494,14 @@ test("uses the public backup catalogue when the primary source has no match", as
   await lineTrigger.click();
   await expect(lineList.getByRole("button", { name: "七色 · B线", exact: true })).toHaveAttribute("aria-pressed", "true");
   expect([...requestedStreams]).toEqual([nextAlternativeStream]);
+  await lineTrigger.press("Escape");
+  await expect(lineMenu).toBeHidden();
+
+  await episode(1).click();
+  await expect(episode(1)).toHaveAttribute("aria-current", "true");
+  await expect(player.getByText("本集可在原站播放")).toBeVisible();
+  await expect(video).toHaveCount(0);
+  await lineTrigger.click();
+  await expect(lineMenu.getByRole("link", { name: /七色 · 网页播放/ })).toHaveAttribute("href", sevenOrigin + originalSevenPath);
+  await expect(page.getByRole("button", { name: "标为已看", exact: true })).toHaveAttribute("aria-pressed", "false");
 });

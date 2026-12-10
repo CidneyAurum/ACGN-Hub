@@ -1,22 +1,32 @@
 import { isEpisodeNumber } from "@/domain/anime-episodes";
+import type { AnimeOnlineCatalogueLine } from "@/domain/anime-online";
 import { foldUnambiguousHanTitle } from "@/domain/han-title-variants";
 import type { Media } from "@/domain/media";
 import { MemoryCache } from "@/infrastructure/metadata/memory-cache";
 import { throwIfAborted } from "@/shared/abort-signals";
-import { listAnimeFlowEpisode, resolveAnimeFlowLink, searchAnimeFlow, type AnimeFlowWork } from "./animeflow-catalogue";
+import { animeFlowSources, listAnimeFlowEpisode, resolveAnimeFlowLink, searchAnimeFlow, type AnimeFlowEpisodeLink, type AnimeFlowWork } from "./animeflow-catalogue";
 import { parseAnimeOnlineUrl } from "./anime-online-sources";
 
-export const automaticAnimeProviderIds = ["girigiri", "7sefun"] as const;
+export const automaticAnimeProviderIds = ["girigiri", "7sefun", "age", "xfdmnext"] as const;
 export type AutomaticAnimeProviderId = typeof automaticAnimeProviderIds[number];
 
-export interface AutomaticAnimeLine {
+export interface AutomaticAnimeVideoLine {
   url: string;
   kind: "hls" | "direct";
   label: string;
-  providerId: AutomaticAnimeProviderId;
+  providerId: AnimeOnlineCatalogueLine["providerId"];
   lineKey: string;
   pageUrl?: string;
 }
+
+export interface AutomaticAnimeWebLine {
+  url: string;
+  kind: "page";
+  label: string;
+  providerId: AutomaticAnimeProviderId;
+}
+
+export type AutomaticAnimeLine = AutomaticAnimeVideoLine | AutomaticAnimeWebLine;
 
 interface TitleIdentity {
   query: string;
@@ -149,6 +159,39 @@ function lineLabel(name: string): string {
   return [...name].slice(0, 24).join("") || "线路";
 }
 
+function episodePageUrl(providerId: AutomaticAnimeProviderId, workId: string, value: string): string | undefined {
+  if (value.length > 4096 || /[\u0000-\u001f\u007f]/u.test(value)) return;
+  const origin = animeFlowSources.find((source) => source.id === providerId)?.homepage;
+  let url: URL;
+  try { url = new URL(value); } catch { return; }
+  if (url.protocol !== "https:" || url.origin !== origin || url.username || url.password || url.hash) return;
+  switch (providerId) {
+    case "7sefun":
+      return !url.search && /^\/vodplay\/([1-9]\d*)-\d+-\d+\.html$/.exec(url.pathname)?.[1] === workId ? url.href : undefined;
+    case "age": {
+      const parameters = [...url.searchParams];
+      return /^\/play\/([1-9]\d*)(?:\.html)?$/.exec(url.pathname)?.[1] === workId && parameters.length === 1
+        && parameters[0][0] === "playid" && /^\d+_\d+$/.test(parameters[0][1]) ? url.href : undefined;
+    }
+    case "xfdmnext":
+      return !url.search && /^\/anime\/([1-9]\d*)\/play\/[1-9]\d*$/.exec(url.pathname)?.[1] === workId ? url.href : undefined;
+    case "girigiri":
+      return;
+  }
+}
+
+async function resolveEpisodeEntry(
+  providerId: AutomaticAnimeProviderId, entry: AnimeFlowEpisodeLink, signal?: AbortSignal,
+): Promise<AnimeFlowEpisodeLink | undefined> {
+  try {
+    return await resolveAnimeFlowLink(providerId, entry, signal);
+  } catch (error) {
+    throwIfAborted(signal);
+    if (providerId !== "7sefun") throw error;
+    // One failed Seven Color player page should not discard other lines for the episode.
+  }
+}
+
 export async function lookupAutomaticAnimeLines(
   providerId: AutomaticAnimeProviderId, media: Media, episodeNumber: number, signal?: AbortSignal,
 ): Promise<AutomaticAnimeLine[]> {
@@ -164,21 +207,34 @@ export async function lookupAutomaticAnimeLines(
     });
   throwIfAborted(signal);
   const lines = await Promise.all(links.map(async ({ entry, name, identity }, index): Promise<AutomaticAnimeLine | undefined> => {
-    if (entry.kind === "page" && !entry.needsResolve) return;
-    const resolved = await resolveAnimeFlowLink(providerId, entry, signal);
+    const label = lineLabel(name);
+    const pageUrl = entry.kind === "page" ? episodePageUrl(providerId, work.id, entry.url) : undefined;
+    if (entry.kind === "page") {
+      if (!pageUrl) return;
+      if (!entry.needsResolve || providerId !== "7sefun") return { url: pageUrl, kind: "page", label, providerId };
+    }
+    if (providerId !== "girigiri" && providerId !== "7sefun") return;
+    const resolved = await resolveEpisodeEntry(providerId, entry, signal);
+    if (resolved?.kind === "page" && pageUrl && episodePageUrl(providerId, work.id, resolved.url) === pageUrl) {
+      return { url: pageUrl, kind: "page", label, providerId };
+    }
     const address = resolved?.kind === "video" ? parseAnimeOnlineUrl(resolved.url) : undefined;
     if (!address || address.kind === "embed") return;
     const key: (string | number)[] = [providerId, work.id, identity];
     // Indistinguishable upstream names cannot safely carry a preference across episodes.
     if (links.some((other, otherIndex) => otherIndex !== index && other.identity === identity)) key.push(episodeNumber, index);
     return {
-      url: address.url, kind: address.kind, label: lineLabel(name), providerId,
+      url: address.url, kind: address.kind, label, providerId,
       lineKey: JSON.stringify(key),
-      ...(entry.kind === "page" ? { pageUrl: entry.url } : {}),
+      ...(pageUrl ? { pageUrl } : {}),
     };
   }));
   throwIfAborted(signal);
   const distinct = new Map<string, AutomaticAnimeLine>();
-  for (const line of lines) if (line && !distinct.has(line.url)) distinct.set(line.url, line);
+  for (const line of lines) {
+    if (!line) continue;
+    const key = (line.kind === "page" ? "page:" : "video:") + line.url;
+    if (!distinct.has(key)) distinct.set(key, line);
+  }
   return [...distinct.values()];
 }

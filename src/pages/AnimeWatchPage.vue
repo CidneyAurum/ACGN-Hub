@@ -10,7 +10,8 @@ import { reachesAnimeWatchThreshold } from "@/domain/anime-playback";
 import type { Media } from "@/domain/media";
 import { loadAnimeEpisodes } from "@/infrastructure/metadata/anime-episode-catalogue";
 import { BangumiProvider } from "@/infrastructure/metadata/bangumi-provider";
-import { automaticAnimeProviderIds, lookupAutomaticAnimeLines, type AutomaticAnimeLine, type AutomaticAnimeProviderId } from "@/infrastructure/video/automatic-anime-lines";
+import { automaticAnimeProviderIds, lookupAutomaticAnimeLines, type AutomaticAnimeLine, type AutomaticAnimeProviderId,
+  type AutomaticAnimeVideoLine, type AutomaticAnimeWebLine } from "@/infrastructure/video/automatic-anime-lines";
 import { useAnimeOnlineStore } from "@/stores/anime-online";
 import { useMediaLibraryStore } from "@/stores/media-library";
 import { useMediaTitlesStore } from "@/stores/media-titles";
@@ -47,12 +48,9 @@ let sourceMutation = 0;
 interface SourceScope { mediaId: string; episodeId: string }
 interface LineSearch {
   scope: SourceScope;
-  work: Media;
-  episode: AnimeEpisode;
   controller: AbortController;
-  requests: Map<AutomaticAnimeProviderId, Promise<AutomaticAnimeLine[]>>;
 }
-interface LineChoice { label: string; saved?: AnimeOnlineSource; automatic?: AutomaticAnimeLine }
+interface LineChoice { label: string; saved?: AnimeOnlineSource; automatic?: AutomaticAnimeVideoLine }
 let lineSearch: LineSearch | undefined;
 let carryPosition: (SourceScope & { seconds: number }) | undefined;
 
@@ -74,12 +72,26 @@ const alreadyWatched = computed(() => currentEpisode.value ? watched(currentEpis
 const lineChoices = computed<LineChoice[]>(() => {
   const choices: LineChoice[] = currentSources.value.map((source) => ({ label: shortLineLabel(source.label), saved: source }));
   for (const line of automaticLines.value) {
+    if (line.kind === "page") continue;
     const saved = choices.find((option) => option.saved?.url === line.url || sameLine(option.saved?.catalogueLine, line));
     if (saved && !saved.automatic) { saved.automatic = line; saved.label = automaticLineLabel(line); }
     else if (!saved && !choices.some((option) => option.automatic?.url === line.url)) choices.push({ label: automaticLineLabel(line), automatic: line });
   }
   return choices;
 });
+const playableProviders = computed(() => new Set<AutomaticAnimeProviderId>(lineChoices.value
+  .map(({ automatic, saved }) => automatic?.providerId ?? saved?.catalogueLine?.providerId)
+  .filter((provider) => provider !== undefined)));
+const websiteLines = computed(() => {
+  const byProvider = new Map<AutomaticAnimeProviderId, AutomaticAnimeWebLine>();
+  for (const line of automaticLines.value) {
+    if (line.kind === "page" && !playableProviders.value.has(line.providerId) && !byProvider.has(line.providerId)) {
+      byProvider.set(line.providerId, line);
+    }
+  }
+  return [...byProvider.values()];
+});
+const matchedProviderCount = computed(() => playableProviders.value.size + websiteLines.value.length);
 const activeLineLabel = computed(() => lineChoices.value.find(isActiveLine)?.label
   ?? (lookupPending.value ? "正在找线路…" : "选择线路"));
 const filteredEpisodes = computed(() => {
@@ -221,17 +233,24 @@ function shortLineLabel(label: string): string {
   return label.replace(/^七色动漫 · (?:七色)?(.+?) · 第?\s*\d+\s*集?$/, "七色 · $1");
 }
 
-function automaticLineLabel(line: AutomaticAnimeLine): string {
-  const provider = line.providerId === "girigiri" ? "girigiri" : "七色";
+const sourceNames: Record<AutomaticAnimeProviderId, string> = {
+  girigiri: "girigiri",
+  "7sefun": "七色",
+  age: "AGE 动漫",
+  xfdmnext: "稀饭动漫",
+};
+
+function automaticLineLabel(line: AutomaticAnimeVideoLine): string {
+  const provider = sourceNames[line.providerId];
   const name = line.providerId === "7sefun" ? line.label.replace(/^七色(?:动漫)?\s*/, "") : line.label;
   return name ? `${provider} · ${name}` : provider;
 }
 
-function sameLine(saved: AnimeOnlineCatalogueLine | undefined, line: AutomaticAnimeLine): boolean {
+function sameLine(saved: AnimeOnlineCatalogueLine | undefined, line: AutomaticAnimeVideoLine): boolean {
   return saved?.providerId === line.providerId && saved.lineKey === line.lineKey;
 }
 
-function lineInput(line: AutomaticAnimeLine): AnimeOnlineSourceInput {
+function lineInput(line: AutomaticAnimeVideoLine): AnimeOnlineSourceInput {
   return { url: line.url, label: automaticLineLabel(line), kind: line.kind, catalogueLine: { providerId: line.providerId, lineKey: line.lineKey } };
 }
 
@@ -245,27 +264,6 @@ function currentLookup(search: LineSearch): boolean {
   return lineSearch === search && !search.controller.signal.aborted && isCurrent(search.scope);
 }
 
-function lookupProvider(search: LineSearch, provider: AutomaticAnimeProviderId): Promise<AutomaticAnimeLine[]> {
-  const pending = search.requests.get(provider);
-  if (pending) return pending;
-  lookupPending.value++;
-  const request = lookupAutomaticAnimeLines(provider, search.work, search.episode.number, search.controller.signal).then((lines) => {
-    if (currentLookup(search)) {
-      automaticLines.value = [...automaticLines.value, ...lines];
-    }
-    return lines;
-  }).catch((): AutomaticAnimeLine[] => []).finally(() => {
-    if (currentLookup(search)) lookupPending.value--;
-  });
-  search.requests.set(provider, request);
-  return request;
-}
-
-function showAlternatives(): void {
-  const search = lineSearch;
-  if (search) for (const provider of automaticAnimeProviderIds) void lookupProvider(search, provider);
-}
-
 async function findLines(): Promise<void> {
   cancelLookup();
   actionError.value = "";
@@ -274,20 +272,30 @@ async function findLines(): Promise<void> {
   const media = work.value;
   const episode = currentEpisode.value;
   if (!target || !media || !episode || isScheduled(episode)) return;
-  const search: LineSearch = { scope: target, work: media, episode, controller: new AbortController(), requests: new Map() };
+  const search: LineSearch = { scope: target, controller: new AbortController() };
   lineSearch = search;
   const preferred = online.preferredLineFor(media.id) ?? selectedSource.value?.catalogueLine;
-  const primary = preferred?.providerId ?? automaticAnimeProviderIds[0];
-  const backup = primary === automaticAnimeProviderIds[0] ? automaticAnimeProviderIds[1] : automaticAnimeProviderIds[0];
-  const preferredLookup = lookupProvider(search, primary);
-  if (lineOpen.value) showAlternatives();
-  let lines = await preferredLookup;
-  if (!currentLookup(search)) return;
-  if (!lines.length) lines = await lookupProvider(search, backup);
-  if (!currentLookup(search) || selectedSource.value || sourceBusy.value) return;
-  const first = lines.find((line) => sameLine(preferred, line)) ?? lines[0];
-  if (!first) return;
-  await changeSource((target) => online.saveSource(target.mediaId, target.episodeId, lineInput(first), { ifEmpty: true }));
+  const providers = preferred
+    ? [preferred.providerId, ...automaticAnimeProviderIds.filter((provider) => provider !== preferred.providerId)]
+    : automaticAnimeProviderIds;
+  lookupPending.value = providers.length;
+  const requests = providers.map((provider) =>
+    lookupAutomaticAnimeLines(provider, media, episode.number, search.controller.signal).then((lines) => {
+      if (currentLookup(search)) automaticLines.value = [...automaticLines.value, ...lines];
+      return lines;
+    }).catch((): AutomaticAnimeLine[] => []).finally(() => {
+      if (currentLookup(search)) lookupPending.value--;
+    }));
+
+  for (const request of requests) {
+    const lines = await request;
+    if (!currentLookup(search) || selectedSource.value || sourceBusy.value) return;
+    const playable = lines.filter((line) => line.kind !== "page");
+    const first = playable.find((line) => sameLine(preferred, line)) ?? playable[0];
+    if (!first) continue;
+    await changeSource((scope) => online.saveSource(scope.mediaId, scope.episodeId, lineInput(first), { ifEmpty: true }));
+    return;
+  }
 }
 
 function closeLines(restore = false): void {
@@ -297,7 +305,6 @@ function closeLines(restore = false): void {
 
 function openLines(): void {
   lineOpen.value = true;
-  showAlternatives();
 }
 
 function toggleLines(): void {
@@ -346,11 +353,10 @@ function isActiveLine(choice: LineChoice): boolean {
 async function chooseLine(choice: LineChoice): Promise<void> {
   const line = choice.automatic;
   const saved = choice.saved;
-  const alreadySelected = isActiveLine(choice) && (!line || saved?.url === line.url);
-  if (alreadySelected) { closeLines(true); return; }
   if (line) {
     if (await changeSource((target) => online.saveSource(target.mediaId, target.episodeId, lineInput(line), { rememberLine: true }), true)) closeLines(true);
-  } else if (saved) {
+  } else if (isActiveLine(choice)) closeLines(true);
+  else if (saved) {
     if (await changeSource((target) => online.selectSource(target.mediaId, target.episodeId, saved.id), saved.kind !== "embed")) closeLines(true);
   }
 }
@@ -492,9 +498,11 @@ onBeforeUnmount(() => {
           </div>
           <div v-else class="watch-stage-message">
             <AppIcon name="film" :size="25" />
-            <strong>{{ currentEpisode && isScheduled(currentEpisode) ? '该集尚未放送' : currentEpisode ? '没有找到可播放线路' : '选择剧集即可播放' }}</strong>
+            <strong v-if="websiteLines.length">本集可在原站播放</strong>
+            <strong v-else>{{ currentEpisode && isScheduled(currentEpisode) ? '该集尚未放送' : currentEpisode ? '没有找到可播放线路' : '选择剧集即可播放' }}</strong>
             <div class="watch-actions">
-              <button v-if="currentEpisode && !isScheduled(currentEpisode)" class="watch-button" type="button" @click="findLines">重新查找</button>
+              <button v-if="websiteLines.length" class="watch-button" type="button" @click="openLines(); lineButton?.focus()">查看片源</button>
+              <button v-else-if="currentEpisode && !isScheduled(currentEpisode)" class="watch-button" type="button" @click="findLines">重新查找</button>
               <button class="watch-button" type="button" @click="openMore('address')">添加地址</button>
             </div>
           </div>
@@ -520,10 +528,14 @@ onBeforeUnmount(() => {
           <button class="watch-more-button" type="button" aria-label="更多播放选项" title="更多播放选项" @click="openMore()">⋯</button>
         </header>
         <div ref="lineMenu" class="watch-line-menu" @keydown.esc.stop="closeLines(true)">
-          <button ref="lineButton" class="watch-line-trigger" type="button" aria-label="切换线路" aria-controls="watch-lines" :aria-expanded="lineOpen" @click="toggleLines">
+          <button ref="lineButton" class="watch-line-trigger" type="button" aria-label="切换线路" aria-controls="watch-lines"
+            :aria-expanded="lineOpen" :aria-describedby="matchedProviderCount > 1 ? 'watch-source-count' : undefined" @click="toggleLines">
             <span class="watch-line-caption">线路</span>
             <strong>{{ activeLineLabel }}</strong>
-            <span class="watch-chevron" aria-hidden="true"></span>
+            <span class="watch-line-meta">
+              <span v-if="matchedProviderCount > 1" id="watch-source-count">{{ matchedProviderCount }} 个源</span>
+              <span class="watch-chevron" aria-hidden="true"></span>
+            </span>
           </button>
           <div v-if="lineOpen" id="watch-lines" class="watch-lines" aria-label="本集播放线路">
             <ul v-if="lineChoices.length" class="watch-lines-list" aria-label="可用线路">
@@ -534,8 +546,15 @@ onBeforeUnmount(() => {
                 </button>
               </li>
             </ul>
-            <p v-if="lookupPending" role="status">正在找备选线路…</p>
-            <p v-else-if="!lineChoices.length">当前没有可用线路。</p>
+            <ul v-if="websiteLines.length" class="watch-lines-list watch-website-lines" aria-label="网页播放">
+              <li v-for="line in websiteLines" :key="line.providerId">
+                <a :href="line.url" target="_blank" rel="noopener noreferrer">
+                  <span>{{ sourceNames[line.providerId] }} · 网页播放</span><span aria-hidden="true">↗</span>
+                </a>
+              </li>
+            </ul>
+            <p v-if="lookupPending" role="status">正在查找其他片源…</p>
+            <p v-else-if="!lineChoices.length && !websiteLines.length">当前没有可用线路。</p>
             <div class="watch-line-actions">
               <button v-if="currentEpisode && !isScheduled(currentEpisode)" type="button" :disabled="!!lookupPending" @click="findLines">重新查找</button>
               <button type="button" @click="openMore()">更多线路选项</button>
@@ -601,18 +620,21 @@ onBeforeUnmount(() => {
 .watch-sidebar-head h2 span { color: var(--text-muted); font-size: 12px; font-weight: 400; }
 .watch-more-button { font-size: 22px; line-height: 1; }
 .watch-line-menu { position: relative; margin-bottom: 6px; }
-.watch-line-trigger { display: grid; width: 100%; min-height: 42px; grid-template-columns: auto minmax(0, 1fr) 10px; align-items: center; gap: 9px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-raised); color: var(--text-strong); text-align: start; }
+.watch-line-trigger { display: grid; width: 100%; min-height: 42px; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 9px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-raised); color: var(--text-strong); text-align: start; }
 .watch-line-trigger strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .watch-line-caption { color: var(--text-muted); font-size: 12px; }
+.watch-line-meta { display: flex; align-items: center; gap: 7px; color: var(--text-muted); font-size: 11px; white-space: nowrap; }
 .watch-chevron { width: 6px; height: 6px; border-right: 1.5px solid var(--text-muted); border-bottom: 1.5px solid var(--text-muted); transform: translateY(-2px) rotate(45deg); }
 .watch-line-trigger[aria-expanded='true'] .watch-chevron { transform: translateY(2px) rotate(225deg); }
 .watch-lines { position: absolute; z-index: 2; top: calc(100% + 5px); inset-inline: 0; display: grid; gap: 5px; padding: 5px; max-height: min(56vh, 340px); overflow-y: auto; border: 1px solid var(--border-strong); border-radius: 9px; background: var(--surface); box-shadow: var(--shadow-lift); }
 .watch-lines-list, .watch-episode-list { display: grid; gap: 3px; margin: 0; padding: 0; list-style: none; }
-.watch-lines-list button, .watch-episode, .watch-preview { display: grid; width: 100%; align-items: center; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--text); text-align: start; }
-.watch-lines-list button { min-height: 39px; grid-template-columns: minmax(0, 1fr) 17px; gap: 6px; padding: 5px 7px; font-size: 13px; }
-.watch-lines-list button span { overflow-wrap: anywhere; }
+.watch-lines-list :is(button, a), .watch-episode, .watch-preview { display: grid; width: 100%; align-items: center; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--text); text-align: start; }
+.watch-lines-list :is(button, a) { min-height: 39px; grid-template-columns: minmax(0, 1fr) 17px; gap: 6px; padding: 5px 7px; font-size: 13px; }
+.watch-lines-list :is(button, a) span { overflow-wrap: anywhere; }
+.watch-website-lines a { color: var(--accent-deep); text-decoration: none; }
+.watch-lines-list + .watch-website-lines { border-top: 1px solid var(--border); padding-top: 4px; }
 .watch-lines-list button[aria-pressed='true'], .watch-episode[aria-current='true'], .watch-preview[aria-pressed='true'] { border-color: var(--border-strong); background: var(--accent-soft); color: var(--accent-deep); font-weight: 650; }
-.watch-lines-list button:hover, .watch-episode:hover, .watch-preview:hover { background: var(--surface-hover); }
+.watch-lines-list :is(button, a):hover, .watch-episode:hover, .watch-preview:hover { background: var(--surface-hover); }
 .watch-lines p, .watch-note { margin: 4px 6px; color: var(--text-muted); font-size: 13px; line-height: 1.5; }
 .watch-line-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 3px; border-top: 1px solid var(--border); }
 .watch-line-actions button { min-height: 35px; padding: 4px 6px; border: 0; background: transparent; color: var(--accent-deep); font-size: 12px; }
@@ -640,7 +662,7 @@ onBeforeUnmount(() => {
   .watch-status { width: 44px; }
   .watch-status span { display: none; }
   .watch-heading p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
-  .watch-button, .watch-playback-action select, .watch-line-trigger, .watch-lines-list button, .watch-episode, .watch-preview { min-height: 44px; }
+  .watch-button, .watch-playback-action select, .watch-line-trigger, .watch-lines-list :is(button, a), .watch-episode, .watch-preview { min-height: 44px; }
   .watch-lines { position: relative; top: auto; margin-top: 5px; box-shadow: none; }
   .watch-episode-pane { max-height: none; overflow: visible; }
 }
