@@ -2,11 +2,11 @@
 
 A library for anime, manga, light novels and visual novels on Windows and Android. Discover works, compare sources, manage downloads and read your offline collection in one place.
 
-**[Windows x64 · 0.5.5](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.5)** · **[Android · 0.5.3](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.3)** · [中文](README.md)
+**[Windows x64 · 0.5.5](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.5)** · **[Android · 0.5.6](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.6)** · [中文](README.md)
 
 **Windows 0.5.5 adds a local bookshelf, an edition and missing-volume view, offline text search, bookmarks and annotations, update summaries, and profile backup.** The reader verifies file contents before restoring a reading position, so a replacement file gets its own progress. [Windows 0.5.5 user guide (Chinese)](docs/releases/v0.5.5-usage.md)
 
-**Android 0.5.3 supports illustrated light-novel EPUB files and author-published freeware.** The built-in EPUB reader displays the text, illustrations, and table of contents. [Android 0.5.3 user guide (Chinese)](docs/releases/v0.5.3-usage.md)
+**Android 0.5.6 brings the updated anime watch page to Android.** Use Giri for automatic lookup and manual search, then play videos in the app. [Android 0.5.6 release notes (Chinese)](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.6)
 
 ## Features
 

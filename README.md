@@ -2,11 +2,11 @@
 
 为喜欢的故事留一个位置。面向 Windows 与 Android 的动画、漫画、轻小说与 Galgame 收藏工作台，将作品发现、资源检索、下载整理和离线阅读放在一起。
 
-**[Windows x64 · 0.5.5](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.5)** · **[Android · 0.5.3](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.3)** · [English](README.en.md)
+**[Windows x64 · 0.5.5](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.5)** · **[Android · 0.5.6](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.6)** · [English](README.en.md)
 
 **Windows 0.5.5 新增本地书架、缺卷与版本面板、离线正文搜索、书签批注、追更摘要和资料备份。** 阅读器按文件内容区分续读位置，避免替换文件沿用旧进度。[Windows 0.5.5 使用指南](docs/releases/v0.5.5-usage.md)
 
-**Android 0.5.3 支持带插图的轻小说 EPUB 和作者官方免费游戏来源。** 内置阅读器可查看 EPUB 的正文、插图和目录。[Android 0.5.3 使用指南](docs/releases/v0.5.3-usage.md)
+**Android 0.5.6 同步动漫观看页。** 自动找源和手动搜索使用 Giri，视频在应用内播放。[Android 0.5.6 版本说明](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.6)
 
 ## 发现、收藏，再慢慢看
 
