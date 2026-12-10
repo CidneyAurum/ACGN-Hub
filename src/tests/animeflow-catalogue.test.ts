@@ -13,6 +13,7 @@ const secondEpisode = "https://cdn.example.test/episodes/2.mp4?credit=a$b";
 const sevenPage = "https://www.7sefun.top/vodplay/123-2-9.html";
 const sevenEntry: AnimeFlowEpisodeLink = { label: "第 2 集", line: "七色 A 线", url: sevenPage, kind: "page", needsResolve: true };
 
+
 beforeEach(() => fetchSource.mockReset());
 
 describe("AnimeFlow built-in catalogue adapters", () => {
@@ -97,6 +98,23 @@ describe("AnimeFlow built-in catalogue adapters", () => {
     }
     await expect(resolveAnimeFlowLink("7sefun", { ...sevenEntry, url: "https://evil.example.test/vodplay/123-2-9.html" })).resolves.toBeUndefined();
     expect(fetchSource).toHaveBeenCalledTimes(4);
+  });
+
+  it("keeps ordinary seven-color media queries and does not replay signed media or resolve a player document", async () => {
+    const sign = "https://groupvideo.photo.qq.com/episode.mp4?dis_k=example&dis_t=10";
+    const website = "https://www.lmm21.com/player/watch-123.html";
+    const plain = "https://cdn.example.test/episode.mp4?name=public";
+    const assignment = (url: string) => '<script>var player_aaaa=' + JSON.stringify({
+      flag: "play", points: 0, encrypt: 0, url,
+    }) + ";</script>";
+    fetchSource.mockResolvedValueOnce(assignment(plain)).mockResolvedValueOnce(assignment(sign))
+      .mockResolvedValueOnce(assignment(website));
+
+    await expect(resolveAnimeFlowLink("7sefun", sevenEntry)).resolves.toMatchObject({ kind: "video", url: plain });
+    await expect(resolveAnimeFlowLink("7sefun", sevenEntry)).resolves.toMatchObject({ kind: "page", url: sevenPage });
+    await expect(resolveAnimeFlowLink("7sefun", sevenEntry)).resolves.toMatchObject({ kind: "page", url: sevenPage });
+    await expect(resolveAnimeFlowLink("7sefun", { ...sevenEntry, kind: "video", url: sign })).resolves.toBeUndefined();
+    expect(fetchSource.mock.calls.map(([, url]) => url)).toEqual([sevenPage, sevenPage, sevenPage]);
   });
 
   it("uses the AGE catalogue and exact episode labels for outbound watch pages", async () => {

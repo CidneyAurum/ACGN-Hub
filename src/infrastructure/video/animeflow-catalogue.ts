@@ -2,7 +2,7 @@ import { XMLParser } from "fast-xml-parser";
 import { isBangumiNumericId, isEpisodeNumber } from "@/domain/anime-episodes";
 import { decodeNovelEntities } from "@/infrastructure/sources/novel-text";
 import { throwIfAborted } from "@/shared/abort-signals";
-import { parseAnimeOnlineUrl } from "./anime-online-sources";
+import { parseAnimeOnlineUrl, parseSevenColorMediaUrl } from "./anime-online-sources";
 import { fetchBuiltinAnimeSource } from "./builtin-anime-transport";
 
 export type AnimeFlowSourceId = "girigiri" | "7sefun" | "age" | "xfdmnext";
@@ -70,6 +70,12 @@ function siteUrl(address: unknown, origin: string): URL | undefined {
     const url = new URL(address, origin);
     if (url.origin === origin && !url.username && !url.password) return url;
   } catch { return; }
+}
+
+export function sevenColorEpisodePage(address: string, workId?: string): URL | undefined {
+  const url = siteUrl(address, sevenHomepage);
+  const id = url && sevenEpisodePath.exec(url.pathname)?.[1];
+  if (url && id && !url.search && !url.hash && (workId === undefined || id === workId)) return url;
 }
 
 function mediaUrl(address: unknown): string | undefined {
@@ -235,8 +241,8 @@ function sevenEpisodes(body: string, id: string, requested: number): AnimeFlowEp
       for (const anchor of descendants(node).filter(({ tag }) => tag === "a")) {
         const label = htmlText(anchor) || text(attribute(anchor, "title"));
         if (episodeNumber(label) !== requested) continue;
-        const url = siteUrl(attribute(anchor, "href"), sevenHomepage);
-        if (url && sevenEpisodePath.exec(url.pathname)?.[1] === id && !url.search && !url.hash) {
+        const url = sevenColorEpisodePage(attribute(anchor, "href"), id);
+        if (url) {
           matching.set(url.href, { label, line, url: url.href, kind: "page", needsResolve: true });
         }
       }
@@ -314,6 +320,7 @@ export async function listAnimeFlowEpisode(
 
 function sevenMedia(body: string): string | undefined {
   for (const script of descendants(readHtml(body)).filter(({ tag }) => tag === "script")) {
+    if (attribute(script, "src")) continue;
     const raw = script.parts.filter((part): part is string => typeof part === "string").join("");
     const assignment = /^\s*(?:var\s+)?player_aaaa\s*=\s*(\{[\s\S]*\})\s*;?\s*$/.exec(raw);
     if (!assignment || assignment[1].length > 32_768) continue;
@@ -321,23 +328,24 @@ function sevenMedia(body: string): string | undefined {
       const player = record(JSON.parse(assignment[1]));
       if (player.flag !== "play" || Number(player.points ?? 0) !== 0 || typeof player.url !== "string" || player.url.length > 16_384) continue;
       switch (String(player.encrypt ?? 0)) {
-        case "0": return mediaUrl(player.url);
-        case "1": return mediaUrl(decodeURIComponent(player.url));
-        case "2": return mediaUrl(decodeURIComponent(atob(player.url)));
+        case "0": return parseSevenColorMediaUrl(player.url)?.url;
+        case "1": return parseSevenColorMediaUrl(decodeURIComponent(player.url))?.url;
+        case "2": return parseSevenColorMediaUrl(decodeURIComponent(atob(player.url)))?.url;
       }
-    } catch { /* The original watch page handles unsupported player formats. */ }
+    } catch { /* An unsupported player declaration does not provide a media URL. */ }
   }
 }
 
 export async function resolveAnimeFlowLink(sourceId: AnimeFlowSourceId, entry: AnimeFlowEpisodeLink, signal?: AbortSignal): Promise<AnimeFlowEpisodeLink | undefined> {
   throwIfAborted(signal);
   if (entry.kind === "video") {
-    const url = mediaUrl(entry.url);
+    const url = sourceId === "7sefun" ? parseSevenColorMediaUrl(entry.url)?.url : mediaUrl(entry.url);
     return url ? { ...entry, url } : undefined;
   }
   if (sourceId !== "7sefun" || !entry.needsResolve) return entry;
-  const url = siteUrl(entry.url, sevenHomepage);
-  if (!url || !sevenEpisodePath.test(url.pathname) || url.search || url.hash) return;
+  const url = sevenColorEpisodePage(entry.url);
+  if (!url) return;
   const media = sevenMedia(await fetchBuiltinAnimeSource(sourceId, url.href, { signal }));
+  throwIfAborted(signal);
   return { label: entry.label, line: entry.line, url: media ?? url.href, kind: media ? "video" : "page" };
 }

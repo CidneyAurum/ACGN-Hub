@@ -13,6 +13,7 @@ const reservedHostname = /(?:^|\.)(?:localhost|localdomain|local|internal|onion|
 const ipv4Literal = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 const hostPattern = /^(?:[a-z\d](?:[a-z\d-]*[a-z\d])?\.)+[a-z\d](?:[a-z\d-]*[a-z\d])?$/i;
 const unknownEpisodeNotice = "请先核对作品和集数。";
+const sevenPlaybackCredential = /^(?:dis_[kt]|hdnea|hdnts|__gda__|.*(?:token|signature|expires?|auth[_-]?key|secret)|(?:sig|key|vkey|rkey|session))$/i;
 
 export function parseAnimeOnlineUrl(value: string, expected?: AnimeOnlineSourceKind): PlaybackAddress | undefined {
   const input = value.trim();
@@ -39,6 +40,13 @@ export function parseAnimeOnlineUrl(value: string, expected?: AnimeOnlineSourceK
   source.hash = "";
   if (source.href.length > maxAddressLength) return;
   return { kind, url: source.href, playbackUrl: source.href };
+}
+
+export function parseSevenColorMediaUrl(value: string): PlaybackAddress | undefined {
+  const address = parseAnimeOnlineUrl(value);
+  if (!address || address.kind === "embed") return;
+  const parameters = new URL(address.url).searchParams.keys();
+  if (![...parameters].some((key) => sevenPlaybackCredential.test(key))) return address;
 }
 
 function shortText(value: unknown, limit = 200): string | undefined {

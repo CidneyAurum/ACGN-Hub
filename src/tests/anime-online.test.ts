@@ -137,6 +137,30 @@ describe("per-episode online source choices", () => {
     expect(restored.selectedFor(mediaId, "12")?.catalogueLine?.providerId).toBe("7sefun");
   });
 
+  it("replaces a legacy temporary Seven Color catalogue URL without losing its source ID or blocking manual URLs", async () => {
+    const line = { providerId: "7sefun", lineKey: "work:42:B" } as const;
+    const signed = `${directUrl}?dis_k=example&dis_t=1`;
+    const previous = { id: "legacy", mediaId, episodeId: "11", label: "七色 · B线", url: signed, kind: "direct", verifiedEpisode: true, catalogueLine: line };
+    const manualRow = { ...previous, id: "manual", episodeId: "12", catalogueLine: undefined };
+    const state = JSON.stringify({
+      sources: [previous, manualRow],
+      selected: { [JSON.stringify([mediaId, "11"])]: previous.id, [JSON.stringify([mediaId, "12"])]: manualRow.id },
+      preferred: { [mediaId]: line },
+    });
+    records.set(animeOnlineStorageKey, state);
+    const store = useAnimeOnlineStore();
+    expect(store.sourcesFor(mediaId, "11")).toEqual([]);
+    expect(store.selectedFor(mediaId, "11")).toBeUndefined();
+    expect(store.selectedFor(mediaId, "12")?.url).toBe(signed);
+    expect(store.preferredLineFor(mediaId)).toEqual(line);
+    expect(records.get(animeOnlineStorageKey)).toBe(state);
+    await expect(store.saveSource(mediaId, "11", { url: signed, catalogueLine: line })).rejects.toThrow("没有可保存的视频地址");
+    await expect(store.saveSource(mediaId, "11", { url: directUrl, catalogueLine: line }, { ifEmpty: true })).resolves.toMatchObject({
+      id: previous.id, url: directUrl, verifiedEpisode: true, catalogueLine: line,
+    });
+    expect(store.selectedFor(mediaId, "11")?.url).toBe(directUrl);
+  });
+
   it("reports unreadable configuration separately and preserves raw records rather than clearing it", async () => {
     const store = useAnimeOnlineStore();
     await store.saveSource(mediaId, "11", { url: directUrl });

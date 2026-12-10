@@ -1,32 +1,25 @@
 import { isEpisodeNumber } from "@/domain/anime-episodes";
-import type { AnimeOnlineCatalogueLine } from "@/domain/anime-online";
 import { foldUnambiguousHanTitle } from "@/domain/han-title-variants";
 import type { Media } from "@/domain/media";
 import { MemoryCache } from "@/infrastructure/metadata/memory-cache";
 import { throwIfAborted } from "@/shared/abort-signals";
-import { animeFlowSources, listAnimeFlowEpisode, resolveAnimeFlowLink, searchAnimeFlow, type AnimeFlowEpisodeLink, type AnimeFlowWork } from "./animeflow-catalogue";
+import {
+  listAnimeFlowEpisode, resolveAnimeFlowLink, searchAnimeFlow, sevenColorEpisodePage,
+  type AnimeFlowEpisodeLink, type AnimeFlowWork,
+} from "./animeflow-catalogue";
 import { parseAnimeOnlineUrl } from "./anime-online-sources";
 
-export const automaticAnimeProviderIds = ["girigiri", "7sefun", "age", "xfdmnext"] as const;
+export const automaticAnimeProviderIds = ["girigiri", "7sefun"] as const;
 export type AutomaticAnimeProviderId = typeof automaticAnimeProviderIds[number];
 
-export interface AutomaticAnimeVideoLine {
+export interface AutomaticAnimeLine {
   url: string;
   kind: "hls" | "direct";
   label: string;
-  providerId: AnimeOnlineCatalogueLine["providerId"];
+  providerId: AutomaticAnimeProviderId;
   lineKey: string;
   pageUrl?: string;
 }
-
-export interface AutomaticAnimeWebLine {
-  url: string;
-  kind: "page";
-  label: string;
-  providerId: AutomaticAnimeProviderId;
-}
-
-export type AutomaticAnimeLine = AutomaticAnimeVideoLine | AutomaticAnimeWebLine;
 
 interface TitleIdentity {
   query: string;
@@ -159,27 +152,6 @@ function lineLabel(name: string): string {
   return [...name].slice(0, 24).join("") || "线路";
 }
 
-function episodePageUrl(providerId: AutomaticAnimeProviderId, workId: string, value: string): string | undefined {
-  if (value.length > 4096 || /[\u0000-\u001f\u007f]/u.test(value)) return;
-  const origin = animeFlowSources.find((source) => source.id === providerId)?.homepage;
-  let url: URL;
-  try { url = new URL(value); } catch { return; }
-  if (url.protocol !== "https:" || url.origin !== origin || url.username || url.password || url.hash) return;
-  switch (providerId) {
-    case "7sefun":
-      return !url.search && /^\/vodplay\/([1-9]\d*)-\d+-\d+\.html$/.exec(url.pathname)?.[1] === workId ? url.href : undefined;
-    case "age": {
-      const parameters = [...url.searchParams];
-      return /^\/play\/([1-9]\d*)(?:\.html)?$/.exec(url.pathname)?.[1] === workId && parameters.length === 1
-        && parameters[0][0] === "playid" && /^\d+_\d+$/.test(parameters[0][1]) ? url.href : undefined;
-    }
-    case "xfdmnext":
-      return !url.search && /^\/anime\/([1-9]\d*)\/play\/[1-9]\d*$/.exec(url.pathname)?.[1] === workId ? url.href : undefined;
-    case "girigiri":
-      return;
-  }
-}
-
 async function resolveEpisodeEntry(
   providerId: AutomaticAnimeProviderId, entry: AnimeFlowEpisodeLink, signal?: AbortSignal,
 ): Promise<AnimeFlowEpisodeLink | undefined> {
@@ -188,7 +160,6 @@ async function resolveEpisodeEntry(
   } catch (error) {
     throwIfAborted(signal);
     if (providerId !== "7sefun") throw error;
-    // The validated episode page remains usable when public media resolution fails.
   }
 }
 
@@ -208,13 +179,13 @@ export async function lookupAutomaticAnimeLines(
   throwIfAborted(signal);
   const lines = await Promise.all(links.map(async ({ entry, name, identity }, index): Promise<AutomaticAnimeLine | undefined> => {
     const label = lineLabel(name);
-    const pageUrl = entry.kind === "page" ? episodePageUrl(providerId, work.id, entry.url) : undefined;
-    const page: AutomaticAnimeWebLine | undefined = pageUrl ? { url: pageUrl, kind: "page", label, providerId } : undefined;
-    if (entry.kind === "page" && (!page || !entry.needsResolve || providerId !== "7sefun")) return page;
-    if (providerId !== "girigiri" && providerId !== "7sefun") return;
+    const pageUrl = providerId === "7sefun" && entry.kind === "page" && entry.needsResolve
+      ? sevenColorEpisodePage(entry.url, work.id)?.href
+      : undefined;
+    if (entry.kind === "page" && !pageUrl) return;
     const resolved = await resolveEpisodeEntry(providerId, entry, signal);
     const address = resolved?.kind === "video" ? parseAnimeOnlineUrl(resolved.url) : undefined;
-    if (!address || address.kind === "embed") return page;
+    if (!address || address.kind === "embed") return;
     const key: (string | number)[] = [providerId, work.id, identity];
     // Indistinguishable upstream names cannot safely carry a preference across episodes.
     if (links.some((other, otherIndex) => otherIndex !== index && other.identity === identity)) key.push(episodeNumber, index);
@@ -227,9 +198,7 @@ export async function lookupAutomaticAnimeLines(
   throwIfAborted(signal);
   const distinct = new Map<string, AutomaticAnimeLine>();
   for (const line of lines) {
-    if (!line) continue;
-    const key = (line.kind === "page" ? "page:" : "video:") + line.url;
-    if (!distinct.has(key)) distinct.set(key, line);
+    if (line && !distinct.has(line.url)) distinct.set(line.url, line);
   }
   return [...distinct.values()];
 }

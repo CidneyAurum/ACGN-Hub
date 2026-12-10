@@ -3,7 +3,7 @@ import { computed, onScopeDispose, ref, shallowRef } from "vue";
 import { z } from "zod";
 import { animeOnlineStorageKey, unassignedAnimeEpisode, type AnimeOnlineCatalogueLine, type AnimeOnlineSource, type AnimeOnlineSourceInput } from "@/domain/anime-online";
 import { isBangumiNumericId } from "@/domain/anime-episodes";
-import { parseAnimeOnlineUrl } from "@/infrastructure/video/anime-online-sources";
+import { parseAnimeOnlineUrl, parseSevenColorMediaUrl } from "@/infrastructure/video/anime-online-sources";
 import { newId } from "@/shared/runtime";
 
 const catalogueLine = z.object({ providerId: z.enum(["girigiri", "7sefun"]), lineKey: z.string().min(1).max(256) });
@@ -57,8 +57,16 @@ function withinEpisode(source: AnimeOnlineSource, mediaId: string, episodeId: st
   return source.mediaId === mediaId && source.episodeId === episodeId;
 }
 
+function isAvailable(source: AnimeOnlineSource): boolean {
+  return source.catalogueLine?.providerId !== "7sefun" || !!parseSevenColorMediaUrl(source.url);
+}
+
+function episodeSources(current: AnimeOnlineState, mediaId: string, episodeId: string): AnimeOnlineSource[] {
+  return current.sources.filter((source) => withinEpisode(source, mediaId, episodeId) && isAvailable(source));
+}
+
 function selectedSource(current: AnimeOnlineState, mediaId: string, episodeId: string): AnimeOnlineSource | undefined {
-  const sources = current.sources.filter((source) => withinEpisode(source, mediaId, episodeId));
+  const sources = episodeSources(current, mediaId, episodeId);
   const selected = current.selected[episodeKey(mediaId, episodeId)];
   return sources.find(({ id }) => id === selected) ?? sources[0];
 }
@@ -90,7 +98,7 @@ export const useAnimeOnlineStore = defineStore("anime-online", () => {
   }
 
   function sourcesFor(mediaId: string, episodeId: string): AnimeOnlineSource[] {
-    return state.value.sources.filter((source) => withinEpisode(source, mediaId, episodeId));
+    return episodeSources(state.value, mediaId, episodeId);
   }
 
   function selectedFor(mediaId: string, episodeId: string): AnimeOnlineSource | undefined {
@@ -129,6 +137,7 @@ export const useAnimeOnlineStore = defineStore("anime-online", () => {
     const label = input.label?.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 120);
     const line = canVerify(address.kind, episodeId) && catalogueLine.safeParse(input.catalogueLine);
     const identity = line && line.success ? line.data : undefined;
+    if (identity?.providerId === "7sefun" && !parseSevenColorMediaUrl(address.url)) throw new Error("这条七色线路没有可保存的视频地址。");
     return commit((current) => {
       const existing = options.ifEmpty && selectedSource(current, mediaId, episodeId);
       if (existing) return existing;
@@ -136,7 +145,7 @@ export const useAnimeOnlineStore = defineStore("anime-online", () => {
         ((source.kind === address.kind && source.url === address.url) || (identity &&
           source.catalogueLine?.providerId === identity.providerId && source.catalogueLine.lineKey === identity.lineKey)));
       const previous = current.sources[previousIndex];
-      const sourceLine = identity ?? previous?.catalogueLine;
+      const sourceLine = identity ?? (previous && isAvailable(previous) ? previous.catalogueLine : undefined);
       const source: AnimeOnlineSource = {
         ...address, id: previous?.id ?? newId(), mediaId, episodeId,
         label: label || previous?.label || (address.kind === "embed" ? "B 站公开投稿" : new URL(address.url).hostname),
@@ -156,7 +165,7 @@ export const useAnimeOnlineStore = defineStore("anime-online", () => {
   async function selectSource(mediaId: string, episodeId: string, id: string): Promise<void> {
     requireScope(mediaId, episodeId);
     await commit((current) => {
-      const source = current.sources.find((source) => source.id === id && withinEpisode(source, mediaId, episodeId));
+      const source = episodeSources(current, mediaId, episodeId).find((source) => source.id === id);
       if (source) {
         current.selected[episodeKey(mediaId, episodeId)] = id;
         if (source.catalogueLine) current.preferred = { ...current.preferred, [mediaId]: source.catalogueLine };
