@@ -1,0 +1,50 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import type { ComicLocation } from "@/domain/comic-reader";
+import { noteAt, noteKey, noteLabel, useComicReader, type ComicNote, type NoteScope } from "@/stores/comic-reader";
+
+const props = defineProps<{ location?: ComicLocation; note?: ComicNote }>();
+const emit = defineEmits<{ close: [] }>();
+const store = useComicReader();
+const modal = ref<HTMLDialogElement>();
+const scope = ref<NoteScope>("当前页");
+function draftFor(tab: NoteScope): ComicNote {
+  if (props.note) return { ...props.note };
+  const blank = noteAt(props.location!, tab);
+  return { ...(store.state.notes.find((n) => noteKey(n) === noteKey(blank)) ?? blank) };
+}
+const drafts = ref({ 作品: draftFor("作品"), 章节: draftFor("章节"), 当前页: draftFor("当前页") });
+const draft = computed(() => drafts.value[scope.value]);
+const exists = computed(() => store.state.notes.some((n) => noteKey(n) === noteKey(draft.value)));
+const confirm = ref(false);
+function save(remove = false) {
+  if (store.updateNote(draft.value, remove)) modal.value?.close();
+}
+onMounted(() => modal.value?.showModal());
+</script>
+<template>
+  <dialog ref="modal" class="comic-notes" aria-label="私人笔记" @close="emit('close')" @keydown.stop>
+    <header><strong>私人笔记</strong><button type="button" @click="modal?.close()">关闭</button></header>
+    <nav v-if="!note"><button v-for="(_, tab) in drafts" :key="tab" type="button" :aria-pressed="scope === tab" @click="scope = tab; confirm = false">{{ tab }}</button></nav>
+    <p>{{ noteLabel(draft) }}</p>
+    <label>感想<textarea v-model="draft.body" rows="6" maxlength="12000" placeholder="写下读到这里的想法…" /></label>
+    <label>标签<input v-model="draft.tags" maxlength="256" placeholder="用空格或逗号分隔" /></label>
+    <div><label>状态<select v-model="draft.status"><option value="">未设置</option><option v-for="s in ['想读','在读','读完','搁置']" :key="s">{{ s }}</option></select></label>
+      <label>评分<select v-model.number="draft.rating"><option :value="0">未评分</option><option v-for="i in 10" :key="i" :value="i">{{ i }} / 10</option></select></label></div>
+    <small>仅在本机保存，未加密。切换标签后，保存仅更新当前标签。</small>
+    <p v-if="store.error" role="alert">{{ store.error }}</p>
+    <footer><button v-if="exists" type="button" @click="confirm ? save(true) : confirm = true">{{ confirm ? '确认删除这条笔记' : '删除' }}</button>
+      <button type="button" class="primary-button" :disabled="!draft.body.trim() && !draft.tags.trim() && !draft.status && !draft.rating" @click="save()">保存笔记</button></footer>
+  </dialog>
+</template>
+<style scoped>
+.comic-notes { margin:auto; width:min(460px,94vw); max-height:94dvh; padding:21px; background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:18px; overflow:auto; text-align:left; }
+.comic-notes::backdrop { background:#16111c9c }
+header,footer,nav,div { display:flex; align-items:center; gap:8px; justify-content:space-between; margin:10px 0 }
+label { display:grid; gap:5px; flex:1; margin-bottom:10px }
+textarea,input,select { width:100%; color:var(--text); background:var(--surface-2); border:1px solid var(--border); border-radius:10px; padding:9px }
+p { overflow-wrap:anywhere; margin:10px 0 }
+nav button { flex:1 }
+button[aria-pressed=true] { background:var(--accent-soft); color:var(--accent-deep) }
+small { color:var(--text-muted) }
+</style>

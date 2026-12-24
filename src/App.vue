@@ -46,6 +46,7 @@ const toolNav = [
   { path: "/sources", label: "来源管理", icon: "source" },
   { path: "/feeds", label: "RSS 订阅", icon: "feed" },
   { path: "/organizer", label: "整理文件", icon: "organizer" },
+  { path: "/comics", label: "漫画阅读", icon: "manga" },
   { path: "/manga", label: "漫画打包", icon: "manga" },
   { path: "/games", label: "Galgame 工具", icon: "games" },
 ];

@@ -24,6 +24,7 @@ const local = useLocalDownloadStore();
 const downloads = useDownloadStore();
 const desktop = isTauriRuntime() && !isAndroidRuntime();
 const rows = ref<BookImportDraft[]>([]);
+const duplicateComic = ref<BookImportDraft>();
 const repairs = ref<Array<BookRepairMatch & { selected: boolean }>>([]);
 const dropZone = ref<HTMLElement>();
 const hovering = ref(false);
@@ -88,6 +89,7 @@ function claimedPaths(): Set<string> {
 async function previewImport(paths: readonly string[], mode: "files" | "folder" | "drop"): Promise<void> {
   if (paths.length > FILE_REVIEW_LIMIT) throw new Error("一次最多复核 100 个文件或目录。");
   rows.value = [];
+  duplicateComic.value = undefined;
   repairs.value = [];
   await downloads.initialize();
   const collected: string[] = [];
@@ -117,11 +119,18 @@ async function previewImport(paths: readonly string[], mode: "files" | "folder" 
   rows.value = targets.flatMap((target, index) => {
     const fingerprint = checked[index];
     const key = fingerprint && bookContentKey(target.path, fingerprint);
-    if (!fingerprint || !key || content.has(key)) { skipped++; return []; }
+    if (!fingerprint || !key) { skipped++; return []; }
+    if (content.has(key)) {
+      if (mode !== "folder" && paths.length === 1 && collected.length === 1 && bookExtension(target.path) === "cbz") {
+        duplicateComic.value = { ...bookDraft({ ...target, fingerprint }), allowDuplicateComic: true };
+      }
+      skipped++; return [];
+    }
     content.add(key);
     return [bookDraft({ ...target, fingerprint })];
   });
-  if (!rows.value.length) message.value = "没有可以登记的新书。旧书移动了位置时，请使用“找回移动的文件”。";
+  if (duplicateComic.value) message.value = "书架已有大小和 SHA-256 相同的漫画。";
+  else if (!rows.value.length) message.value = "没有可以登记的新书。旧书移动了位置时，请使用“找回移动的文件”。";
   else if (skipped) message.value = "已跳过 " + skipped + " 项重复、不可读取或本批上限之外的文件。可缩小范围分批导入。";
 }
 
@@ -203,7 +212,7 @@ function removeBook(task: LocalDownloadTask): void {
       <RouterLink to="/library/search" class="ghost-button">搜索书库正文</RouterLink>
     </header>
     <div v-if="desktop" ref="dropZone" class="book-drop" :class="{ 'book-drop-active': hovering }">
-      <p>将 TXT、EPUB、CBZ 文件或目录拖到这里。文件留在原位置。</p>
+      <p>将 TXT、EPUB、CBZ 或漫画 ZIP 文件或目录拖到这里。文件留在原位置。</p>
       <div class="book-actions">
         <button :disabled="busy" type="button" class="ghost-button" @click="chooseImport('files')">选择文件</button>
         <button :disabled="busy" type="button" class="ghost-button" @click="chooseImport('folder')">选择目录</button>
@@ -215,6 +224,10 @@ function removeBook(task: LocalDownloadTask): void {
     <p v-if="message" role="status">{{ message }}</p>
     <p v-if="error || local.error" class="error-message" role="alert">{{ error || local.error }}</p>
 
+    <div v-if="duplicateComic" class="book-actions">
+      <button type="button" @click="duplicateComic = undefined; message = '已跳过重复漫画。'">跳过</button>
+      <button type="button" @click="rows = [duplicateComic]; duplicateComic = undefined; message = '请确认这个副本的版本标签。'">仍然导入</button>
+    </div>
     <form v-if="rows.length" class="book-review" @submit.prevent="confirmImport">
       <h3>导入预览</h3>
       <fieldset v-for="book in rows" :key="book.path" :disabled="busy" class="book-preview-item">

@@ -46,7 +46,9 @@ describe("source catalog", () => {
     const list = DEFAULT_RESOURCE_SOURCE_CONFIGS;
     const forType = (type: "anime" | "manga" | "novel" | "visual_novel") => filterSourcesByType(list, type).sort((left, right) => getSourcePriority(left, type) - getSourcePriority(right, type));
     expect(forType("anime").slice(0, 2).map((item) => item.id)).toEqual(["builtin:mikan", "builtin:acgnx"]);
-    expect(forType("manga").map((item) => item.type)).toEqual(["mangabz", "copymanga", "mangadex", "jmcomic"]);
+    expect(forType("manga").map((item) => item.id)).toEqual([
+      "builtin:mangabz", "builtin:hot-manga", "builtin:copymanga", "builtin:komiic", "builtin:manhuagui", "builtin:mangadex", "builtin:jmcomic",
+    ]);
     expect(forType("novel").map((item) => item.type)).toEqual(["wenku8_epub", "lnovel", "author_novel", "archive"]);
     expect(forType("visual_novel").map((item) => item.type)).toEqual(["shinnku", "letmoe", "shionlib", "itch_freeware", "kungal", "vndb_release"]);
   });

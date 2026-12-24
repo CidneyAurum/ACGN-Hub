@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import ComicReader from "@/components/ComicReader.vue";
+import { comicKey, comicWork } from "@/domain/comic-reader";
+import type { ComicBook } from "@/infrastructure/manga/comic-pages";
+import { computed, shallowRef, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter, type RouteLocationRaw } from "vue-router";
 import type { Media, MediaDetails } from "@/domain/media";
 import { animeSubjectId, isEpisodeNumber } from "@/domain/anime-episodes";
@@ -213,6 +216,19 @@ const error = ref("");
 const metadataNotice = ref("");
 const saveError = ref("");
 const resources = ref<ResourceItem[]>([]);
+const onlineComic = shallowRef<{ book: ComicBook; chapter: ResourceItem }>();
+watch(() => route.params.id, () => { onlineComic.value = undefined; });
+function readComic(chapter: ResourceItem) {
+  const config = resourceSourceConfigs.get(chapter.id) ?? findSourceConfig(chapter.sourceId);
+  if (!config || !currentSource(config, resourceSourceVersions.get(chapter.id)) || !resources.value.includes(chapter)) {
+    resourceError.value = "漫画来源已停用或更改，请刷新目录。";
+    return;
+  }
+  const work = comicWork(config, chapter.sourceItemId, metadataString(chapter, "seriesTitle") || media.value!.title);
+  const chapters = resources.value.filter((r) => r.sourceItemId === chapter.sourceItemId && r.sourceId === chapter.sourceId &&
+    r.metadata.downloadMode === "manga_cbz" && resourceSourceConfigs.get(r.id)?.id === config.id);
+  onlineComic.value = { book: { work, chapters }, chapter };
+}
 const resourceLoading = ref(false);
 const resourceSearchRequested = ref(false);
 const resourceError = ref("");
@@ -1130,7 +1146,9 @@ async function addResource(resource: ResourceItem, batch = false): Promise<Resou
             { path: tempDirectory, allowedRoot: settings.incomingDirectory },
           ],
           totalUnits: descriptor.imageUrls.length,
-          reading: { mediaId: targetMedia.id, resourceId: resource.id, sourceDisplayName, bookEdition, editionId: editionKey, seriesTitle: descriptor.title + (edition ? ` · ${edition}` : ""), unitTitle: descriptor.chapter, ...(resource.chapter !== undefined ? { unitNumber: resource.chapter } : {}) },
+          reading: { mediaId: targetMedia.id, resourceId: resource.id, sourceDisplayName, bookEdition, editionId: editionKey,
+            comicEdition: sourceConfig ? comicKey(comicWork(sourceConfig, resource.sourceItemId, descriptor.title)) : undefined,
+            seriesTitle: descriptor.title + (edition ? ` · ${edition}` : ""), unitTitle: descriptor.chapter, ...(resource.chapter !== undefined ? { unitNumber: resource.chapter } : {}) },
         });
         const input = {
           imageUrls: descriptor.imageUrls,
@@ -1416,6 +1434,7 @@ function isAbsoluteWindowsPath(value: string): boolean {
     <template v-if="media && displayMedia">
       <SubjectHero :media="displayMedia" :details="details" :saved="saved" :tracking="tracking" :busy="saving" @save="toggleSaved" @resources="openResources(true)" @status="setTrackingStatus" @advance="advanceTracking">
         <template #watch>
+          <RouterLink v-if="media.type === 'manga'" class="subject-watch-link" to="/comics">漫画阅读记录</RouterLink>
           <RouterLink v-if="watchPath" class="subject-watch-link" :to="watchPath" @click="rememberBindingTarget">
             <AppIcon name="play" :size="17" /> 在线观看
           </RouterLink>
@@ -1467,7 +1486,7 @@ function isAbsoluteWindowsPath(value: string): boolean {
           :readings="bookReadingHistory" :feedback="bookDownloadFeedback" @search="searchBookEditions" @download="downloadEditionVolume" />
       </div>
       <SubjectResourcePanel :media-id="media.id" :media-type="media.type" v-if="resourcePanelOpen || resources.length" v-model:source="resourceSourceFilter" v-model:work="resourceWorkFilter" v-model:keyword="sourceSearchKeyword" v-model:filter="resourceQuery" v-model:protocol="resourceProtocol" v-model:galgame-filters="galgameFilters" v-model:manual-url="manualResourceUrl" v-model:manual-title="manualResourceTitle" :options="resourceSourceOptions" :resources="visibleResources" :total-count="resources.length" :selected="selectedResourceIds" :book-retry-ids="bookRetryIds.length ? bookRetryIds : undefined" :loading="resourceLoading" :queried="resourceSearchRequested" :error="resourceError" :notice="resourceNotice" :adding="addingResourceId" :batch-adding="batchAdding" :source-names="sourceNamesView" :group-titles="resourceGroupTitles" :warnings="resourceWarnings" :manual-adding="manualAdding" :exact="!!exactSource" :update-scope="!!updateScope" :focused-resource-id="focusedResourceId"
-        :playable-resource-ids="playableResources" :opening-online="openingOnline" @play="playResource"
+        @read="readComic" :playable-resource-ids="playableResources" :opening-online="openingOnline" @play="playResource"
         @search="requestResourceSearch" @enable="enableSourceAndSearch" @add="addResource" @batch="addSelectedResources" @confirm-book-download="addSelectedResources" @toggle="toggleResource" @toggle-all="toggleAllVisible" @manual="addManualResource">
         <template #update-scope><RouterLink :to="allResourcesLocation">查看全部资源</RouterLink></template>
         <template #back><button type="button" class="subject-return-top" @click="focusDetailSection('#subject-title')">返回作品页首</button></template>
@@ -1500,6 +1519,7 @@ function isAbsoluteWindowsPath(value: string): boolean {
           </details>
         </template>
       </SubjectResourcePanel>
+      <ComicReader v-if="onlineComic" :initial="onlineComic.book" :chapter="onlineComic.chapter" :download="addResource" @close="onlineComic = undefined" />
       <div class="subject-information-grid">
         <section class="subject-story" aria-labelledby="subject-overview-title">
           <header><h2 id="subject-overview-title" tabindex="-1">关于这部作品</h2><button type="button" class="subject-return-top" @click="focusDetailSection('#subject-title')">返回作品页首</button></header>

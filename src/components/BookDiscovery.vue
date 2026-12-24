@@ -119,6 +119,7 @@ function tags(media: Media): string[] {
   <div class="book-discovery" :class="type" :aria-label="typeName + '发现'">
     <section class="book-intro">
       <div><p class="book-kicker">{{ type === 'manga' ? 'STORIES IN EVERY FRAME' : 'A WORLD BETWEEN THE LINES' }}</p><h2>{{ type === 'manga' ? '把喜欢的故事，翻到下一页。' : '在文字里，遇见另一个世界。' }}</h2><p class="book-intro-copy">{{ type === 'manga' ? '从人气连载到值得重读的经典，找到下一本想看的漫画。' : '人气系列、读者佳评与近一年新作，下一段冒险从这里开始。' }}</p></div>
+      <RouterLink v-if="type === 'manga'" to="/comics" class="book-search-link">漫画阅读 <AppIcon name="manga" :size="16" /></RouterLink>
       <RouterLink :to="{ path: '/search', query: { type } }" class="book-search-link">搜索{{ typeName }} <AppIcon name="arrow" :size="16" /></RouterLink>
     </section>
 

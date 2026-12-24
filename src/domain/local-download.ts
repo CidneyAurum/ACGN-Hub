@@ -15,6 +15,7 @@ export interface LocalDownloadReading {
   sourceDisplayName?: SourceDisplayNameIdentity;
   /** Source edition captured when these bytes were downloaded. */
   bookEdition?: string;
+  comicEdition?: string;
   editionId?: string;
   seriesTitle: string;
   unitTitle?: string;

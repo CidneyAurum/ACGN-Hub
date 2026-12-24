@@ -94,6 +94,27 @@ struct UnreadWorkUpdate {
 }
 
 #[tauri::command]
+pub(crate) async fn save_comic_backup(
+    window: tauri::WebviewWindow,
+    content: String,
+) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        if content.len() > MAX_PROFILE_BYTES || !serde_json::from_str::<Value>(&content)
+            .is_ok_and(|value| value["version"] == 1 && value["notes"].is_array() && value["history"].is_array())
+        {
+            return Err("漫画记录无效或超过 16 MiB".into());
+        }
+        save_export(window, content, "保存漫画记录", "ACGN-漫画记录.json", "JSON 备份", "json").await
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (window, content);
+        Err("移动端请复制备份文本".into())
+    }
+}
+
+#[tauri::command]
 pub(crate) async fn save_local_backup(
     window: tauri::WebviewWindow,
     content: String,

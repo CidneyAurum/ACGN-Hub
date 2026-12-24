@@ -14,6 +14,7 @@ export default createRouter({
     { path: "/library/search", component: () => import("@/pages/BookSearchPage.vue") },
     { path: "/updates", component: () => import("@/pages/WorkUpdatesPage.vue") },
     { path: "/sources", component: () => import("@/pages/SourcesPage.vue") },
+    { path: "/comics", component: () => import("@/pages/ComicsPage.vue") },
     { path: "/manga", component: () => import("@/pages/MangaPage.vue") },
     { path: "/games", component: () => import("@/pages/GamesPage.vue") },
     { path: "/feeds", component: () => import("@/pages/FeedsPage.vue") },

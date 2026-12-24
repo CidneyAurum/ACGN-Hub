@@ -29,7 +29,7 @@ function delayFingerprint() {
   let resolve!: (result: LocalFileMetadata[]) => void;
   const pending = new Promise<LocalFileMetadata[]>((done) => { resolve = done; });
   checkFilesMock.mockReturnValueOnce(pending);
-  return async () => { resolve([fingerprint]); await pending; };
+  return async (value: LocalFileMetadata = fingerprint) => { resolve([value]); await pending; };
 }
 
 describe("local download ownership and cancellation", () => {
@@ -150,15 +150,29 @@ describe("local download ownership and cancellation", () => {
     const store = useLocalDownloadStore();
     const task = store.create(input);
     await expect(store.complete(task)).resolves.toBe(true);
-    expect(checkFilesMock).toHaveBeenCalledExactlyOnceWith([{ path: input.outputPath, allowedRoot: input.directory }]);
+    expect(checkFilesMock).toHaveBeenCalledExactlyOnceWith([{ path: input.outputPath, allowedRoot: input.directory }], true);
     expect(store.tasks[0].stage).toBe("completed");
     expect(store.tasks[0].outputFingerprint).toBeUndefined();
 
-    await finishCheck();
+    await finishCheck(readerFingerprint);
     expect(store.tasks[0].outputFingerprint).toEqual(fingerprint);
+    expect(store.tasks[0].contentFingerprint).toEqual(readerFingerprint);
     const restored = useLocalDownloadStore(createPinia());
     restored.initialize();
     expect(restored.tasks[0]).toMatchObject({ stage: "completed", outputFingerprint: fingerprint });
+  });
+
+  it("only permits an explicitly confirmed single comic copy, never a batch or claimed path", async () => {
+    const store = useLocalDownloadStore();
+    checkFilesMock.mockImplementation(async (targets: unknown[]) => targets.map(() => readerFingerprint));
+    const book = bookDraft({ ...bookProbeTarget(input.outputPath)!, fingerprint: readerFingerprint });
+    const copy = bookDraft({ ...bookProbeTarget("D:\\Other\\renamed.zip")!, fingerprint: readerFingerprint });
+    await store.importBooks([book]);
+    await expect(store.importBooks([copy])).rejects.toThrow("重复");
+    await expect(store.importBooks([{ ...book, allowDuplicateComic: true }])).rejects.toThrow("重复");
+    await expect(store.importBooks([{ ...copy, allowDuplicateComic: true }, book])).rejects.toThrow("重复");
+    await expect(store.importBooks([{ ...copy, allowDuplicateComic: true }])).resolves.toHaveLength(1);
+    expect(store.tasks).toHaveLength(2);
   });
 
   it("ignores a result that arrives after a new writer reserves the same path", async () => {

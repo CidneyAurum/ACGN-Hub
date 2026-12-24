@@ -30,7 +30,7 @@ pub(crate) fn validated_media_path(path: &str, allowed_root: &str) -> Result<Val
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if !matches!(extension.as_str(), "mp4" | "mkv" | "webm" | "m4v" | "mov" | "avi" | "ts" | "cbz" | "txt" | "epub" | "pdf") {
+    if !matches!(extension.as_str(), "mp4" | "mkv" | "webm" | "m4v" | "mov" | "avi" | "ts" | "cbz" | "zip" | "txt" | "epub" | "pdf") {
         return Err("只允许打开已下载的视频、CBZ、TXT、EPUB 或 PDF 文件".into());
     }
     // ShellExecute and some associated applications do not accept the verbatim
@@ -39,7 +39,11 @@ pub(crate) fn validated_media_path(path: &str, allowed_root: &str) -> Result<Val
 }
 
 pub(crate) fn validated_media(path: &str, allowed_root: &str) -> Result<PathBuf, String> {
-    Ok(validated_media_path(path, allowed_root)?.path)
+    let selected = validated_media_path(path, allowed_root)?.path;
+    if selected.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+        return Err("漫画 ZIP 请通过内置阅读器打开".into());
+    }
+    Ok(selected)
 }
 
 #[tauri::command]

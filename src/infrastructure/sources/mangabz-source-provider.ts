@@ -1,6 +1,6 @@
+import { hasClass, descendants, find, content, parseHtml } from "./manga-html";
 import { throwIfAborted } from "@/shared/abort-signals";
 import { withRequestTimeout } from "@/infrastructure/metadata/abortable-request";
-import { XMLParser } from "fast-xml-parser";
 import type { TextFetcher } from "@/application/feed-ports";
 import type { SourceHealth, SourceProvider, SourceSearchQuery, SourceSearchResult } from "@/application/source-ports";
 import type { DownloadTarget } from "@/domain/download";
@@ -13,7 +13,6 @@ import { parseDownloadTarget } from "@/shared/validation";
 import { sourceCatalogueTitleSearch } from "./source-matching";
 
 interface Options { fetcher?: TextFetcher; timeoutMs?: number; minIntervalMs?: number }
-interface HtmlNode { tag: string; attributes: Record<string, string>; children: HtmlNode[]; text: string }
 interface Manga { id: string; title: string; coverUrl?: string; authors?: string[]; latestChapter?: string; status?: string; editionLabel?: string }
 interface ChapterEntry { resource: ResourceItem; chapterId: string }
 
@@ -21,12 +20,6 @@ const ORIGIN = "https://mangabz.com";
 const ID = /^[1-9]\d{0,11}$/;
 const AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const sharedLimiters = new WeakMap<TextFetcher, MinIntervalLimiter>();
-const htmlParser = new XMLParser({
-  preserveOrder: true, ignoreAttributes: false, attributeNamePrefix: "", htmlEntities: true,
-  unpairedTags: ["img", "input", "meta", "link", "br", "hr", "source", "wbr"],
-  stopNodes: ["*.script", "*.style"], trimValues: false, parseTagValue: false,
-});
-
 /** Public MangaBZ reader: no login, remote script execution or persisted CDN keys. */
 export class MangabzSourceProvider implements SourceProvider {
   readonly id = "mangabz:" + ORIGIN;
@@ -231,24 +224,6 @@ function safeImageUrl(value: string): string | undefined {
 }
 function metadataString(resource: ResourceItem, key: string): string { const value = resource.metadata[key]; return typeof value === "string" ? value.trim() : ""; }
 function readVariable(body: string, name: string): number { return Number(body.match(new RegExp(`\\b${name}\\s*=\\s*(\\d+)\\s*;`))?.[1]); }
-function hasClass(node: HtmlNode, name: string): boolean { return (node.attributes.class || "").split(/\s+/).includes(name); }
-function descendants(node: HtmlNode): HtmlNode[] { return node.children.flatMap((child) => [child, ...descendants(child)]); }
-function find(node: HtmlNode, predicate: (node: HtmlNode) => boolean): HtmlNode | undefined { if (predicate(node)) return node; for (const child of node.children) { const result = find(child, predicate); if (result) return result; } return; }
-function content(node: HtmlNode): string { return node.text + node.children.map(content).join(" "); }
-function parseHtml(body: string): HtmlNode {
-  const convert = (entries: Record<string, unknown>[], depth = 0): HtmlNode[] => {
-    if (depth > 100) throw new Error("MangaBZ 页面嵌套过深");
-    return entries.flatMap((entry) => Object.entries(entry).filter(([tag]) => tag !== ":@" && tag !== "#text" && !tag.startsWith("?") && !tag.startsWith("!")).map(([tag, children]) => {
-      const values = Array.isArray(children) ? children as Record<string, unknown>[] : [];
-      const text = values.filter((item) => typeof item["#text"] === "string").map((item) => item["#text"]).join("");
-      const attributes = entry[":@"] as Record<string, string> | undefined;
-      return { tag: tag.toLowerCase(), attributes: attributes || {}, text, children: convert(values, depth + 1) };
-    }));
-  };
-  try { return { tag: "root", attributes: {}, text: "", children: convert(htmlParser.parse(body)) }; }
-  catch { throw new Error("MangaBZ 页面格式无效，无法读取作品或章节目录"); }
-}
-
 function decodeLiteral(value: string): string {
   if (value.length > 256_000 || !/^(['"])[\s\S]*\1$/.test(value)) throw new Error("MangaBZ 图片数据字符串无效");
   const quote = value[0];

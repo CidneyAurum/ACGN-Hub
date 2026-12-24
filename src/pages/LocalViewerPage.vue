@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import ComicTransfer from "@/components/ComicTransfer.vue";
+import ComicNotes from "@/components/ComicNotes.vue";
+import { imageFilters, type ComicLocation } from "@/domain/comic-reader";
+import { useComicReader } from "@/stores/comic-reader";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
 import { useDownloadStore } from "@/stores/download";
@@ -30,12 +34,24 @@ const android = isAndroidRuntime();
 const router = useRouter();
 const downloadStore = useDownloadStore();
 const localStore = useLocalDownloadStore();
+const comics = useComicReader();
+const comicNote = ref<ComicLocation>();
+const sharingComic = ref(false);
+function showComicNote() {
+  const opened = session.value;
+  if (!opened || opened.kind !== "comic") return;
+  const reading = route.params.collection === "local" ? localStore.tasks.find((t) => t.id === route.params.id)?.reading : undefined;
+  const edition = reading?.comicEdition || reading?.bookEdition || reading?.editionId || "local:" + opened.contentSha256;
+  comicNote.value = { edition, title: reading?.seriesTitle || seriesTitle.value || opened.title,
+    chapter: reading?.unitTitle || opened.title, chapterId: reading?.resourceId || opened.contentSha256, page: page.value + 1 };
+}
 const mediaTitles = useMediaTitlesStore();
 const stage = ref<HTMLElement>();
 const surface = ref<HTMLElement>();
 const video = ref<HTMLVideoElement>();
 const textArea = ref<HTMLElement>();
 const session = ref<LocalViewerSession>();
+watch(() => session.value?.sessionId, () => { sharingComic.value = false; comicNote.value = undefined; });
 const readingResources = ref<ResourceItem[]>([]);
 const target = ref<LocalViewerTarget>();
 const loading = ref(false);
@@ -1002,7 +1018,7 @@ onBeforeUnmount(() => {
       <div class="viewer-heading-actions">
         <RouterLink v-if="searchJump" to="/library/search">← 返回搜索</RouterLink>
         <RouterLink v-else to="/downloads">← 返回下载</RouterLink>
-        <button v-if="!android && (!resumeRoute || session)" type="button" :disabled="!target || openingSystem || loading" @click="openSystem">{{ openingSystem ? '正在打开…' : '系统程序打开 ↗' }}</button>
+        <button v-if="!android && !target?.path.toLowerCase().endsWith('.zip') && (!resumeRoute || session)" type="button" :disabled="!target || openingSystem || loading" @click="openSystem">{{ openingSystem ? '正在打开…' : '系统程序打开 ↗' }}</button>
       </div>
     </header>
     <p v-if="actionError" class="viewer-notice error" role="alert">{{ actionError }}</p>
@@ -1030,11 +1046,20 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <template v-else-if="session">
+      <ComicTransfer v-if="sharingComic && session.kind === 'comic'" :session-id="session.sessionId" :title="session.title" @close="sharingComic = false" />
+      <ComicNotes v-if="comicNote" :location="comicNote" @close="comicNote = undefined" />
       <div class="viewer-toolbar" aria-label="观看设置">
         <div class="viewer-toolbar-group"><span>{{ kindLabel }}</span><template v-if="session.kind === 'comic'"><button type="button" :class="{ active: comicMode === 'continuous' }" :aria-pressed="comicMode === 'continuous'" @click="changeComicMode('continuous')">连续滚动</button><button type="button" :class="{ active: comicMode === 'single' }" :aria-pressed="comicMode === 'single'" @click="changeComicMode('single')">单页翻页</button><template v-if="comicMode === 'single'"><button type="button" :class="{ active: fit === 'width' }" :aria-pressed="fit === 'width'" @click="fit = 'width'">适合宽度</button><button type="button" :class="{ active: fit === 'height' }" :aria-pressed="fit === 'height'" @click="fit = 'height'">适合高度</button></template></template><template v-else-if="session.kind === 'text'"><button type="button" :disabled="fontSize <= 14" aria-label="缩小字号" @click="fontSize = Math.max(14, fontSize - 1)">A−</button><span class="viewer-font-size">{{ fontSize }}</span><button type="button" :disabled="fontSize >= 30" aria-label="放大字号" @click="fontSize = Math.min(30, fontSize + 1)">A＋</button></template></div>
         <div class="viewer-toolbar-group">
           <button v-if="session.kind !== 'text'" type="button" :aria-pressed="theme === 'light'" @click="theme = theme === 'dark' ? 'light' : 'dark'">{{ theme === 'dark' ? '浅色舞台' : '深色舞台' }}</button>
           <details v-else class="novel-settings"><summary>阅读设置</summary><div><label>行距<select v-model.number="lineHeight" aria-label="小说行距" @change="saveNovelPreferences"><option :value="1.6">紧凑</option><option :value="2">舒适</option><option :value="2.4">宽松</option></select></label><label>纸色<select v-model="paper" aria-label="小说纸色" @change="saveNovelPreferences"><option value="cream">米白</option><option value="sage">护眼</option><option value="night">夜间</option></select></label><label>阅读宽度<select v-model="readingWidth" aria-label="小说阅读宽度" @change="saveNovelPreferences"><option value="comfortable">舒适</option><option value="wide">宽幅</option></select></label></div></details>
+          <template v-if="session.kind === 'comic'">
+            <select style="width:auto;padding:5px 7px;font-size:12px" aria-label="画面增强" :value="comics.state.filter" @change="comics.save({ filter: ($event.target as HTMLSelectElement).value as keyof typeof imageFilters })">
+              <option v-for="(_, name) in imageFilters" :key="name">{{ name }}</option>
+            </select>
+            <button type="button" @click="showComicNote">私人笔记</button>
+            <button v-if="!android" type="button" @click="sharingComic = true">局域网传书</button>
+          </template>
           <ReaderNotes v-if="noteIdentity" :identity="noteIdentity" :title="series.currentIndex >= 0 ? seriesTitle : target?.title || session.title"
             :capture="captureNote" @jump="jumpReadingNote" @visibility="notesVisibility" />
           <button type="button" @click="toggleFullScreen">{{ fullScreen ? '退出全屏' : '全屏观看' }}</button>
@@ -1049,13 +1074,13 @@ onBeforeUnmount(() => {
         <template v-if="session.kind === 'comic' && comicMode === 'single'">
           <div v-if="!pageLoaded && !pageError" class="viewer-page-status" role="status">正在读取第 {{ page + 1 }} 页…</div>
           <div v-if="pageError" class="viewer-page-status" role="alert"><p>第 {{ page + 1 }} 页读取失败。文件可能已移动或改变。</p><button type="button" @click="retryPage">重试这一页</button><button type="button" @click="loadViewer">重新打开文件</button></div>
-          <img v-show="!pageError" :key="imageKey" class="viewer-comic-page" :class="{ pending: !pageLoaded }" :src="pageSource" :alt="session.title + '，第 ' + (page + 1) + ' 页'" decoding="async" draggable="false" v-on="pageEvents" />
+          <img v-show="!pageError" :key="imageKey" class="viewer-comic-page" :class="{ pending: !pageLoaded }" :src="pageSource" :alt="session.title + '，第 ' + (page + 1) + ' 页'" decoding="async" draggable="false" :style="{ filter: comics.filter }" v-on="pageEvents" />
           <button v-if="fullScreen" class="viewer-float-page previous" type="button" aria-label="全屏上一页" :disabled="page <= 0" @click="changePage(page - 1)">‹</button><button v-if="fullScreen" class="viewer-float-page next" type="button" aria-label="全屏下一页" :disabled="page >= pageCount - 1 && !series.next" @click="nextComicPage">›</button>
         </template>
         <div v-else-if="session.kind === 'comic'" class="viewer-page-flow" aria-label="连续漫画页">
           <section v-for="index in flowPages" :key="session.sessionId + ':' + index" :ref="(element) => flowPageElement(index, element)" class="viewer-flow-page" :data-page-index="index" :style="flowStyle(index)" :aria-label="'第 ' + (index + 1) + ' 页'">
             <template v-if="flowWindow.has(index)">
-              <img v-if="flowStates[index] !== 'error'" :key="session.sessionId + ':' + index + ':' + (flowAttempts[index] ?? 0)" :data-viewer-session="session.sessionId" :src="flowUrl(index)" :alt="session.title + '，第 ' + (index + 1) + ' 页'" decoding="async" draggable="false" v-on="flowImageEvents(index)" />
+              <img v-if="flowStates[index] !== 'error'" :key="session.sessionId + ':' + index + ':' + (flowAttempts[index] ?? 0)" :data-viewer-session="session.sessionId" :src="flowUrl(index)" :alt="session.title + '，第 ' + (index + 1) + ' 页'" decoding="async" draggable="false" :style="{ filter: comics.filter }" v-on="flowImageEvents(index)" />
               <div v-if="flowStates[index] === 'error'" class="viewer-flow-message" role="alert"><p>第 {{ index + 1 }} 页读取失败</p><button type="button" @click="retryFlowPage(index)">重试这一页</button></div>
               <span v-else-if="flowStates[index] !== 'loaded'" class="viewer-flow-message" role="status">正在读取第 {{ index + 1 }} 页…</span>
             </template>

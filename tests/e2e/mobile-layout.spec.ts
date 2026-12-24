@@ -18,7 +18,8 @@ for (const viewport of [{ width: 390, height: 844 }, { width: 844, height: 390 }
     await more.click();
     const tools = page.getByRole("dialog", { name: "我的工具", exact: true });
     await expect(tools).toBeVisible();
-    await expect(tools.getByRole("link")).toHaveCount(7);
+    await expect(tools.getByRole("link")).toHaveCount(8);
+    await expect(tools.getByRole("link", { name: "漫画阅读", exact: true })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(tools).toBeHidden();
     await expect(more).toBeFocused();

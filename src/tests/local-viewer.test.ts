@@ -41,7 +41,8 @@ describe("current local viewing targets", () => {
     expect(getLocalViewerKind("volume.TXT")).toBe("text");
     expect(getLocalViewerKind("volume.EPUB")).toBe("text");
     expect(getLocalViewerKind("episode.MKV")).toBe("video");
-    for (const path of ["book.pdf", "script.html", "video.mp4.exe", "chapter.zip", "a.cbz?path=secret"]) expect(getLocalViewerKind(path)).toBeUndefined();
+    expect(getLocalViewerKind("chapter.zip")).toBe("comic");
+    for (const path of ["book.pdf", "script.html", "video.mp4.exe", "chapter.rar", "a.cbz?path=secret"]) expect(getLocalViewerKind(path)).toBeUndefined();
     for (const route of [{ collection: "other" }, { id: [] }, { id: "" }, { id: "missing" }]) expect(() => resolveLocalViewerTarget({ ...input, ...route })).toThrow();
   });
 });
@@ -71,7 +72,7 @@ describe("local reading resume expectations", () => {
     const { kind, sizeBytes, modifiedAt, contentSha256 } = fingerprint;
     for (const values of [
       ["", kind, sizeBytes, modifiedAt], ["X".repeat(32_769) + ".cbz", kind, sizeBytes, modifiedAt], ["bad\0file.cbz", kind, sizeBytes, modifiedAt],
-      [path, "text", sizeBytes, modifiedAt], ["wrong.zip", kind, sizeBytes, modifiedAt], ["video.mp4", "video", sizeBytes, modifiedAt],
+      [path, "text", sizeBytes, modifiedAt], ["wrong.rar", kind, sizeBytes, modifiedAt], ["video.mp4", "video", sizeBytes, modifiedAt],
       [path, kind, 0, modifiedAt], [path, kind, -1, modifiedAt], [path, kind, 1.5, modifiedAt], [path, kind, Number.MAX_SAFE_INTEGER + 1, modifiedAt],
       [path, kind, sizeBytes, ""], [path, kind, sizeBytes, "t".repeat(129)], [path, kind, sizeBytes, "\u007f"],
     ]) {

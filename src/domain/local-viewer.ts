@@ -34,7 +34,7 @@ const RESUME_UNAVAILABLE = "此续读入口已失效，请返回首页重新核�
 const RESUME_CONTROL_CHARACTER = /\p{Cc}/u;
 
 export function getLocalViewerKind(path: string): LocalViewerKind | undefined {
-  if (/\.cbz$/i.test(path)) return "comic";
+  if (/\.(?:cbz|zip)$/i.test(path)) return "comic";
   if (/\.(?:txt|epub)$/i.test(path)) return "text";
   if (/\.(?:mp4|mkv|webm|m4v|mov|avi|ts)$/i.test(path)) return "video";
   return undefined;

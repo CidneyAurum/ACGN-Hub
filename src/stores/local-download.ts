@@ -174,14 +174,16 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
     const check = Symbol();
     fingerprintChecks.set(outputKey, check);
     try {
-      const result = await checkLocalMediaFiles([{ path: task.outputPath, allowedRoot: task.directory }]);
+      const targets = [{ path: task.outputPath, allowedRoot: task.directory }];
+      const result = task.kind === "manga" ? await checkLocalMediaFiles(targets, true) : await checkLocalMediaFiles(targets);
       const fingerprint = result?.[0];
       if (!isOutputFingerprint(fingerprint) || fingerprintChecks.get(outputKey) !== check ||
         ownedOutputPath(task.id) !== task.outputPath || !storageWritable) return;
       // An optional update must not overwrite history modified by another window.
       if (localStorage.getItem(STORAGE_KEY) !== persistedText) return;
       const { sizeBytes, modifiedAt } = fingerprint;
-      const next = tasks.value.map((item) => item.id === task.id ? { ...item, outputFingerprint: { sizeBytes, modifiedAt } } : item);
+      const content = task.kind === "manga" && isBookFingerprint(fingerprint) ? { contentFingerprint: fingerprint } : {};
+      const next = tasks.value.map((item) => item.id === task.id ? { ...item, ...content, outputFingerprint: { sizeBytes, modifiedAt } } : item);
       const text = JSON.stringify(next);
       localStorage.setItem(STORAGE_KEY, text);
       persistedText = text;
@@ -225,7 +227,8 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
         throw new Error("文件自预览后已变更，请重新挑选文件。");
       }
       const contentKey = bookContentKey(draft.path, fingerprint);
-      if (paths.has(path) || knownContents.has(contentKey) || pathAlreadyRegistered(draft.path) ||
+      const explicitCopy = drafts.length === 1 && kind === "comic" && draft.allowDuplicateComic === true;
+      if (paths.has(path) || (!explicitCopy && knownContents.has(contentKey)) || pathAlreadyRegistered(draft.path) ||
           [...cleaningPaths].some((cleaning) => pathsOverlap(path, cleaning))) {
         throw new Error("其中有文件已经登记、内容重复或正被其它任务处理，请重新预览。");
       }
@@ -492,7 +495,7 @@ function isLocalDownloadTask(value: unknown): value is LocalDownloadTask {
       task.stage === "completed" && isBookFile(task.outputPath!) && isBookFingerprint(task.contentFingerprint))) &&
     (task.reading === undefined || (task.reading && typeof task.reading === "object" && !Array.isArray(task.reading)
       && typeof task.reading.seriesTitle === "string" && task.reading.seriesTitle.trim().length > 0
-      && [task.reading.mediaId, task.reading.resourceId, task.reading.editionId, task.reading.unitTitle].every((item) => item === undefined || typeof item === "string")
+      && [task.reading.mediaId, task.reading.resourceId, task.reading.editionId, task.reading.comicEdition, task.reading.unitTitle].every((item) => item === undefined || typeof item === "string")
       && (task.reading.unitNumber === undefined || (typeof task.reading.unitNumber === "number" && Number.isFinite(task.reading.unitNumber) && task.reading.unitNumber >= 0)))) &&
     (task.cleanupPaths === undefined || (Array.isArray(task.cleanupPaths) && task.cleanupPaths.every((item) => item && typeof item.path === "string" && typeof item.allowedRoot === "string" && item.path.length > 0 && item.allowedRoot.length > 0)));
 }

@@ -32,6 +32,8 @@ const capabilities: Record<string, SourceCapability> = {
   public_video: { label: "公开投稿", supportedTypes: ["anime"], mode: "direct", setup: "python", requiresDesktop: true, description: "公开投稿可能是解说、片段或合集，先核对上传者、时长与集数。选择匿名可读取的实际画质，最高1080p；标题中的4K不代表下载画质。" },
   rss: { label: "RSS / Atom", supportedTypes: ["anime", "manga", "novel", "visual_novel"], mode: "torrent", setup: "none", requiresDesktop: true, description: "检索公开更新，确认作品与集数后下载；磁力/种子由内置 aria2 或可选 qBittorrent 处理，是否可完成取决于资源节点。" },
   mangadex: { label: "MangaDex", supportedTypes: ["manga"], mode: "manga", setup: "none", requiresDesktop: true, description: "多语漫画备用来源，保留原始章节页图。检索到原作不代表该语言有章节，请核对原作、同人和可下章节。" },
+  komiic: { label: "Komiic", supportedTypes: ["manga"], mode: "manga", setup: "none", requiresDesktop: false, description: "繁体中文漫画，分卷和分话阅读。仅请求匿名开放的目录与页图，访问次数以站点限制为准。" },
+  manhuagui: { label: "漫画柜", supportedTypes: ["manga"], mode: "manga", setup: "none", requiresDesktop: false, description: "检索公开漫画目录，按原站顺序阅读或下载。遇到验证或受限章节时停止。" },
   mangabz: { label: "MangaBZ", supportedTypes: ["manga"], mode: "manga", setup: "none", requiresDesktop: true, description: "中文日漫按原站页序生成CBZ，保留原站页图。不同作品覆盖、更新进度和章节完整性需逐项确认。" },
   copymanga: { label: "拷贝漫画", supportedTypes: ["manga"], mode: "manga", setup: "optional-token", requiresDesktop: true, description: "中文漫画公开检索与公开章节可直接使用，按原站图片生成CBZ。实际图像尺寸取决于原站，受限章节再登录。" },
   lnovel: { label: "LNovel", supportedTypes: ["novel"], mode: "novel", setup: "none", requiresDesktop: true, description: "中文日轻缓存目录、作者检索与分卷 TXT，TXT 不含插图。缓存未收录时可尝试原站作品 ID 或链接现取；首次请求可能较慢，收录与分卷以来源返回为准。" },
@@ -93,7 +95,7 @@ export function getSourcePriority(config: SourceConfig, mediaType?: MediaType): 
   if (!getSourceCapability(config).supportedTypes.length || mediaType && !sourceSupportsType(config, mediaType)) return 1000;
   const feed = rssKind(config);
   if (feed) return feed === "mikan" ? 10 : feed === "acgnx" ? 20 : feed === "anime" ? 30 : 40;
-  const priorities: Record<string, number> = { mangabz: 10, copymanga: 20, wenku8_epub: 5, lnovel: 10, author_novel: 25, shinnku: 5, letmoe: 8, shionlib: 10, itch_freeware: 15, kungal: 20, vndb_release: 100, mangadex: 60, public_video: 70, archive: 80, jmcomic: 90, github_release: 300 };
+  const priorities: Record<string, number> = { mangabz: 10, komiic: 25, manhuagui: 30, copymanga: 20, wenku8_epub: 5, lnovel: 10, author_novel: 25, shinnku: 5, letmoe: 8, shionlib: 10, itch_freeware: 15, kungal: 20, vndb_release: 100, mangadex: 60, public_video: 70, archive: 80, jmcomic: 90, github_release: 300 };
   return priorities[config.type] ?? 1000;
 }
 
@@ -111,6 +113,7 @@ export function getSourceUsage(config: SourceConfig, android = isAndroidRuntime(
     case "letmoe": return { ...common, tier: "backup", label: "游戏版本补充", format: "托管文件 / 原站网盘入口", language: "中文 / 原文 · 翻译与平台按资源注明" };
     case "itch_freeware": return { ...common, tier: "backup", label: "官方免费精选", format: "完整游戏 · 文件下载", language: "中文依作者标注 · 平台分别列出" };
     case "shionlib": return { ...common, tier: "index", label: "多版本资源库", format: "完整资源页 · 原站验证", language: "汉化版本 / 语言 / 平台可选" };
+    case "komiic": case "manhuagui":
     case "mangabz": return { ...common, tier: "primary", label: "中文漫画", format: "原站页图 · CBZ", language: "中文" };
     case "copymanga": return { ...common, tier: "primary", label: "中文漫画", format: "原站图片 · CBZ", language: "中文" };
     case "lnovel": return { ...common, tier: "primary", label: "中文轻小说", format: "分卷正文 · TXT", language: "中文" };

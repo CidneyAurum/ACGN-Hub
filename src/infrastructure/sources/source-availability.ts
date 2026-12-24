@@ -14,6 +14,7 @@ export function sourceDescription(config: SourceConfig): string {
     case "rss": return isAndroidRuntime() ? "安卓端读取 RSS / Atom 并检索资源；仅 HTTP 文件直链可在应用内下载，磁力和种子请使用电脑版。" : "读取 RSS / Atom 附件；需手动关联作品。直链、磁力及种子以实际条目为准。";
     case "github_release": return "公开仓库的 Release 附件，适合项目资源；不会自动包含同名动漫作品。";
     case "mangadex": return "漫画作品与章节检索；按中文优先显示，桌面端下载为 CBZ。章节图片在下载时检查。";
+    case "komiic": case "manhuagui": return "公开目录与图片章节，可在线阅读、对比单页和下载 CBZ。";
     case "mangabz": return "中文日漫补充；按原站页序下载为CBZ，使用原站图片。验证码、权限或缺页会明确停止。";
     case "copymanga": return config.token?.trim()
       ? "已保存登录凭据；具体 Token 有效性和章节权限仍需由站点验证。桌面端生成 CBZ。"

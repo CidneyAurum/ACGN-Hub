@@ -18,7 +18,7 @@ export interface SourceTitleCandidate {
 // several mirrors. Feeds, uploaded files and release attachments are excluded.
 const workCatalogues: ReadonlyMap<string, MediaType> = new Map([
   ["lnovel", "novel"], ["wenku8_epub", "novel"], ["author_novel", "novel"],
-  ["copymanga", "manga"], ["mangabz", "manga"], ["mangadex", "manga"],
+  ["copymanga", "manga"], ["mangabz", "manga"], ["komiic", "manga"], ["manhuagui", "manga"], ["mangadex", "manga"],
   ["kungal", "visual_novel"], ["letmoe", "visual_novel"], ["shionlib", "visual_novel"],
   ["vndb_release", "visual_novel"], ["itch_freeware", "visual_novel"],
 ]);

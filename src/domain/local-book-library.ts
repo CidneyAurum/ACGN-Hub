@@ -3,7 +3,7 @@ import { downloadOutputPathKey } from "./download-output";
 import { getLocalViewerKind, isLocalFileHash, type LocalFileFingerprint } from "./local-viewer";
 import type { LocalDownloadReading, LocalDownloadTask } from "./local-download";
 
-export const BOOK_EXTENSIONS = ["txt", "epub", "cbz"];
+export const BOOK_EXTENSIONS = ["txt", "epub", "cbz", "zip"];
 export const FILE_REVIEW_LIMIT = 100;
 
 export interface BookProbeTarget { path: string; allowedRoot: string }
@@ -11,6 +11,7 @@ export interface CheckedBookFile extends BookProbeTarget { fingerprint: LocalFil
 
 export interface BookImportDraft extends CheckedBookFile {
   selected: boolean;
+  allowDuplicateComic?: boolean;
   title: string;
   unitNumber: number | "";
   edition: string;
@@ -27,6 +28,7 @@ export interface BookRepairRequest {
 export interface BookRepairMatch extends BookRepairRequest { destination: CheckedBookFile }
 
 export function bookExtension(path: string): string {
+  if (/\.zip$/i.test(path)) return "cbz";
   return path.split(/[\\/]/).pop()?.split(".").pop()?.toLowerCase() ?? "";
 }
 

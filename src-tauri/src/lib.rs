@@ -127,6 +127,7 @@ async fn metadata_json_request(
             | Some("api.copymanga.com")
             | Some("api.copy20.com")
             | Some("mangacopy.com")
+            | Some("komiic.com")
             | Some("api.mangadex.org")
             | Some("archive.org")
             | Some("api.animes.garden")
@@ -137,6 +138,16 @@ async fn metadata_json_request(
     }
     let request_method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| "元数据请求方法无效".to_string())?;
+    if parsed.host_str() == Some("komiic.com")
+        && (parsed.path() != "/api/query"
+            || parsed.port().is_some()
+            || parsed.query().is_some()
+            || request_method != reqwest::Method::POST
+            || !body.as_ref().and_then(|v| v.get("query")).and_then(Value::as_str)
+                .is_some_and(|q| q.starts_with("query ") && !q.contains("mutation")))
+    {
+        return Err("Komiic 仅支持公开漫画查询".to_string());
+    }
     if parsed.host_str() == Some("www.letmoe.com")
         && (!letmoe::allowed_request(&parsed, request_method.as_str()) || body.is_some()
             || headers.as_ref().is_some_and(|values| values.keys().any(|name| !name.eq_ignore_ascii_case("accept"))))
@@ -573,6 +584,19 @@ where
         image_paths,
         temp_directory,
     })
+}
+
+#[tauri::command]
+async fn read_manga_page(url: String, referer: Option<String>) -> Result<tauri::ipc::Response, String> {
+    let url = reqwest::Url::parse(&url).map_err(|_| "漫画图片地址无效")?;
+    network::public_url(&url)?;
+    let referer = validate_optional_header(referer, "Referer")?;
+    if let Some(value) = referer.as_deref() {
+        network::public_url(&reqwest::Url::parse(value).map_err(|_| "漫画来源地址无效")?)?;
+    }
+    let page = fetch_manga_page(&network::client()?, url, referer.as_deref(), None, 1).await?;
+    image_format::ImageFormat::detect(&page.bytes).ok_or("来源未返回支持的漫画图片")?;
+    Ok(tauri::ipc::Response::new(page.bytes))
 }
 
 async fn fetch_manga_page(
@@ -1641,6 +1665,9 @@ pub fn run() {
             completed_rename::rename_completed_download,
             completed_rename::recover_completed_download_renames,
             downloaded_media::open_downloaded_media,
+            local_viewer::transfer::comic_lan_address,
+            local_viewer::transfer::start_comic_transfer,
+            local_viewer::transfer::stop_comic_transfer,
             local_viewer::prepare_local_viewer,
             local_viewer::begin_local_viewer_preparation,
             local_viewer::get_local_viewer_preparation_progress,
@@ -1649,6 +1676,7 @@ pub fn run() {
             local_viewer::close_local_viewer,
             online_stream::prepare_online_stream,
             online_stream::close_online_stream,
+            local_backup::save_comic_backup,
             local_backup::save_local_backup,
             local_backup::save_reading_notes_markdown,
             public_video::inspect_public_video,
@@ -1677,6 +1705,7 @@ pub fn run() {
             jmcomic_bridge,
             feed_text_request,
             itch_freeware::itch_freeware_request,
+            read_manga_page,
             download_manga_images,
             write_text_file,
             create_cbz,

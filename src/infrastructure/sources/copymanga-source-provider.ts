@@ -327,7 +327,7 @@ export class CopyMangaSourceProvider implements SourceProvider {
   private async fetchJson(url: string, caller?: AbortSignal): Promise<unknown> {
     return withRequestTimeout(this.timeoutMs, caller, async (signal) => {
       const response = await this.fetcher(url, {
-        method: "GET",
+        method: "GET", timeoutMs: this.timeoutMs,
         headers: {
           Accept: "application/json",
           "User-Agent": `COPY/${COPYMANGA_API_VERSION}`,

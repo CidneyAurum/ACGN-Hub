@@ -485,3 +485,13 @@ D:\ACGN\.work\normal-video-profile\Files\Library\Anime\「脑洞学生会！」�
 - 最终正常UI无CDP/注入，防护开启，15:10:59与发布重启15:12:39（UTC+8）均存活且无新增检测/处置事件；不据此抹去历史拦截或判断误报。
 - Vitest44文件/263通过；Rust62通过、2默认忽略（本地真实metadata审计另显式通过）；完整浏览器26通过，最终两窄修后另有BT专项3通过。并行检查曾内存分配失败，已记录并以受限并发顺序完成最终检查，不能把失败算通过。
 - [最终逐项证据](.work/v03-evidence/normal-bt-v033-final/verification-final.json)、[详细报告](docs/research/bt-download-v033.md)、[完成截图](.work/v03-evidence/normal-bt-v033-release/completed-after-release-restart.png)。桌面已更新至0.3.3并沿用原Data，用户任务/设置/文件及旧发布产物保留。
+
+## 漫画阅读与跨源对比
+
+验证基线为 GitHub 的 `2b3435d`。使用独立 Windows 配置目录，未访问原有书库。功能入口和数据范围见[漫画阅读](docs/comic-reader.md)。
+
+- `npm run verify` 通过类型检查、1,297 项单元测试和生产构建。
+- Playwright 的 comic-reader、manga-versions、manga-sources、mangadex-direct-work、local-book-shelf、local-viewer、mobile-layout、theme 和 resource-navigation-regressions 共 73 项通过。覆盖同号的卷与话、对比位置不覆盖进度、切换来源后笔记隔离、单独启用来源、备份合并与手机布局。
+- Windows 桌面程序用「久保同学」实测 Komiic 和热辣漫画。Komiic 返回 151 条分话及分卷记录，第 1 话前两页解码尺寸为 923 × 1300 和 1835 × 1285。重新加载后，从书架和作品详情都能恢复到第 2 页，保留页笔记。联网比较第一次热辣漫画请求失败，复测两源同为 923 × 1300，确认后切到热辣漫画。漫画柜 HTTPS 握手未成功，MangaDex 公网测试返回 HTML。漫画柜数据表解析和 MangaDex 目录选择使用固定样本验证。
+- 合成两页图片 ZIP 能打开，普通文本 ZIP 不登记。传书在回环连接上核对了 GET、HEAD 及错误路径，没有向真实手机发送文件。
+- `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib -- --test-threads=2` 在 Windows 通过 217 项，忽略 5 项。3 项目录别名用例在基线和修改后都失败，包括 `private_directory_alias_normalizes_new_and_restored_records_without_allowing_child_links`、`private_root_alias_download_publishes_to_canonical_path` 和 `organize_accepts_private_root_alias_and_rejects_outside_library_ancestor`。未改动这些用例或相关路径校验。

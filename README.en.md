@@ -66,7 +66,7 @@ Android downloads require the application to remain running. Native HTTP tasks s
 | --- | --- |
 | Bangumi / VNDB | Metadata, cover art, relationships and release records; not media downloads |
 | Mikan / AcgnX / custom RSS | Source-provided torrents, magnets and links; transfer speed depends on peers and the network |
-| MangaBZ / CopyManga / MangaDex | Accessible chapter images packaged as CBZ; languages depend on the source and chapter |
+| MangaBZ / CopyManga / Hot Manga / Komiic / MangaGui / MangaDex | [Online reading, page comparison, private notes](docs/comic-reader.md) and CBZ downloads for accessible chapters. Languages depend on the source and chapter. |
 | Wenku8 EPUB archive | Public per-volume EPUB files with illustrations; higher-quality available variants are preferred, withdrawn books cannot be downloaded |
 | LNovel | Publicly readable Chinese light-novel text, exported as TXT without illustrations |
 | Author-licensed novel (local addition) | The complete 283-chapter Traditional Chinese TXT edition of The Space Grimoire and the Young Mage, CC BY 4.0, with no illustrations. Disabled by default. |

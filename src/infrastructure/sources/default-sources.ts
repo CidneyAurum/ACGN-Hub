@@ -56,6 +56,9 @@ export const DEFAULT_RESOURCE_SOURCE_CONFIGS: readonly SourceConfig[] = [
     url: "https://shionlib.com", enabled: false,
     createdAt: "2026-10-31T00:00:00.000Z", updatedAt: "2026-10-31T00:00:00.000Z",
   },
+  { id: "builtin:komiic", type: "komiic", name: "Komiic", url: "https://komiic.com", enabled: false, createdAt: DEFAULT_SOURCE_TIMESTAMP, updatedAt: DEFAULT_SOURCE_TIMESTAMP },
+  { id: "builtin:manhuagui", type: "manhuagui", name: "漫画柜", url: "https://www.manhuagui.com", enabled: false, createdAt: DEFAULT_SOURCE_TIMESTAMP, updatedAt: DEFAULT_SOURCE_TIMESTAMP },
+  { id: "builtin:hot-manga", type: "copymanga", name: "热辣漫画", url: "https://api.2024manga.com", enabled: false, createdAt: DEFAULT_SOURCE_TIMESTAMP, updatedAt: DEFAULT_SOURCE_TIMESTAMP },
   { id: "builtin:mangabz", type: "mangabz", name: "MangaBZ · 中文日漫", url: "https://mangabz.com", enabled: false, createdAt: "2026-10-30T00:00:00.000Z", updatedAt: "2026-10-30T00:00:00.000Z" },
   {
     id: "builtin:public-video",

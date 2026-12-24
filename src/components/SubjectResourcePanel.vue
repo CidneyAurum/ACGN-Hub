@@ -26,7 +26,7 @@ const props = defineProps<{
   work?: string;
 }>();
 const emit = defineEmits<{
-  search: []; enable: [config: SourceConfig]; add: [resource: ResourceItem]; play: [resource: ResourceItem]; batch: []; toggle: [id: string]; toggleAll: [];
+  read: [resource: ResourceItem]; search: []; enable: [config: SourceConfig]; add: [resource: ResourceItem]; play: [resource: ResourceItem]; batch: []; toggle: [id: string]; toggleAll: [];
   "update:source": [value: string]; "update:keyword": [value: string]; "update:filter": [value: string]; "update:protocol": [value: string];
   "update:manualUrl": [value: string]; "update:manualTitle": [value: string]; manual: [];
   "update:galgameFilters": [value: GalgameResourceFilters];
@@ -170,6 +170,7 @@ function archiveEntries(resource: ResourceItem): string[] {
           <details v-if="sourceFiles(resource).length" class="resource-source-files"><summary>原站文件与校验信息</summary><p>以下为来源记录，不代表已校验本地下载文件。</p><ul><li v-for="(file, index) in sourceFiles(resource)" :key="index"><span>{{ file.name }}</span><code v-if="file.sha256">SHA-256 {{ file.sha256 }}</code><small v-else>来源未提供 SHA-256</small></li></ul><small v-if="Number(resource.metadata.fileCount) > 100">仅展开前 100 项；完整文件目录请查看原站。</small></details>
           <details v-if="archiveEntries(resource).length" class="resource-source-files"><summary>查看压缩包内目录</summary><p>以下为原站提供的包内文件列表，可用来核对平台和版本；不是独立下载项。</p><ul><li v-for="(entry, index) in archiveEntries(resource)" :key="index"><span>{{ entry }}</span></li></ul><small v-if="resource.metadata.archiveListTruncated">仅显示部分目录，完整列表请查看原站。</small></details>
         </div>
+        <button v-if="mediaType === 'manga' && resource.metadata.downloadMode === 'manga_cbz'" type="button" class="resource-play-button" @click="$emit('read', resource)">在线阅读</button>
         <button v-if="playableResourceIds?.has(resource.id)" class="resource-play-button" type="button" :disabled="!!openingOnline" @click="$emit('play', resource)">{{ openingOnline === resource.id ? '正在打开…' : '在线播放' }}</button>
         <button :disabled="!!adding || batchAdding || androidUnsupported(resource)" :aria-label="bookLabels.has(resource.id) ? (adding === resource.id ? '处理中…' : actionLabel(resource)) + ' ' + bookLabels.get(resource.id) : undefined" type="button" @click="$emit('add', resource)">{{ adding === resource.id ? '处理中…' : actionLabel(resource) }} <span>{{ resource.metadata.downloadMode === 'external_link' ? '↗' : '↓' }}</span></button>
       </article>

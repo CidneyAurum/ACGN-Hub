@@ -10,6 +10,7 @@ import { VndbReleaseSourceProvider } from "./vndb-release-source-provider";
 import { CopyMangaSourceProvider } from "./copymanga-source-provider";
 import { JmComicSourceProvider } from "./jmcomic-source-provider";
 import { MangaDexSourceProvider } from "./mangadex-source-provider";
+import { PublicComicSource } from "./public-comic-source";
 import { MangabzSourceProvider } from "./mangabz-source-provider";
 import { InternetArchiveSourceProvider } from "./internet-archive-source-provider";
 import { LNovelSourceProvider } from "./lnovel-source-provider";
@@ -29,9 +30,14 @@ export function createSourceProvider(config: SourceConfig, storedResources: Reso
     case "shionlib": provider = new ShionlibSourceProvider(config.url); break;
     case "letmoe": provider = new LetMoeSourceProvider(config.url); break;
     case "vndb_release": provider = new VndbReleaseSourceProvider({ apiUrl: config.url }); break;
-    case "copymanga": provider = new CopyMangaSourceProvider(config.url, { token: config.token }); break;
+    case "copymanga":
+      provider = new CopyMangaSourceProvider(config.url, {
+        token: config.token, ...(config.url === "https://api.2024manga.com" ? { timeoutMs: 16_000 } : {}),
+      });
+      break;
     case "jmcomic": provider = new JmComicSourceProvider(); break;
     case "mangadex": provider = new MangaDexSourceProvider(config.url); break;
+    case "manhuagui": case "komiic": provider = new PublicComicSource(config); break;
     case "mangabz": provider = new MangabzSourceProvider(config.url); break;
     case "archive": provider = new InternetArchiveSourceProvider(config.url); break;
     case "lnovel": provider = new LNovelSourceProvider(config.url); break;

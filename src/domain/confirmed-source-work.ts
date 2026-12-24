@@ -6,6 +6,8 @@ const workTypes = {
   wenku8_epub: "novel",
   mangadex: "manga",
   copymanga: "manga",
+  komiic: "manga",
+  manhuagui: "manga",
   mangabz: "manga",
 } as const;
 
@@ -27,6 +29,8 @@ const sourceItemIds: Record<ConfirmedSourceType, RegExp> = {
   wenku8_epub: /^[1-9]\d{0,8}$/,
   mangadex: /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,
   copymanga: /^[\p{L}\p{N}_-]{1,160}$/u,
+  komiic: /^[1-9]\d{0,11}$/,
+  manhuagui: /^[1-9]\d{0,11}$/,
   mangabz: /^[1-9]\d{0,11}$/,
 };
 

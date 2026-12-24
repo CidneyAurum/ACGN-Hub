@@ -1,6 +1,7 @@
 //! Read-only, revocable access to completed local media. Archive contents are
 //! never extracted and protocol URLs contain opaque sessions, never file paths.
-use crate::{downloaded_media::{validated_media, validated_media_path, ValidatedMediaPath}, image_format::ImageFormat};
+pub mod transfer;
+use crate::{downloaded_media::{validated_media_path, ValidatedMediaPath}, image_format::ImageFormat};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{hash_map::RandomState, HashMap};
@@ -288,6 +289,7 @@ fn inspect_local_media(target: LocalMediaCheck, include_content: bool) -> Option
         let extension = extension(&source.selected.path);
         let size = source.snapshot.size;
         let can_open = match extension.as_str() {
+            "zip" => size <= MAX_ARCHIVE_BYTES && list_comic_pages(&mut source.file).is_ok(),
             "cbz" | "epub" => size <= MAX_ARCHIVE_BYTES,
             "txt" => size <= MAX_TEXT_BYTES,
             other => video_mime(other).is_some(),
@@ -297,7 +299,7 @@ fn inspect_local_media(target: LocalMediaCheck, include_content: bool) -> Option
         source.validate_unchanged().ok()?;
         (source.snapshot, Some(digest))
     } else {
-        let path = validated_media(&target.path, &target.allowed_root).ok()?;
+        let path = validated_media_path(&target.path, &target.allowed_root).ok()?.path;
         let metadata = std::fs::metadata(path).ok()?;
         if !metadata.is_file() || metadata.len() == 0 { return None; }
         (FileSnapshot::from(&metadata), None)
@@ -352,7 +354,7 @@ fn decode_media(source: &mut OpenMedia, progress: Option<&Preparation>) -> Resul
     let size = source.snapshot.size;
     let mut epub = None;
     let mut text_sha256 = None;
-    let (content, kind, page_count, text) = if ext == "cbz" {
+    let (content, kind, page_count, text) = if matches!(ext.as_str(), "cbz" | "zip") {
         if size > MAX_ARCHIVE_BYTES { return Err("漫画归档超过 512 MB，无法在应用内阅读".into()); }
         let pages = list_comic_pages(&mut source.file)?;
         let count = pages.len();
@@ -1042,6 +1044,12 @@ mod tests {
     fn comic_pages_are_raw_images_and_session_close_revokes_access() {
         let _serial = TEST_SESSION_GUARD.lock().unwrap();
         let fixture = Fixture::new();
+        fixture.archive("images.zip", &[("page1.png", PNG)]);
+        let zipped = fixture.prepare("images.zip").unwrap();
+        assert_eq!(zipped.page_count, Some(1));
+        close_local_viewer(zipped.session_id).unwrap();
+        fixture.archive("other.zip", &[("game.txt", b"game data")]);
+        assert!(fixture.prepare("other.zip").is_err());
         fixture.archive("chapter.cbz", &[("vol2/page10.png", PNG), ("vol2/page2.png", PNG), ("notes.txt", b"notes")]);
         let prepared = fixture.prepare("chapter.cbz").unwrap();
         assert_eq!(prepared.kind, "comic");
