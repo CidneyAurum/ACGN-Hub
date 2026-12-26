@@ -495,7 +495,7 @@ test("滚动遇到失败页只在成功重试后记进度，已读页仍可返�
   await expect.poll(saved).toBe(1);
 });
 
-async function openDexTranslations(page: Page, languages: string[], viewport = { width: 360, height: 720 }) {
+async function openDexTranslations(page: Page, languages: string[], viewport = { width: 360, height: 720 }, englishChapter = "1") {
   await page.setViewportSize(viewport);
   await page.addInitScript(() => {
     localStorage.setItem("acgn-hub.source-configs.v1", JSON.stringify([{
@@ -509,7 +509,7 @@ async function openDexTranslations(page: Page, languages: string[], viewport = {
     const path = new URL(route.request().url()).pathname;
     if (path.startsWith("/at-home")) return route.fulfill({ json: { result: "ok", baseUrl: "https://img.example.test", chapter: { hash: "1", data: ["a.png"] } } });
     const data = path === "/manga" ? [work] : path.endsWith("/feed") ? languages.map((lang) => ({
-      id: "first-" + lang, attributes: { translatedLanguage: lang, volume: "1", chapter: "1", pages: 1 },
+      id: "first-" + lang, attributes: { translatedLanguage: lang, volume: "1", chapter: lang === "en" ? englishChapter : "1", pages: 1 },
     })) : work;
     return route.fulfill({ json: { result: "ok", data } });
   });
@@ -544,7 +544,7 @@ test("MangaDex 混合语言目录优先简中，允许明确选择英文", async
   await group.getByRole("button", { name: "英文" }).click();
   await page.getByRole("button", { name: "阅读英文版" }).click();
   await expect(page.locator(".reader-title")).toContainText("英文 · 第1话");
-  await page.getByRole("button", { name: "查找中文版" }).click();
+  await page.locator(".online-comic").getByRole("button", { name: "查找中文版", exact: true }).click();
   await page.getByLabel("MangaDex 章节", { exact: true }).selectOption({ index: 1 });
   const find = page.getByRole("dialog", { name: "查找中文版" });
   await expect(find.getByLabel("MangaDex 章节").locator("option")).toHaveCount(3);
@@ -591,4 +591,82 @@ test("电脑端从英文目录查找中文版，仅查中文源并在聚合搜�
   await expect(reader.getByRole("button", { name: "切换到单页翻页" })).toBeVisible();
   await expect(reader.getByRole("button", { name: "查找中文版" })).toHaveCount(0);
   expect(await reader.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
+test("筛选后阅读按钮只打开可见章节，空结果不能跳到其他话", async ({ page }) => {
+  await openCatalogue(page);
+  const start = page.locator(".book-actions .comic-primary");
+  const field = page.getByRole("searchbox", { name: "筛选漫画章节" });
+  const reader = page.locator(".online-comic");
+  await field.fill("999");
+  await expect(start).toBeDisabled();
+  await field.fill("2");
+  await expect(start).toContainText("第2话");
+  await start.click();
+  await expect(reader.locator("main img")).toHaveAttribute("alt", "第02话 第 1 页");
+  await reader.getByRole("button", { name: "返回" }).click();
+  await field.clear();
+  await page.getByRole("button", { name: "单行本" }).click();
+  await expect(start).toContainText("第1卷");
+  await start.click();
+  await expect(reader.locator("main img")).toHaveAttribute("alt", "第1卷 第 1 页");
+});
+
+test("换源遇到较短版本可选择有效起始页，不会反复请求缺失页", async ({ page }) => {
+  await openCatalogue(page, { pages: 5 });
+  await page.getByRole("button", { name: "开始阅读" }).click();
+  const reader = page.locator(".online-comic");
+  const field = reader.getByLabel("在线页码");
+  await field.fill("5");
+  await field.press("Enter");
+  await expect(reader.locator("main img")).toHaveAttribute("alt", "第01话 第 5 页");
+  await reader.getByRole("button", { name: /画质对比/ }).click();
+  const compare = reader.locator(".compare");
+  await compare.getByRole("button", { name: "联网比较并测速" }).click();
+  const alt = compare.locator("article").filter({ hasText: "热辣漫画" });
+  await expect(alt).toContainText("共 3 页");
+  await alt.getByRole("button", { name: "选择起始页" }).click();
+  const start = compare.getByLabel("起始页");
+  await expect(start).toHaveValue("1");
+  await expect(start).toHaveAttribute("max", "3");
+  await start.fill("4");
+  await expect(compare.getByRole("button", { name: "确认换源" })).toBeDisabled();
+  await start.fill("2");
+  await compare.getByRole("button", { name: "确认换源" }).click();
+  await expect(reader.locator("main img")).toHaveAttribute("alt", "第1话 第 2 页");
+});
+
+test("阅读途中启用中文源又取消换源，返回后保留原目录和进度", async ({ page }) => {
+  await openDexTranslations(page, ["en"], { width: 1280, height: 860 });
+  await page.getByRole("button", { name: "阅读英文版" }).click();
+  const reader = page.locator(".online-comic");
+  await reader.getByRole("button", { name: "查找中文版" }).click();
+  const find = page.getByRole("dialog", { name: "查找中文版" });
+  await find.getByRole("button", { name: "启用 Komiic 并搜索" }).click();
+  await expect(find.getByRole("button", { name: "选用此源" })).toBeEnabled();
+  await find.getByRole("button", { name: "关闭对比" }).click();
+  await reader.getByRole("button", { name: "返回" }).click();
+  await expect(page.locator(".book-heading")).toContainText("孤独摇滚！");
+  await expect(page.getByRole("button", { name: "续读英文版" })).toBeEnabled();
+});
+
+test("找中文时原站缺当前话仍能启用其他中文源，预览不改进度", async ({ page }) => {
+  await openDexTranslations(page, ["en", "zh"], { width: 360, height: 720 }, "0");
+  const languages = page.getByRole("group", { name: "章节语言" });
+  await languages.getByRole("button", { name: "英文" }).click();
+  await page.getByRole("button", { name: "阅读英文版" }).click();
+  const reader = page.locator(".online-comic");
+  await reader.getByRole("button", { name: "查找中文版" }).click();
+  const find = reader.locator(".compare");
+  await expect(find.getByText(/没有第 0 话/)).toBeVisible();
+  await find.getByRole("button", { name: "启用 Komiic 并搜索" }).click();
+  const row = find.locator("article").filter({ hasText: "Komiic" });
+  await row.getByRole("button", { name: "预览首话" }).click();
+  await row.getByRole("button", { name: "选用此源" }).click();
+  await expect(find.getByLabel("换源目标章节").locator("option:checked")).toHaveText("第01话");
+  await expect(find.getByRole("status")).toContainText("请核对起始位置");
+  await expect(find.getByLabel("起始页")).toHaveValue("1");
+  await find.getByRole("button", { name: "取消" }).click();
+  await find.getByRole("button", { name: "关闭对比" }).click();
+  await expect(reader.locator(".reader-title")).toContainText("英文 · 第0话");
 });

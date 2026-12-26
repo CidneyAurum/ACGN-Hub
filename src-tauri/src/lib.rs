@@ -1273,10 +1273,8 @@ fn prepare_organize_paths(
     if !declared_library.is_absolute() {
         return Err("Library 根目录必须是绝对路径".to_string());
     }
-    std::fs::create_dir_all(&declared_library)
-        .map_err(|error| format!("创建 Library 根目录失败：{error}"))?;
-    let library = std::fs::canonicalize(&declared_library)
-        .map_err(|error| format!("校验 Library 根目录失败：{error}"))?;
+    let library = safe_fs::create_canonical_dir(&declared_library, None)
+        .map_err(|error| format!("准备 Library 根目录失败：{error}"))?;
     let destination = std::path::PathBuf::from(&destination_path);
     let parent = destination
         .parent()
@@ -1295,16 +1293,8 @@ fn prepare_organize_paths(
         return Err("目标文件已存在，为避免覆盖已停止整理".to_string());
     }
 
-    let existing_parent = safe_fs::canonical_existing_ancestor(parent)?;
-    if !is_path_within(&library, &existing_parent) {
-        return Err("整理目标越出 Library 根目录，已拒绝整理".to_string());
-    }
-    std::fs::create_dir_all(parent).map_err(|error| format!("创建 Library 子目录失败：{error}"))?;
-    let canonical_parent =
-        std::fs::canonicalize(parent).map_err(|error| format!("校验整理目标目录失败：{error}"))?;
-    if !is_path_within(&library, &canonical_parent) {
-        return Err("整理目标越出 Library 根目录，已拒绝整理".to_string());
-    }
+    let canonical_parent = safe_fs::create_canonical_dir(parent, Some(&library))
+        .map_err(|error| format!("准备 Library 子目录失败：{error}"))?;
     let destination = canonical_parent.join(destination.file_name().ok_or("整理目标文件名无效")?);
     Ok(OrganizePaths { source, destination, incoming, library, already_present: false })
 }
@@ -2258,6 +2248,57 @@ mod tests {
         assert!(!source.exists());
         assert!(incoming.exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cbz_alias_creates_missing_roots_and_refuses_redirected_output_or_cleanup() {
+        use crate::safe_fs::{cleanup_manga_temp, create_manga_temp, output_path};
+        let temp = temporary_root();
+        let physical = temp.join("profile");
+        let alias = temp.join("alias");
+        std::fs::create_dir(&physical).unwrap();
+        directory_alias(&physical, &alias);
+        let incoming = alias.join("Files/Incoming");
+        let library = alias.join("Files/Library");
+        let chapter = incoming.join("漫画/分话/01");
+        let output = library.join("Books/漫画/第01话.cbz");
+        let incoming = incoming.to_str().unwrap();
+        let library = library.to_str().unwrap();
+        let source = create_manga_temp(incoming, chapter.to_str().unwrap()).unwrap();
+        assert_eq!(source, std::fs::canonicalize(&chapter).unwrap());
+        assert!(create_manga_temp(incoming, chapter.to_str().unwrap()).is_err());
+        let linked = physical.join("Files/Incoming/linked");
+        directory_alias(&source, &linked);
+        assert!(cleanup_manga_temp(incoming, linked.to_str().unwrap()).is_err());
+        assert!(source.is_dir());
+        remove_directory_alias(&linked);
+
+        let image = source.join("1.jpg");
+        std::fs::write(&image, JPEG_BODY).unwrap();
+        create_cbz(
+            vec![image.to_string_lossy().into_owned()],
+            output.to_string_lossy().into_owned(),
+            chapter.to_string_lossy().into_owned(),
+            incoming.to_owned(),
+            library.to_owned(),
+        ).unwrap();
+        assert!(!source.exists());
+        let saved = std::fs::read(&output).unwrap();
+        assert!(saved.starts_with(b"PK"));
+        assert!(output_path(library, output.to_str().unwrap(), "cbz").is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), saved);
+
+        let outside = temp.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let redirect = physical.join("Files/Library/other");
+        directory_alias(&outside, &redirect);
+        let escaped = alias.join("Files/Library/other/missing/chapter.cbz");
+        assert!(output_path(library, escaped.to_str().unwrap(), "cbz").is_err());
+        assert!(!outside.join("missing").exists());
+        remove_directory_alias(&redirect);
+        remove_directory_alias(&alias);
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

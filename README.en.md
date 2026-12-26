@@ -2,9 +2,9 @@
 
 A library for anime, manga, light novels and visual novels on Windows and Android. Discover works, compare sources, manage downloads and read your offline collection in one place.
 
-**[Windows x64 · 0.5.8](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.8)** · **[Android · 0.5.7](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.7)** · [中文](README.md)
+**[Windows x64 · 0.5.9](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.9)** · **[Android · 0.5.7](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.7)** · [中文](README.md)
 
-**Windows 0.5.8 brings Chinese-first manga discovery to the desktop.** Open More Tools → Manga Reader. Chinese sources appear first, and MangaDex defaults to Simplified Chinese where available, followed by Traditional Chinese. Click “找中文” on a foreign-language chapter to find existing Chinese editions and confirm the page before switching. Scroll vertically, compare pages and resume the selected edition. [Windows 0.5.8 user guide (Chinese)](docs/releases/v0.5.8-usage.md)
+**Windows 0.5.9 fixes file creation through directory junctions and improves manga navigation.** Open More Tools → Manga Reader. Reading now respects chapter filters. Use “找中文” to find existing Chinese editions, preview a first chapter when numbering differs, or choose a valid starting page for a shorter edition. [Windows 0.5.9 user guide (Chinese)](docs/releases/v0.5.9-usage.md)
 
 **Android 0.5.7 adds a manga shelf.** Open More → Manga Reader for multi-source search, continuous scrolling, page comparisons and source switching. Chinese sources appear first. Use “找中文” on a foreign-language chapter to find existing Chinese translations. Import CBZ / ZIP files, take private notes and export backups through the Android file picker. [Android 0.5.7 release](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.7)
 
@@ -37,7 +37,7 @@ Real final v0.5.0 APK captures from an independent **Android API 35 emulator**, 
 
 ## Start on Windows
 
-Download the **Windows x64 portable ZIP**, extract it completely to a writable folder, and run `START-PORTABLE.cmd`. The adjacent EXE uses the same `Data` folder when the `ACGN-HUB-PORTABLE` marker is present. To upgrade, close the old app, back up `Data`, and copy the entire folder into the new portable directory. [Windows 0.5.8 download](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.8)
+Download the **Windows x64 portable ZIP**, extract it completely to a writable folder, and run `START-PORTABLE.cmd`. The adjacent EXE uses the same `Data` folder when the `ACGN-HUB-PORTABLE` marker is present. To upgrade, close the old app, back up `Data`, and copy the entire folder into the new portable directory. [Windows 0.5.9 download](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.9)
 
 Microsoft Edge WebView2 Runtime is required. Normal use does not require Node.js, Rust or a separate aria2 installation. An NSIS installer is also provided. Windows builds target x64.
 
@@ -131,7 +131,7 @@ The script prints the paths to the APK, `native-debug-symbols.zip` and `compact-
 
 ## Verification and credits
 
-Windows 0.5.8 was tested with isolated profiles for language selection, switching sources and vertical scrolling. The suite passed 1,332 unit tests, 295 browser tests and one additional desktop regression. Native tests passed 222 cases with five ignored in a separate workspace temp directory. See the [verification record](VERIFICATION.md) for the system temp folder junction limitation.
+Windows 0.5.9 passed 224 native tests with five ignored, using the default Windows temporary directory. Tests included junctions, protection against overwrites and CBZ packaging. The portable upgrade restored a 0.5.8 reading position. [Verification record](VERIFICATION.md)
 
 An Android API 35 x86_64 emulator covered data preservation on upgrade, illustrated EPUB reading, and downloads for Android 0.5.3. [Android 0.5.3 verification scope (Chinese)](docs/releases/v0.5.3-usage.md#验证结果与范围)
 

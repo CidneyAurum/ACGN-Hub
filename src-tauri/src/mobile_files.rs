@@ -57,15 +57,7 @@ pub(crate) fn checked_private_path(
             Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Err(format!("{label}不存在或已移动")),
         };
-        let is_link = metadata.file_type().is_symlink();
-        #[cfg(windows)]
-        let is_link = {
-            use std::os::windows::fs::MetadataExt;
-            // Junctions are directory links too, even though is_symlink() does
-            // not classify their reparse tag as a symbolic link on Windows.
-            is_link || metadata.file_attributes() & 0x400 != 0
-        };
-        if is_link {
+        if crate::safe_fs::is_reparse(&metadata) {
             return Err(format!("{label}路径不能包含符号链接"));
         }
     }

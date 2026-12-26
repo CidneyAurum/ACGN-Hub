@@ -23,6 +23,7 @@ const needSource = computed(() => props.chineseOnly && !chinese.value.length && 
 const downloads = useLocalDownloadStore();
 interface Row {
   name: string; id: string; matches: ComicWork[]; book?: ComicBook; chapter?: ResourceItem;
+  measured?: { id: string; count: number }; suggested?: ResourceItem;
   sample?: PageImage; message?: string; loading?: boolean; taskId?: string; manual?: boolean; failed?: boolean;
 }
 const modal = ref<HTMLDialogElement>();
@@ -63,7 +64,14 @@ function panMove(event: PointerEvent) {
 }
 const candidate = ref<Row>();
 const start = ref(props.page);
-const validStart = computed(() => Number.isSafeInteger(start.value) && start.value >= 1 && start.value <= 2000);
+const startLimit = computed(() => {
+  const row = candidate.value;
+  if (!row?.chapter) return 2000;
+  // A preview from a different chapter says nothing about this one's page count.
+  const pages = row.measured?.id === row.chapter.id ? row.measured.count : Number(row.chapter.metadata.pages);
+  return Number.isSafeInteger(pages) && pages > 0 ? Math.min(pages, 2000) : 2000;
+});
+const validStart = computed(() => Number.isSafeInteger(start.value) && start.value >= 1 && start.value <= startLimit.value);
 const stale = ref(false);
 const switchedChapter = computed(() => {
   const item = candidate.value?.chapter;
@@ -127,6 +135,8 @@ async function run(row: Row, work?: ComicWork, chapter?: ResourceItem) {
   row.loading = true;
   row.message = "";
   row.failed = false;
+  row.measured = undefined;
+  row.suggested = undefined;
   row.sample?.release(); row.sample = undefined;
   try {
     if (!work) {
@@ -144,8 +154,24 @@ async function run(row: Row, work?: ComicWork, chapter?: ResourceItem) {
     }
     if (signal.aborted) return;
     row.chapter = chapter ?? uniqueChapter(chapterLabel(target.value), row.book.chapters);
-    if (!row.chapter) { row.message = "未能唯一匹配，请手选章节"; return; }
+    if (!row.chapter) {
+      const key = chapterKey(chapterLabel(target.value));
+      const sameNumber = key && row.book.chapters.some((c) => chapterKey(chapterLabel(c)) === key);
+      if (sameNumber) row.message = "有多个同号版本，请手选章节";
+      else if (key?.startsWith("chapter:")) {
+        row.message = "没有第 " + key.split(":")[1] + " 话，请手选章节";
+        if (props.chineseOnly) row.suggested = uniqueChapter("1", row.book.chapters);
+      } else row.message = "未能唯一匹配，请手选章节";
+      return;
+    }
     const descriptor = await requests.chapter(work, row.chapter, signal);
+    if (signal.aborted) return;
+    if (descriptor.pageCount < 1) throw new Error("该章节暂无可读图片");
+    row.measured = { id: row.chapter.id, count: descriptor.pageCount };
+    if (samplePage.value > descriptor.pageCount) {
+      row.message = "此章共 " + descriptor.pageCount + " 页，没有第 " + samplePage.value + " 页";
+      return;
+    }
     const sample = await requests.image(work, descriptor, samplePage.value, signal);
     if (signal.aborted) sample.release(); else row.sample = sample;
   } catch (cause) { if (!signal.aborted) { row.failed = true; row.message = comicError(cause); } }
@@ -165,8 +191,8 @@ function compare() {
     void run(row, active ? props.book.work : undefined, active && !props.chineseOnly ? target.value : undefined);
   }
 }
-async function findChinese() {
-  if (needSource.value && suggestion.value) {
+async function findChinese(addSource = false) {
+  if ((needSource.value || addSource) && suggestion.value) {
     await enable(suggestion.value);
     await nextTick();
   }
@@ -184,7 +210,7 @@ function choose(row: Row) {
   if (!row.book) return;
   const original = uniqueChapter(chapterLabel(props.current), row.book.chapters);
   candidate.value = { ...row, chapter: row.manual ? row.chapter : original ?? row.chapter };
-  start.value = props.page;
+  start.value = switchedChapter.value || props.page > startLimit.value ? 1 : props.page;
 }
 function confirm() {
   const row = candidate.value;
@@ -193,9 +219,9 @@ function confirm() {
     emit("switch", book, row.chapter, start.value);
   }
 }
-function selectChapter(row: Row, event: Event) {
-  const chapter = row.book?.chapters.find((r) => r.id === (event.target as HTMLSelectElement).value);
-  if (chapter) { row.manual = true; void run(row, row.book?.work, chapter); }
+function previewChapter(row: Row, id: string) {
+  const chapter = row.book?.chapters.find((r) => r.id === id);
+  if (chapter && !row.loading) { row.manual = true; void run(row, row.book?.work, chapter); }
 }
 onMounted(() => {
   modal.value?.showModal();
@@ -220,13 +246,14 @@ onBeforeUnmount(dispose);
       <p>当前读到 {{ book.work.source }} · {{ chapterLabel(current) }} · 第 {{ page }} 页</p>
       <div class="destination">
         <label>切换至 {{ candidate.name }}
-          <select v-model="candidate.chapter" aria-label="换源目标章节">
+          <select v-model="candidate.chapter" aria-label="换源目标章节" @change="start = 1">
             <option v-for="c in candidate.book.chapters" :key="c.id" :value="c">{{ chapterLabel(c) }}</option>
           </select>
         </label>
-        <label>起始页<input v-model.number="start" type="number" min="1" max="2000" /></label>
+        <label>起始页<input v-model.number="start" type="number" min="1" :max="startLimit" /></label>
       </div>
-      <p v-if="!validStart" class="failure" role="alert">请输入 1 到 2000 之间的整数页码。</p>
+      <p v-if="!validStart" class="failure" role="alert">请输入 1 到 {{ startLimit }} 之间的整数页码。</p>
+      <p v-else-if="page > startLimit" class="failure" role="status">目标章节只有 {{ startLimit }} 页，请确认起始页。</p>
       <p v-if="switchedChapter" class="failure" role="status">目标章节与当前进度无法自动对应，请核对起始位置。</p>
       <p>不同版本可能有插页或缺页，请核对章节和页码。笔记和下载会留在原版本。</p>
       <footer>
@@ -257,6 +284,10 @@ onBeforeUnmount(dispose);
         <label><input type="checkbox" :checked="store.state.includeDex" @change="store.save({ includeDex: !store.state.includeDex })" /> 包含 MangaDex</label>
         <small>{{ store.state.mode === "balanced" ? "像素 60% · 单页速度 40%" : store.state.mode === "quality" ? "按图片像素推荐" : "按单页速度推荐" }}，对比不改变阅读进度。</small>
       </div>
+      <div v-else-if="!chinese.length && suggestion && sameSourceChinese.length" class="criteria more-chinese">
+        <small>本站可能只收录了部分中文章节。</small>
+        <button type="button" :disabled="!!adding || !query.trim()" @click="findChinese(true)">启用 {{ suggestion.name }} 并搜索</button>
+      </div>
       <div class="comparison" :class="{ populated: first }">
         <section class="versions" aria-label="各来源结果">
           <p v-if="problem" class="failure" role="alert">{{ problem }}</p>
@@ -277,7 +308,7 @@ onBeforeUnmount(dispose);
                 <option disabled value="">选择作品</option>
                 <option v-for="work in row.matches" :key="work.itemId" :value="work.itemId">{{ work.title }} #{{ work.itemId }}</option>
               </select>
-              <select v-if="row.book" :value="row.chapter?.id ?? ''" :aria-label="row.name + ' 章节'" :disabled="row.loading" @change="selectChapter(row, $event)">
+              <select v-if="row.book" :value="row.chapter?.id ?? ''" :aria-label="row.name + ' 章节'" :disabled="row.loading" @change="previewChapter(row, ($event.target as HTMLSelectElement).value)">
                 <option disabled value="">选择章节</option><option v-for="c in row.book.chapters" :key="c.id" :value="c.id">{{ chapterLabel(c) }}</option>
               </select>
             </div>
@@ -286,6 +317,8 @@ onBeforeUnmount(dispose);
               <small v-else-if="row.message" class="failure">{{ row.message }}</small>
               <span v-else-if="row.sample">{{ row.sample.width }} × {{ row.sample.height }} <template v-if="row.sample.speed"> · {{ (row.sample.speed / 1048576).toFixed(2) }} MiB/s</template></span>
               <button v-if="row.failed" :aria-label="'重试 ' + row.name" @click="retryRow(row)"><AppIcon name="refresh" :size="14" />重试</button>
+              <button v-else-if="row.suggested" @click="previewChapter(row, row.suggested.id)">预览首话</button>
+              <button v-else-if="row.measured && samplePage > row.measured.count && !row.loading" @click="choose(row)">选择起始页</button>
               <button v-else-if="row.sample && (row.chapter || row.taskId)" :disabled="row.loading" @click="choose(row)">{{ row.taskId ? "打开本地版" : "选用此源" }}</button>
             </div>
           </article>
@@ -338,6 +371,8 @@ input:not([type=range],[type=checkbox]),select { width:100%; min-width:0; height
 .criteria select { width:auto; font-size:13px; height:34px }
 input[type=checkbox] { width:15px; height:15px; margin:0 }
 .criteria small { margin-left:auto }
+.more-chinese small { margin-left:0 }
+.more-chinese button { min-height:34px; color:var(--accent-deep); background:var(--accent-soft); border:none; padding:6px 10px; font-size:13px }
 .comparison { display:grid; padding:var(--pad); gap:18px; background:var(--surface-2); grid-template-columns:minmax(0,1fr) }
 .comparison.populated { grid-template-columns:minmax(312px,37%) minmax(0,1fr) }
 .versions { display:grid; gap:10px; align-content:start }

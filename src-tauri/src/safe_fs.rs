@@ -22,6 +22,20 @@ pub fn absolute_path(value: &str, label: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+pub(crate) fn is_reparse(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn has_parent_component(path: &Path) -> bool {
     path.components()
         .any(|part| matches!(part, Component::ParentDir))
@@ -75,17 +89,51 @@ pub fn canonical_existing_ancestor(path: &Path) -> Result<PathBuf, String> {
     fs::canonicalize(existing).map_err(|error| format!("校验现有父目录失败：{error}"))
 }
 
-fn create_parent_within(root: &Path, parent: &Path) -> Result<PathBuf, String> {
-    let existing = canonical_existing_ancestor(parent)?;
-    if !is_path_within(root, &existing) {
-        return Err("输出父目录越出允许根目录".to_string());
+/// Resolve the existing directory first. Some Windows volumes allow reads through
+/// a junction but fail exclusive creates beneath it with ERROR_FILE_EXISTS.
+/// Only the configured root is trusted. Check the physical boundary before
+/// creating anything, and recheck each component if a concurrent creator wins.
+pub(crate) fn create_canonical_dir(path: &Path, within: Option<&Path>) -> Result<PathBuf, String> {
+    if !path.is_absolute() || has_parent_component(path) {
+        return Err("目录必须是无 .. 片段的绝对路径".into());
     }
-    fs::create_dir_all(parent).map_err(|error| format!("创建输出目录失败：{error}"))?;
-    let parent = fs::canonicalize(parent).map_err(|error| format!("校验输出目录失败：{error}"))?;
-    if !is_path_within(root, &parent) {
-        return Err("输出目录越出允许根目录".to_string());
+    let check = |physical: &Path| -> Result<(), String> {
+        if within.is_some_and(|root| !is_path_within(root, physical)) {
+            return Err("输出父目录越出允许根目录".into());
+        }
+        if !physical.is_dir() {
+            return Err("指定的目录已被文件占用".into());
+        }
+        Ok(())
+    };
+    let mut existing = path;
+    let mut missing = Vec::new();
+    let mut physical = loop {
+        match fs::canonicalize(existing) {
+            Ok(dir) => break dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(existing.file_name().ok_or("目录缺少有效名称")?);
+                existing = existing.parent().ok_or("目录没有可用父目录")?;
+            }
+            Err(error) => return Err(format!("校验目录失败：{error}")),
+        }
+    };
+    check(&physical)?;
+    for name in missing.into_iter().rev() {
+        let next = physical.join(name);
+        match fs::create_dir(&next) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("创建目录失败：{error}")),
+        }
+        physical = fs::canonicalize(&next).map_err(|error| format!("校验新目录失败：{error}"))?;
+        check(&physical)?;
     }
-    Ok(parent)
+    let resolved = fs::canonicalize(path).map_err(|error| format!("复核目录失败：{error}"))?;
+    if resolved != physical {
+        return Err("目录位置已改变，请重试".into());
+    }
+    Ok(physical)
 }
 
 /// Only newly created, marked directories belong to the download operation.
@@ -93,10 +141,10 @@ pub fn create_manga_temp(incoming: &str, temporary: &str) -> Result<PathBuf, Str
     let root = absolute_path(incoming, "Incoming 根目录")?;
     let path = absolute_path(temporary, "漫画临时目录")?;
     require_child(&root, &path, "漫画临时目录")?;
-    fs::create_dir_all(&root).map_err(|error| format!("创建 Incoming 根目录失败：{error}"))?;
-    let root = fs::canonicalize(root).map_err(|error| format!("校验 Incoming 失败：{error}"))?;
+    let root = create_canonical_dir(&root, None)?;
     let parent = path.parent().ok_or("漫画临时目录缺少父目录")?;
-    create_parent_within(&root, parent)?;
+    let parent = create_canonical_dir(parent, Some(&root))?;
+    let path = parent.join(path.file_name().ok_or("漫画临时目录缺少名称")?);
     fs::create_dir(&path).map_err(|error| format!("漫画临时目录必须为新目录：{error}"))?;
     let canonical =
         fs::canonicalize(&path).map_err(|error| format!("校验漫画临时目录失败：{error}"))?;
@@ -119,11 +167,7 @@ pub fn cleanup_manga_temp(incoming: &str, temporary: &str) -> Result<(), String>
     if !path.exists() {
         return Ok(());
     }
-    if fs::symlink_metadata(&path)
-        .map_err(|error| error.to_string())?
-        .file_type()
-        .is_symlink()
-    {
+    if is_reparse(&fs::symlink_metadata(&path).map_err(|error| error.to_string())?) {
         return Err("拒绝清理符号链接临时目录".to_string());
     }
     let canonical =
@@ -140,7 +184,7 @@ pub fn ensure_manga_temp_owned(path: &Path) -> Result<(), String> {
     let marker = fs::symlink_metadata(path.join(TEMP_MARKER))
         .map_err(|_| "漫画临时目录缺少应用所有权标记".to_string())?;
     if !marker.is_file()
-        || marker.file_type().is_symlink()
+        || is_reparse(&marker)
         || marker.len() != TEMP_MARKER_CONTENT.len() as u64
         || fs::read(path.join(TEMP_MARKER)).map_err(|error| error.to_string())?
             != TEMP_MARKER_CONTENT
@@ -190,14 +234,14 @@ pub fn output_path(root: &str, output: &str, extension: &str) -> Result<PathBuf,
     {
         return Err(format!("输出文件必须使用 .{extension} 扩展名"));
     }
-    fs::create_dir_all(&root).map_err(|error| format!("创建输出根目录失败：{error}"))?;
-    let root = fs::canonicalize(root).map_err(|error| format!("校验输出根目录失败：{error}"))?;
+    let root = create_canonical_dir(&root, None)?;
     let parent = output.parent().ok_or("输出文件缺少父目录")?;
-    let parent = create_parent_within(&root, parent)?;
-    if output.exists() {
+    let parent = create_canonical_dir(parent, Some(&root))?;
+    let output = parent.join(output.file_name().ok_or("输出文件名无效")?);
+    if output.try_exists().map_err(|error| format!("校验输出文件失败：{error}"))? {
         return Err("输出文件已存在，为避免覆盖已停止写入".to_string());
     }
-    Ok(parent.join(output.file_name().ok_or("输出文件名无效")?))
+    Ok(output)
 }
 
 /// Publish a complete file atomically without replacing an existing destination.

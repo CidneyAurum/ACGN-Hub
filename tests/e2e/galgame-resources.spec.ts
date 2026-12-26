@@ -30,7 +30,9 @@ test("a Galgame alias reaches the correct source work; external pages have usefu
   await panel.getByRole("searchbox", { name: "筛选资源" }).fill("原生");
   await expect(panel.locator(".subject-resource-item")).toHaveCount(1);
   await panel.getByRole("button", { name: /打开来源/ }).click();
-  expect(await page.evaluate(() => (window as unknown as { galOpened: string[] }).galOpened)).toEqual(["https://www.kungal.com/galgame/resource/64056"]);
+  // The source and work binding are rechecked asynchronously before opening the URL.
+  await expect.poll(() => page.evaluate(() => (window as unknown as { galOpened: string[] }).galOpened))
+    .toEqual(["https://www.kungal.com/galgame/resource/64056"]);
   expect(mockNetwork.calls.filter((call) => call.method === "aria2.addUri")).toEqual([]);
   expect(paths.some((path) => path.includes("downloads"))).toBe(false);
   await page.reload();

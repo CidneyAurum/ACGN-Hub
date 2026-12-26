@@ -122,21 +122,13 @@ const lastRead = computed(() => {
 const entries = computed(() => (chapters.value?.chapters ?? []).map((item) => {
   const label = chapterLabel(item);
   const key = chapterKey(label);
-  return { item, label, language: chapterLanguage(item), category: key?.startsWith("chapter:") ? "分话" : key ? "单行本" : "其他" };
+  return { item, label, key, language: chapterLanguage(item), category: key?.startsWith("chapter:") ? "分话" : key ? "单行本" : "其他" };
 }));
 const multilingual = computed(() => chapters.value?.chapters[0]?.sourceId.startsWith("mangadex:"));
 const languages = computed(() => [...new Set(entries.value.map((e) => e.language).filter(Boolean))]);
 const hasChinese = computed(() => entries.value.some((e) => isChineseChapter(e.item)));
 const language = ref("");
 const byLanguage = computed(() => entries.value.filter((e) => !language.value || e.language === language.value));
-const startChapter = computed(() => byLanguage.value.find((e) => e.item.id === lastRead.value?.resourceId)
-  ?? byLanguage.value.find((e) => e.category === "分话") ?? byLanguage.value[0]);
-const startLabel = computed(() => {
-  const first = startChapter.value;
-  const resume = first && first.item.id === lastRead.value?.resourceId;
-  if (multilingual.value && first?.language) return (resume ? "续读" : "阅读") + first.language + "版";
-  return resume ? "接着读" : "开始阅读";
-});
 function changeLanguage(value: string) {
   language.value = value;
   group.value = "全部";
@@ -160,6 +152,26 @@ const shown = computed(() => {
   const items = byLanguage.value.filter(({ category, label }) =>
     (group.value === "全部" || group.value === category) && matchesComicChapter(label, filter.value));
   return descending.value ? items.reverse() : items;
+});
+// A filtered catalogue must never start or resume an invisible chapter.
+const narrowed = computed(() => !!filter.value.trim() || group.value !== "全部");
+const startChapter = computed(() => {
+  const choices = narrowed.value ? shown.value : byLanguage.value;
+  const resume = choices.find((e) => e.item.id === lastRead.value?.resourceId);
+  if (resume || narrowed.value) return resume ?? choices[0];
+  return choices.find((e) => e.category === "分话") ?? choices[0];
+});
+const startLabel = computed(() => {
+  const first = startChapter.value;
+  if (!first) return "无匹配章节";
+  const resume = first.item.id === lastRead.value?.resourceId;
+  if (narrowed.value) {
+    const unit = first.key?.split(":");
+    if (unit) return (resume ? "续读" : "阅读") + (multilingual.value ? first.language + " " : "")
+      + "第" + unit[1] + (unit[0] === "volume" ? "卷" : "话");
+  }
+  if (multilingual.value && first.language) return (resume ? "续读" : "阅读") + first.language + "版";
+  return resume ? "接着读" : "开始阅读";
 });
 watch(shown, () => { if (chapterList.value) chapterList.value.scrollTop = 0; });
 function clearSearch() {
@@ -212,11 +224,20 @@ function reset() {
   lookup.value = ""; results.value = []; chapters.value = undefined;
 }
 let initialized = false;
-watch(() => JSON.stringify(enabled.value.map((c) => [c.id, c.connectionRevision, c.endpointRevision]).sort()), () => {
-  if (!initialized) return;
+function sourceKey(source: typeof enabled.value[number]) {
+  return JSON.stringify([source.id, source.connectionRevision, source.endpointRevision]);
+}
+watch(() => enabled.value.map(sourceKey).sort(), (keys, previous) => {
+  if (!initialized || (keys.length === previous.length && keys.every((key, i) => key === previous[i]))) return;
+  // Enabling another provider from the reader invalidates the search results,
+  // but closing the picker should still return to the unchanged edition.
+  const active = reader.value && chapters.value;
+  const source = active && enabled.value.find((c) => c.id === active.work.configId);
+  const preserve = source && previous.includes(sourceKey(source));
   if (selected.value && !enabled.value.some((config) => config.id === selected.value)) selected.value = "";
   if (!chinese.value.length || !enabled.value.some((c) => c.type === "mangadex")) chineseOnly.value = false;
   reset();
+  if (preserve) chapters.value = active;
 });
 onMounted(async () => {
   local.initialize();
@@ -440,7 +461,7 @@ async function restore(event: Event) {
         <button class="comic-close" :aria-label="lookup ? '返回搜索结果' : '收起目录'" :title="lookup ? '返回搜索结果' : '收起目录'" @click="chapters = undefined"><AppIcon name="close" /></button>
         <div class="book-actions">
           <button @click="details(chapters)">作品详情与下载</button>
-          <button class="comic-primary" @click="startReading(chapters)"><AppIcon name="manga" :size="16" />{{ startLabel }}</button>
+          <button class="comic-primary" :disabled="!startChapter" @click="startReading(chapters)"><AppIcon name="manga" :size="16" />{{ startLabel }}</button>
         </div>
       </header>
       <div v-if="multilingual" class="chapter-languages">
@@ -449,12 +470,11 @@ async function restore(event: Event) {
           <button v-for="lang in languages" :key="lang" :aria-pressed="language === lang" @click="changeLanguage(lang)">{{ lang }}</button>
         </div>
         <small v-else-if="hasChinese">{{ languages[0] }}版</small>
-        <template v-if="!hasChinese">
-          <small>此版本暂无中文章节{{ languages.length ? "，仅有" + languages.join("、") : "" }}</small>
-          <button v-if="chinese.length || suggestion" class="text-link" :disabled="!!adding" @click="searchChinese">
-            {{ chinese.length ? "查找中文版" : "启用 " + suggestion?.name + " 查找中文版" }}<AppIcon name="right" :size="14" />
-          </button>
-        </template>
+        <small v-if="!hasChinese">此版本暂无中文章节{{ languages.length ? "，仅有" + languages.join("、") : "" }}</small>
+        <button v-if="(chinese.length || suggestion) && (!hasChinese || languages.length > 1)"
+          class="text-link" :disabled="!!adding" @click="searchChinese">
+          {{ chinese.length ? (hasChinese ? "查找其他中文源" : "查找中文版") : "启用 " + suggestion?.name + " 查找中文版" }}<AppIcon name="right" :size="14" />
+        </button>
       </div>
       <div class="chapter-tools">
         <div v-if="sections.length > 2" class="categories" role="group" aria-label="章节分类">
@@ -473,7 +493,9 @@ async function restore(event: Event) {
           {{ compactChapter(item) }}
           <small v-if="multilingual">{{ chapterLanguage(item) }}{{ item.volume != null ? " · 卷" + item.volume : "" }}</small>
         </button>
-        <p v-if="!shown.length">没有符合条件的章节。</p>
+        <p v-if="!shown.length">没有符合条件的章节。
+          <button v-if="narrowed" class="text-link" @click="changeLanguage(language)">清除章节筛选</button>
+        </p>
       </div>
     </section>
     <section v-else-if="lookup && results.length" class="catalogue search-results" aria-label="漫画搜索结果">

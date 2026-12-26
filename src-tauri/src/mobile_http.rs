@@ -194,9 +194,13 @@ fn private_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| error.to_string())?
         .join("files")
         .join("Files");
-    fs::create_dir_all(root.join(".http-tasks"))
-        .map_err(|error| format!("创建下载控制目录失败：{error}"))?;
-    fs::canonicalize(&root).map_err(|error| format!("校验应用下载目录失败：{error}"))?;
+    let physical = safe_fs::create_canonical_dir(&root, None)?;
+    if let Err(error) = fs::create_dir(physical.join(".http-tasks")) {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(format!("创建下载控制目录失败：{error}"));
+        }
+    }
+    control_root(&root)?;
     // Keep the native-declared spelling too: /data/user/0 can alias /data/data.
     // destination() accepts only this trusted root or its canonical spelling.
     Ok(root)
@@ -253,11 +257,27 @@ fn normalize_record_destination(root: &Path, record: &mut Record) -> Result<Path
     Ok(target)
 }
 
+// Keep the declared root for interpreting old records, but access internal
+// files via its physical spelling. A link below that root is never trusted.
+fn control_root(root: &Path) -> Result<PathBuf, String> {
+    let physical = fs::canonicalize(root).map_err(|error| format!("校验下载根目录失败：{error}"))?;
+    let metadata = fs::symlink_metadata(physical.join(".http-tasks"))
+        .map_err(|error| format!("读取下载控制目录失败：{error}"))?;
+    if !metadata.is_dir() || safe_fs::is_reparse(&metadata) {
+        return Err("下载控制目录必须是普通目录".into());
+    }
+    Ok(physical)
+}
+
 fn record_path(root: &Path, id: &str) -> PathBuf {
     root.join(".http-tasks").join(format!("{id}.json"))
 }
 fn partial_path(root: &Path, id: &str) -> PathBuf {
     root.join(".http-tasks").join(format!("{id}.part"))
+}
+
+fn checked_partial(root: &Path, id: &str) -> Result<PathBuf, String> {
+    Ok(partial_path(&control_root(root)?, id))
 }
 
 fn persist(root: &Path, record: &Record) -> Result<(), String> {
@@ -273,9 +293,10 @@ fn record_bytes(record: &Record) -> Result<Vec<u8>, String> {
 }
 
 fn persist_record_bytes(root: &Path, id: &str, bytes: &[u8]) -> Result<(), String> {
-    let path = record_path(root, id);
+    let root = control_root(root)?;
+    let path = record_path(&root, id);
     if fs::symlink_metadata(&path)
-        .is_ok_and(|metadata| !metadata.is_file() || metadata.file_type().is_symlink())
+        .is_ok_and(|metadata| !metadata.is_file() || safe_fs::is_reparse(&metadata))
     {
         return Err("下载控制文件不是普通文件".into());
     }
@@ -288,12 +309,13 @@ fn persist_record_bytes(root: &Path, id: &str, bytes: &[u8]) -> Result<(), Strin
             .as_nanos(),
         NONCE.fetch_add(1, Ordering::Relaxed)
     ));
+    // Only a successfully created staging file belongs to this write.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| format!("创建下载进度临时文件失败：{error}"))?;
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|error| error.to_string())?;
         file.write_all(bytes).map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
         drop(file);
@@ -354,7 +376,7 @@ fn replace_record_file_with_wait(
         };
         if !matches!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION))
             || fs::symlink_metadata(target).is_ok_and(|metadata| {
-                metadata.permissions().readonly() || !metadata.is_file() || metadata.file_type().is_symlink()
+                metadata.permissions().readonly() || !metadata.is_file() || safe_fs::is_reparse(&metadata)
             })
         {
             return Err(error);
@@ -369,8 +391,8 @@ fn same_published_file(part: &Path, target: &Path) -> Result<bool, String> {
     let right = fs::symlink_metadata(target).map_err(|error| error.to_string())?;
     if !left.is_file()
         || !right.is_file()
-        || left.file_type().is_symlink()
-        || right.file_type().is_symlink()
+        || safe_fs::is_reparse(&left)
+        || safe_fs::is_reparse(&right)
         || left.len() != right.len()
     {
         return Ok(false);
@@ -406,7 +428,7 @@ fn same_published_file(part: &Path, target: &Path) -> Result<bool, String> {
 fn publication_identity(path: &Path) -> Result<PublicationIdentity, String> {
     use std::os::unix::fs::MetadataExt;
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
+    if !metadata.is_file() || safe_fs::is_reparse(&metadata) {
         return Err("发布文件不是普通文件".into());
     }
     Ok(PublicationIdentity {
@@ -437,7 +459,7 @@ fn recover_publication(root: &Path, record: &mut Record) -> Result<bool, String>
     {
         return Ok(false);
     }
-    let part = partial_path(root, &record.id);
+    let part = checked_partial(root, &record.id)?;
     let target = destination(root, record)?;
     #[cfg(target_os = "android")]
     if !part.exists() {
@@ -458,7 +480,7 @@ fn recover_publication(root: &Path, record: &mut Record) -> Result<bool, String>
         Err(error) => return Err(error.to_string()),
     };
     if !metadata.is_file()
-        || metadata.file_type().is_symlink()
+        || safe_fs::is_reparse(&metadata)
         || metadata.len() != record.status.total_bytes
     {
         return Err("发布恢复时临时文件不完整，未认定为已完成".into());
@@ -494,7 +516,7 @@ fn cleanup_completed_partial(root: &Path, record: &Record) -> Result<bool, Strin
     if record.status.state != "completed" {
         return Ok(false);
     }
-    let part = partial_path(root, &record.id);
+    let part = checked_partial(root, &record.id)?;
     if !part.exists() {
         return Ok(false);
     }
@@ -540,7 +562,8 @@ fn headers(raw: Option<HashMap<String, String>>) -> Result<HashMap<String, Strin
 }
 
 fn read_record(root: &Path, id: &str) -> Result<Record, String> {
-    let path = record_path(root, id);
+    let root = control_root(root)?;
+    let path = record_path(&root, id);
     let metadata = fs::symlink_metadata(&path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             "没有找到安卓下载记录；请从资源页重新添加".to_string()
@@ -549,7 +572,7 @@ fn read_record(root: &Path, id: &str) -> Result<Record, String> {
         }
     })?;
     if !metadata.is_file()
-        || metadata.file_type().is_symlink()
+        || safe_fs::is_reparse(&metadata)
         || metadata.len() > MAX_RECORD_BYTES as u64
     {
         return Err("安卓下载记录无效".into());
@@ -610,7 +633,7 @@ fn restore_record(root: &Path, id: &str) -> Result<Record, String> {
     let _ = cleanup_completed_partial(root, &record);
     if record.status.state == "cancelled" {
         // Cancellation was already committed before the previous process quit.
-        let _ = fs::remove_file(partial_path(root, id));
+        let _ = fs::remove_file(checked_partial(root, id)?);
     }
     if matches!(
         record.status.state.as_str(),
@@ -619,7 +642,7 @@ fn restore_record(root: &Path, id: &str) -> Result<Record, String> {
         record.status.state = "paused".into();
         record.status.stage = "queued_engine".into();
         record.status.error = Some("应用曾退出，前台下载已暂停；点击继续可断点续传".into());
-        record.status.completed_bytes = fs::metadata(partial_path(root, id))
+        record.status.completed_bytes = fs::metadata(checked_partial(root, id)?)
             .map(|metadata| metadata.len())
             .unwrap_or(0);
     }
@@ -654,7 +677,9 @@ fn launch(task: Arc<Task>, replacement: Option<reqwest::Url>) -> Result<Status, 
                 record.status.state = if control == 2 { "cancelled" } else { "paused" }.into();
                 record.status.error = None;
                 if control == 2 {
-                    let _ = fs::remove_file(partial_path(&task.root, &record.id));
+                    if let Ok(part) = checked_partial(&task.root, &record.id) {
+                        let _ = fs::remove_file(part);
+                    }
                 }
             } else if let Err(error) = result {
                 record.status.state = "failed".into();
@@ -817,7 +842,7 @@ async fn transfer_with_retries(task: &Task, base_delay: Duration) -> Result<(), 
                     if task.control.load(Ordering::Acquire) != 0 {
                         return Ok(());
                     }
-                    let offset = match fs::metadata(partial_path(&task.root, &record.id)) {
+                    let offset = match fs::metadata(checked_partial(&task.root, &record.id)?) {
                         Ok(metadata) => metadata.len(),
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
                         Err(error) => return Err(format!("读取下载断点失败：{error}")),
@@ -867,9 +892,9 @@ async fn transfer_once(task: &Task, preserve_partial: bool) -> Result<(), Transf
     if target.exists() {
         return Err("目标文件已存在，未覆盖；请修改文件名后重试".into());
     }
-    let part = partial_path(&task.root, &record.id);
+    let part = checked_partial(&task.root, &record.id)?;
     if fs::symlink_metadata(&part)
-        .is_ok_and(|metadata| !metadata.is_file() || metadata.file_type().is_symlink())
+        .is_ok_and(|metadata| !metadata.is_file() || safe_fs::is_reparse(&metadata))
     {
         return Err("下载临时文件无效".into());
     }
@@ -1394,7 +1419,8 @@ async fn stop_task(task: Arc<Task>, cancel: bool) -> Result<Status, String> {
         stopped.status.speed_bytes_per_second = 0;
         stopped.status.connections = 0;
         stopped.status.error = None;
-        stopped.status.completed_bytes = fs::metadata(partial_path(&task.root, &record.id))
+        let part = checked_partial(&task.root, &record.id)?;
+        stopped.status.completed_bytes = fs::metadata(&part)
             .map(|metadata| metadata.len())
             .unwrap_or(record.status.completed_bytes);
         persist(&task.root, &stopped)?;
@@ -1402,7 +1428,7 @@ async fn stop_task(task: Arc<Task>, cancel: bool) -> Result<Status, String> {
         task.control
             .store(if cancel { 2 } else { 1 }, Ordering::Release);
         if cancel && !task.running.load(Ordering::Acquire) {
-            let _ = fs::remove_file(partial_path(&task.root, &record.id));
+            let _ = fs::remove_file(part);
         }
     }
     task.changed.notify_one();
@@ -1675,6 +1701,28 @@ mod tests {
     #[cfg(windows)]
     fn remove_directory_alias(alias: &Path) {
         fs::remove_dir(alias).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn redirected_control_directory_cannot_receive_or_restore_a_download_record() {
+        let task = fixture("https://example.org/archive.zip".into(), 0);
+        let record = task.record.lock().unwrap().clone();
+        let external = task.root.with_extension("other-journals");
+        let control = task.root.join(".http-tasks");
+        fs::rename(&control, &external).unwrap();
+        directory_alias(&external, &control);
+        assert!(persist(&task.root, &record).is_err());
+        assert!(fs::read_dir(&external).unwrap().next().is_none());
+        let foreign = external.join(format!("{}.json", record.id));
+        let bytes = record_bytes(&record).unwrap();
+        fs::write(&foreign, &bytes).unwrap();
+        assert!(read_record(&task.root, &record.id).is_err());
+        assert_eq!(fs::read(&foreign).unwrap(), bytes);
+        remove_directory_alias(&control);
+        fs::remove_file(foreign).unwrap();
+        fs::remove_dir(external).unwrap();
+        fs::remove_dir(task.root.as_path()).unwrap();
     }
 
     #[cfg(any(unix, windows))]

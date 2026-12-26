@@ -1,6 +1,6 @@
 //! Completed-file renaming coordinated with the application's own SQLite pool.
 //! A durable identity-bearing journal bridges the filesystem/SQLite crash window.
-use crate::safe_fs::{absolute_path, is_path_within, require_child, sha256_reader, AtomicOutput};
+use crate::safe_fs::{absolute_path, is_path_within, is_reparse, require_child, sha256_reader, AtomicOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{Row, SqlitePool};
@@ -323,19 +323,6 @@ fn checked_task_root(task: &Task) -> Result<PathBuf, String> {
         }
     }
     Ok(root)
-}
-fn is_reparse(metadata: &std::fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    false
 }
 fn reject_reparse_path(path: &Path) -> Result<(), String> {
     for ancestor in path.ancestors() {

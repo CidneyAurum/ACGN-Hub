@@ -2,9 +2,9 @@
 
 为喜欢的故事留一个位置。面向 Windows 与 Android 的动画、漫画、轻小说与 Galgame 收藏工作台，将作品发现、资源检索、下载整理和离线阅读放在一起。
 
-**[Windows x64 · 0.5.8](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.8)** · **[Android · 0.5.7](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.7)** · [English](README.en.md)
+**[Windows x64 · 0.5.9](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.9)** · **[Android · 0.5.7](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.7)** · [English](README.en.md)
 
-**Windows 0.5.8 支持优先找中文版。** 从「更多工具 → 漫画阅读」打开书架。搜索时优先显示中文源，MangaDex 多语言目录优先简中、其次繁中。在外语阅读器点「找中文」可匹配同一话的现有译本，核对页码后换源。支持滚轮上下阅读、比较画质和分版本续读。[Windows 0.5.8 使用指南](docs/releases/v0.5.8-usage.md)
+**Windows 0.5.9 修复目录联接下的文件创建和漫画选章问题。** 在「更多工具 → 漫画阅读」筛选话数或单行本后，阅读按钮只打开筛选范围内的章节。点「找中文」时可以预览缺号作品的首话，换到较短的译本可以重选起始页。[Windows 0.5.9 使用指南](docs/releases/v0.5.9-usage.md)
 
 **Android 0.5.7 新增漫画书架。** 从「更多 → 漫画阅读」聚合搜索、上下滚动、比较页图和换源。优先显示中文源，遇到外语章节可点「找中文」查找已有译本。支持从手机导入 CBZ / ZIP、保存私人笔记和导出备份。[漫画使用指南](docs/comic-reader.md) · [Android 0.5.7 下载](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.7)
 
@@ -38,7 +38,7 @@
 
 ## 下载与首次启动
 
-下载 **Windows x64 便携 ZIP**，完整解压到可写目录后运行 `START-PORTABLE.cmd`。便携目录中的 EXE 也会通过 `ACGN-HUB-PORTABLE` 标记使用同一个 `Data`。升级前请退出旧版，备份 `Data` 并整体复制到新版目录。[Windows 0.5.8 下载](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.8)
+下载 **Windows x64 便携 ZIP**，完整解压到可写目录后运行 `START-PORTABLE.cmd`。便携目录中的 EXE 也会通过 `ACGN-HUB-PORTABLE` 标记使用同一个 `Data`。升级前请退出旧版，备份 `Data` 并整体复制到新版目录。[Windows 0.5.9 下载](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.9)
 
 需要 Microsoft Edge WebView2 Runtime；普通使用无需安装 Node.js、Rust 或独立 aria2。NSIS 安装包作为另一种分发方式提供。Windows 发布架构为 x64。
 
@@ -162,12 +162,13 @@ powershell -NoProfile -File .\src-tauri\scripts\build-android.ps1 -CompactDebug
 
 ## 验证与文档
 
-Windows 0.5.8 已在独立资料目录实测中文优先、跨源匹配和滚轮阅读。前端 1,332 项单元测试、295 项全量界面回归及新增桌面用例通过。Windows 原生测试在项目独立临时目录下通过 222 项，默认跳过 5 项。系统临时目录中的目录联接限制详见[验证记录](VERIFICATION.md)。
+Windows 0.5.9 已在系统默认临时目录验证目录联接、文件防覆盖和漫画打包。224 项原生测试通过，5 项默认忽略。已验证从 0.5.8 便携资料恢复中文阅读进度。[验证记录](VERIFICATION.md)
 
 Android 0.5.3 在 API 35 x86_64 模拟器中验证升级保留、EPUB 图文阅读及下载。[Android 0.5.3 验证范围](docs/releases/v0.5.3-usage.md#验证结果与范围)
 
 | 文档 | 内容 |
 | --- | --- |
+| [0.5.9 Windows 使用指南](docs/releases/v0.5.9-usage.md) | 目录联接修复、按筛选阅读、预览首话和起始页校验 |
 | [0.5.8 Windows 使用指南](docs/releases/v0.5.8-usage.md) | 中文优先、查找中文版、换源、滚动阅读与便携升级 |
 | [0.5.5 Windows 使用指南](docs/releases/v0.5.5-usage.md) | 便携升级、本地书架与找回、书签批注、离线搜索和资料备份 |
 | [0.5.4 Windows 使用指南](docs/releases/v0.5.4-usage.md) | 便携升级、作品译名、下载整理与阅读续接 |
