@@ -208,10 +208,10 @@ export class CopyMangaSourceProvider implements SourceProvider {
     });
   }
 
-  async prepareMangaDownload(resourceId: string) {
+  async prepareMangaDownload(resourceId: string, signal?: AbortSignal) {
     const entry = this.chapters.get(resourceId);
     if (!entry) throw new Error("拷贝漫画章节已过期，请重新刷新来源");
-    const response = await this.fetchChapterDetail(entry.pathWord, entry.chapter.uuid);
+    const response = await this.fetchChapterDetail(entry.pathWord, entry.chapter.uuid, signal);
     const parsed = chapterDetailResponseSchema.safeParse(response);
     if (!parsed.success || parsed.data.code !== 200 || !parsed.data.results?.chapter) {
       throw new Error("拷贝漫画章节详情不可用；请先在来源管理中完成账号登录，或检查该章节是否需要会员权限");
@@ -305,18 +305,19 @@ export class CopyMangaSourceProvider implements SourceProvider {
     return `${this.apiOrigins[0]}/api/v3/comic/${encodeURIComponent(pathWord)}/chapter/${encodeURIComponent(uuid)}?platform=3&_update=true`;
   }
 
-  private async fetchChapterDetail(pathWord: string, uuid: string): Promise<unknown> {
+  private async fetchChapterDetail(pathWord: string, uuid: string, signal?: AbortSignal): Promise<unknown> {
     let lastError = "拷贝漫画章节详情请求失败";
     for (const origin of this.apiOrigins) {
       for (const version of ["", "2"]) {
         try {
           const suffix = version ? `chapter${version}` : "chapter";
           const url = `${origin}/api/v3/comic/${encodeURIComponent(pathWord)}/${suffix}/${encodeURIComponent(uuid)}?platform=3&_update=true`;
-          const response = await this.fetchJson(url);
+          const response = await this.fetchJson(url, signal);
           const parsed = chapterDetailResponseSchema.safeParse(response);
           if (parsed.success && parsed.data.code === 200 && parsed.data.results?.chapter) return response;
           lastError = "拷贝漫画章节详情响应无效";
         } catch (cause) {
+          throwIfAborted(signal);
           lastError = cause instanceof Error ? cause.message : lastError;
         }
       }

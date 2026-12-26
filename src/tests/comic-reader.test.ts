@@ -1,9 +1,11 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
+import { createPinia } from "pinia";
 import lz from "lz-string";
-import { chapterKey, comicKey, comicSequence, recommend, uniqueChapter } from "@/domain/comic-reader";
-import { mergeComicData, noteAt, noteKey, noteMarkdown } from "@/stores/comic-reader";
+import { chapterKey, comicKey, comicSequence, matchesComicChapter, recommend, uniqueChapter } from "@/domain/comic-reader";
+import { mergeComicData, noteAt, noteKey, noteMarkdown, useComicReader } from "@/stores/comic-reader";
 import { PublicComicSource, cabinetPages } from "@/infrastructure/sources/public-comic-source";
 import type { ResourceItem } from "@/domain/resource";
+import { onlineImage } from "@/infrastructure/manga/comic-pages";
 import { singleMatch } from "@/infrastructure/manga/comic-catalogue";
 import { bookContentKey } from "@/domain/local-book-library";
 
@@ -85,5 +87,62 @@ describe("public comic adapters", () => {
     restored.restoreResource(items[0]);
     expect((await restored.prepareMangaDownload(items[0].id)).imageUrls[0]).toContain("/p/01.jpg");
     expect(() => new PublicComicSource({ ...config, url: "https://other.example" })).toThrow();
+  });
+});
+
+describe("漫画筛选和连续阅读", () => {
+  it.each([
+    ["第01话", "第1話", true], ["第12话", "1", false], ["第101話", "01", false],
+    ["第01卷", "1话", false], ["第01卷", "1", true], ["第1.5话", "1", false],
+    ["Vol.2 Ch.10.5 · 海边 [zh]", "10.5", true], ["第十话 星光", "星光", true],
+  ] as const)("filters %s by %s", (label, filter, expected) => {
+    expect(matchesComicChapter(label, filter)).toBe(expected);
+  });
+
+  it("sorts decimal numbers without relying on chapter metadata and keeps extras separate", () => {
+    const one = item("第01话", "a"), extra = item("番外", "b"), half = item("第1.5话", "c"), two = item("第02话", "d");
+    expect(comicSequence([two, extra, half, one], one)).toEqual([one, half, two]);
+    expect(comicSequence([one, extra, two], extra)).toEqual([extra]);
+    expect(chapterKey("第02卷第10話")).toBe("chapter:10");
+  });
+});
+
+describe("漫画阅读记录并发更新", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("re-reads the latest notes and preferences before changing progress, and rejects a conflicting draft", () => {
+    const data = new Map<string, string>();
+    vi.stubGlobal("localStorage", { getItem: (key: string) => data.get(key) ?? null, setItem: (k: string, v: string) => data.set(k, v) });
+    const first = useComicReader(createPinia()), second = useComicReader(createPinia());
+    const original = { ...noteAt(location, "当前页"), body: "最初" };
+    expect(first.updateNote(original, undefined)).toBe(true);
+    second.save({ reverse: true });
+    const before = second.state.notes[0];
+    expect(before.body).toBe("最初");
+    expect(first.updateNote({ ...original, body: "最新" }, first.state.notes[0])).toBe(true);
+    second.remember({ work, chapter: "第1话", resourceId: "c1", page: 3 });
+    expect(second.updateNote({ ...before, body: "另一窗口" }, before)).toBe(false);
+    expect(second.updateNote(before, before, true)).toBe(false);
+    const reopened = useComicReader(createPinia());
+    expect(reopened.state.notes[0].body).toBe("最新");
+    expect(reopened.state.history[0].page).toBe(3);
+    expect(reopened.state.reverse).toBe(true);
+  });
+  it("does not overwrite a malformed or externally replaced file", () => {
+    const setItem = vi.fn();
+    vi.stubGlobal("localStorage", { getItem: () => "bad data", setItem });
+    const reader = useComicReader(createPinia());
+    expect(reader.save({ fitWidth: true })).toBe(false);
+    expect(setItem).not.toHaveBeenCalled();
+  });
+});
+
+describe("漫画页请求", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("reports the requested page number through the native reader even when the transport fails", async () => {
+    const invoke = vi.fn().mockRejectedValue("读取第 12 页失败：HTTP 503");
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: { invoke } });
+    const descriptor = { pageCount: 22, referer: "https://example.org/", pageUrl: async (page: number) => "https://example.org/" + page + ".jpg" };
+    await expect(onlineImage(descriptor, 12, new AbortController().signal)).rejects.toContain("第 12 页");
+    expect(invoke.mock.calls[0].slice(0, 2)).toEqual(["read_manga_page", { pageNumber: 12, url: "https://example.org/12.jpg", referer: descriptor.referer }]);
   });
 });

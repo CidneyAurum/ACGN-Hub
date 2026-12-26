@@ -1,5 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { sourceEndpointRevision } from "@/domain/exact-source-work";
+import { useRoute } from "vue-router";
+import { encodeLocalViewerResumeExpectation } from "@/domain/local-viewer";
+import { bookFingerprintLookup } from "@/domain/recent-reading";
+import { useComicRequests } from "@/application/comic-requests";
 import { useComicDetails } from "@/application/comic-details";
 import { DEFAULT_RESOURCE_SOURCE_CONFIGS } from "@/infrastructure/sources/default-sources";
 import type { SourceConfig } from "@/domain/source";
@@ -9,16 +14,17 @@ import ComicCover from "@/components/ComicCover.vue";
 import ComicReader from "@/components/ComicReader.vue";
 import ComicNotes from "@/components/ComicNotes.vue";
 import AppIcon from "@/components/AppIcon.vue";
-import { chapterKey, chapterLabel, comicKey, type ComicWork } from "@/domain/comic-reader";
+import { chapterKey, chapterLabel, comicKey, localComicLocation, matchesComicChapter, type ComicWork } from "@/domain/comic-reader";
 import type { ResourceItem } from "@/domain/resource";
-import { useComicReader, noteMarkdown, noteKey, noteLabel, mergeComicData, type ComicNote } from "@/stores/comic-reader";
+import { useComicReader, noteMarkdown, noteKey, noteLabel, type ComicNote } from "@/stores/comic-reader";
 import { useSourceConfigStore } from "@/stores/source-config";
 import { useLocalDownloadStore } from "@/stores/local-download";
-import { comicSources, findComics, comicError } from "@/infrastructure/manga/comic-catalogue";
-import { loadComic, type ComicBook } from "@/infrastructure/manga/comic-pages";
+import { comicSources, comicError, type findComics } from "@/infrastructure/manga/comic-catalogue";
+import type { ComicBook } from "@/infrastructure/manga/comic-pages";
 import { normalizeSourceTitle } from "@/infrastructure/sources/source-matching";
 import { isAndroidRuntime, isTauriRuntime } from "@/shared/runtime";
 
+const requests = useComicRequests();
 const openDetails = useComicDetails(), sources = useSourceConfigStore(), store = useComicReader();
 const local = useLocalDownloadStore();
 const enabled = computed(() => comicSources(sources.enabledConfigs));
@@ -39,16 +45,69 @@ async function enable(config: SourceConfig) {
 }
 const selected = ref(""), keyword = ref(""), lookup = ref("");
 const note = ref<ComicNote>(), noteFilter = ref(""), message = ref("");
-const chapters = shallowRef<ComicBook>(), reader = shallowRef<{ book: ComicBook; chapter: ResourceItem }>();
+const chapters = shallowRef<ComicBook>(), reader = shallowRef<{ book: ComicBook; chapter: ResourceItem; start?: number }>();
 const loading = ref(""), error = ref("");
+const retryBook = shallowRef<() => void>();
+const removedFavorite = ref<ComicWork>();
 const tabs = ["继续阅读", "我的收藏", "本地漫画", "私人笔记"] as const;
-const tab = ref<typeof tabs[number]>("继续阅读");
-const results = ref<{ id: string; source: string; works: Awaited<ReturnType<typeof findComics>>; status: string }[]>([]);
-const localBooks = computed(() => local.tasks.filter((t) => t.stage === "completed" && t.kind === "manga" &&
-  local.ownedOutputPath(t.id) && normalizeSourceTitle(t.title).includes(normalizeSourceTitle(lookup.value))));
-const history = computed(() => store.state.history.filter((h) => normalizeSourceTitle(h.work.title).includes(normalizeSourceTitle(lookup.value))));
-const favorites = computed(() => store.state.favorites.filter((w) => normalizeSourceTitle(w.title).includes(normalizeSourceTitle(lookup.value))));
-const notes = computed(() => store.state.notes.filter((n) => [noteLabel(n), n.body, n.status, n.tags].join(" ").toLowerCase().includes(noteFilter.value.trim().toLowerCase())));
+const route = useRoute();
+const tab = ref<typeof tabs[number]>(route.query.tab === "notes" ? "私人笔记" : route.query.tab === "local" ? "本地漫画" : "继续阅读");
+interface SourceResult {
+  id: string; source: string; works: Awaited<ReturnType<typeof findComics>>;
+  loading: boolean; error?: string;
+}
+const results = ref<SourceResult[]>([]);
+const libraryBooks = computed(() => local.tasks.filter((task) => task.kind === "manga" && task.stage === "completed" &&
+  local.ownedOutputPath(task.id) === task.outputPath));
+const shelfQuery = ref("");
+const shelfFilter = computed(() => normalizeSourceTitle(shelfQuery.value || lookup.value));
+const localResults = computed(() => {
+  const term = normalizeSourceTitle(lookup.value);
+  return term ? libraryBooks.value.filter((t) => normalizeSourceTitle(t.title).includes(term)) : libraryBooks.value;
+});
+const localBooks = computed(() => !shelfQuery.value ? localResults.value :
+  libraryBooks.value.filter((t) => normalizeSourceTitle(t.title).includes(shelfFilter.value)));
+const history = computed(() => !shelfFilter.value ? store.state.history :
+  store.state.history.filter((h) => normalizeSourceTitle(h.work.title).includes(shelfFilter.value)));
+const favorites = computed(() => !shelfFilter.value ? store.state.favorites :
+  store.state.favorites.filter((w) => normalizeSourceTitle(w.title).includes(shelfFilter.value)));
+const notes = computed(() => {
+  const term = noteFilter.value.trim().toLowerCase();
+  return term ? store.state.notes.filter((n) => [noteLabel(n), n.body, n.status, n.tags].join(" ").toLowerCase().includes(term)) : store.state.notes;
+});
+const limit = ref(36);
+watch([tab, lookup, noteFilter, shelfQuery], () => { limit.value = 36; });
+watch(tab, () => { shelfQuery.value = ""; });
+// Link only from a known edition. A title match or a file path in an imported note is never sufficient.
+const onlineWorks = computed(() => new Map([...store.state.favorites, ...store.state.history.map((h) => h.work)]
+  .filter((work) => enabled.value.some((c) => c.id === work.configId && sourceEndpointRevision(c) === work.revision))
+  .map((work) => [comicKey(work), work])));
+const localChapters = computed(() => {
+  const byChapter = new Map<string, { id: string; resume: string } | null>();
+  let fingerprint: ReturnType<typeof bookFingerprintLookup>;
+  try { fingerprint = bookFingerprintLookup(localStorage); }
+  catch { return byChapter; }
+  for (const task of libraryBooks.value) {
+    const file = fingerprint(task);
+    if (!file) continue;
+    const location = localComicLocation(task.reading, file.contentSha256, task.title, 1);
+    const id = JSON.stringify([location.edition, location.chapterId]);
+    byChapter.set(id, byChapter.has(id) ? null : {
+      id: task.id, resume: encodeLocalViewerResumeExpectation(task.outputPath, { ...file, kind: "comic" }),
+    });
+  }
+  return byChapter;
+});
+function localNoteLink(n: ComicNote) {
+  const saved = localChapters.value.get(JSON.stringify([n.edition, n.chapterId]));
+  if (!saved) return;
+  return { path: "/viewer/local/" + encodeURIComponent(saved.id), query: { from: "comic-notes", resume: saved.resume,
+    at: JSON.stringify({ kind: "comic", page: Math.max(0, n.page - 1) }) } };
+}
+function openOnlineNote(n: ComicNote) {
+  const work = onlineWorks.value.get(n.edition);
+  if (work) void openBook(work, n.chapterId || undefined, n.page || 1);
+}
 let searchRequest = new AbortController(), bookRequest = new AbortController();
 const desktop = isTauriRuntime() && !isAndroidRuntime();
 const icons = ["clock", "bookmark", "folder", "note"];
@@ -61,7 +120,11 @@ const chapterList = ref<HTMLElement>();
 const matches = computed(() => results.value.flatMap((r) => r.works));
 const covers = computed(() => new Map(matches.value.map((work) => [comicKey(work), work.cover])));
 const counts = computed(() => [history.value.length, favorites.value.length, localBooks.value.length, notes.value.length]);
-const pending = computed(() => results.value.filter((r) => r.status === "正在搜索…").length);
+const activeCount = computed(() => counts.value[tabs.indexOf(tab.value)]);
+const totalOnShelf = computed(() => [store.state.history.length, store.state.favorites.length, libraryBooks.value.length, store.state.notes.length][tabs.indexOf(tab.value)]);
+const pending = computed(() => results.value.filter((r) => r.loading).length);
+const requested = computed(() => enabled.value.filter((config) =>
+  selected.value ? selected.value === config.id : config.type !== "mangadex" || store.state.includeDex));
 const lastRead = computed(() => {
   const book = chapters.value;
   return book && store.state.history.find((h) => comicKey(h.work) === comicKey(book.work) && book.chapters.some((item) => item.id === h.resourceId));
@@ -73,18 +136,18 @@ const entries = computed(() => (chapters.value?.chapters ?? []).map((item) => {
 }));
 const sections = computed(() => groups.filter((g) => g === "全部" || entries.value.some((e) => e.category === g)));
 const shown = computed(() => {
-  const query = filter.value.trim().normalize("NFKC").toLowerCase();
-  const items = entries.value.filter(({ category, label }) => (group.value === "全部" || group.value === category) &&
-    label.normalize("NFKC").toLowerCase().includes(query));
+  const items = entries.value.filter(({ category, label }) =>
+    (group.value === "全部" || group.value === category) && matchesComicChapter(label, filter.value));
   return descending.value ? items.reverse() : items;
 });
 watch(shown, () => { if (chapterList.value) chapterList.value.scrollTop = 0; });
 function clearSearch() {
-  keyword.value = "";
+  keyword.value = ""; shelfQuery.value = "";
   reset();
   searchInput.value?.focus();
 }
 function showLocal() {
+  shelfQuery.value = "";
   tab.value = "本地漫画";
   void nextTick(() => document.getElementById("comic-library")?.scrollIntoView({ block: "nearest" }));
 }
@@ -94,65 +157,120 @@ function startReading(book: ComicBook) {
   if (chapter) reader.value = { book, chapter };
 }
 
+function updateBook(book: ComicBook) {
+  group.value = "全部"; filter.value = ""; descending.value = false;
+  chapters.value = book;
+}
+function locateProgress() {
+  if (!lastRead.value) return;
+  group.value = "全部"; filter.value = "";
+  void nextTick(() => {
+    const el = chapterList.value?.querySelector<HTMLButtonElement>("[aria-current=step]");
+    el?.scrollIntoView({ block: "center" });
+    el?.focus({ preventScroll: true });
+  });
+}
+function removeFavorite(work: ComicWork) {
+  if (store.setFavorite(work, false)) removedFavorite.value = work;
+}
+function undoFavorite() {
+  if (removedFavorite.value && store.setFavorite(removedFavorite.value, true)) removedFavorite.value = undefined;
+}
+function cancelBook() {
+  bookRequest.abort();
+  loading.value = "";
+  retryBook.value = undefined;
+  error.value = "";
+}
 function reset() {
-  searchRequest.abort(); bookRequest.abort(); loading.value = ""; error.value = "";
+  searchRequest.abort();
+  cancelBook();
   lookup.value = ""; results.value = []; chapters.value = undefined;
 }
-watch(() => JSON.stringify(enabled.value.map((c) => [c.id, c.connectionRevision])), reset);
-onMounted(() => { local.initialize(); void sources.initialize(); });
-onBeforeUnmount(reset);
-function search() {
+let initialized = false;
+watch(() => JSON.stringify(enabled.value.map((c) => [c.id, c.connectionRevision, c.endpointRevision]).sort()), () => {
+  if (!initialized) return;
+  if (selected.value && !enabled.value.some((config) => config.id === selected.value)) selected.value = "";
   reset();
-  lookup.value = keyword.value.trim();
-  if (!lookup.value) return;
-  searchRequest = new AbortController();
-  const signal = searchRequest.signal;
-  const requested = enabled.value.filter((config) => selected.value ? selected.value === config.id : config.type !== "mangadex" || store.state.includeDex);
-  results.value = requested.map((c) => ({ id: c.id, source: c.name, works: [], status: "正在搜索…" }));
-  requested.forEach(async (config, i) => {
-    const result = results.value[i];
-    try {
-      const works = await findComics(config, lookup.value, signal);
-      if (signal.aborted) return;
-      result.works = works; result.status = works.length ? "" : "没有匹配作品";
-    } catch (cause) { if (!signal.aborted) result.status = comicError(cause); }
-  });
-  if (!requested.length) tab.value = "本地漫画";
-}
-async function openBook(work: ComicWork, resume?: string) {
-  // SQLite may still be reading the enabled catalogues when history first paints.
+});
+onMounted(async () => {
+  local.initialize();
   await sources.initialize();
   await nextTick();
-  bookRequest.abort(); bookRequest = new AbortController();
-  const signal = bookRequest.signal;
-  error.value = ""; loading.value = work.title; chapters.value = undefined;
+  initialized = true;
+});
+onBeforeUnmount(reset);
+
+async function runSource(result: SourceResult) {
+  const config = requested.value.find((c) => c.id === result.id);
+  if (!config || result.loading) return;
+  const signal = searchRequest.signal;
+  result.loading = true;
+  result.error = undefined;
   try {
-    const book = await loadComic(sources.enabledConfigs, work, signal);
+    const works = await requests.search(config, lookup.value, signal);
+    if (!signal.aborted) result.works = works;
+  } catch (cause) { if (!signal.aborted) result.error = comicError(cause); }
+  finally { if (!signal.aborted) result.loading = false; }
+}
+async function search() {
+  shelfQuery.value = "";
+  reset();
+  const query = keyword.value.trim();
+  if (!query) return;
+  searchRequest = new AbortController();
+  const signal = searchRequest.signal;
+  await sources.initialize();
+  await nextTick();
+  if (signal.aborted || keyword.value.trim() !== query) return;
+  lookup.value = query;
+  results.value = requested.value.map((c) => ({ id: c.id, source: c.name, works: [], loading: false }));
+  results.value.forEach((result) => { void runSource(result); });
+  if (!results.value.length) tab.value = "本地漫画";
+}
+function setDex(value: boolean) {
+  if (store.save({ includeDex: value }) && lookup.value && !selected.value && !chapters.value) void search();
+}
+async function openBook(work: ComicWork, resume?: string, start?: number) {
+  cancelBook();
+  bookRequest = new AbortController();
+  const signal = bookRequest.signal;
+  loading.value = work.title;
+  chapters.value = undefined;
+  try {
+    // History can be visible before the native source list has finished loading.
+    await sources.initialize();
+    await nextTick();
     if (signal.aborted) return;
-    group.value = "全部"; filter.value = ""; descending.value = false;
-    chapters.value = book;
+    const book = await requests.catalogue(work, signal);
+    if (signal.aborted) return;
+    updateBook(book);
     loading.value = "";
     await nextTick();
     if (signal.aborted) return;
-    if (!resume) {
-      const panel = catalogue.value;
-      if (panel && (panel.getBoundingClientRect().top < 0 || panel.getBoundingClientRect().bottom > window.innerHeight)) {
-        panel.scrollIntoView({ block: "start" });
-      }
+    const chapter = resume && book.chapters.find((c) => c.id === resume);
+    if (chapter) {
+      reader.value = { book, chapter, start };
+      return;
     }
-    if (resume) {
-      const chapter = book.chapters.find((c) => c.id === resume);
-      if (chapter) reader.value = { book, chapter };
-      else error.value = "上次阅读的章节已不在目录，请重新选择。";
+    if (resume) error.value = "上次阅读的章节已不在目录，请重新选择。";
+    const panel = catalogue.value;
+    if (panel && (panel.getBoundingClientRect().top < 0 || panel.getBoundingClientRect().bottom > window.innerHeight)) {
+      panel.scrollIntoView({ block: "start" });
     }
-  } catch (cause) { if (!signal.aborted) error.value = comicError(cause); }
-  finally { if (!signal.aborted) loading.value = ""; }
+  } catch (cause) {
+    if (!signal.aborted) {
+      error.value = comicError(cause);
+      retryBook.value = () => { void openBook(work, resume, start); };
+    }
+  } finally { if (!signal.aborted) loading.value = ""; }
 }
 async function details(book: ComicBook) {
   try { await openDetails(book, () => book === chapters.value, lookup.value); }
   catch (cause) { error.value = comicError(cause); }
 }
 async function download(markdown: boolean) {
+  if (!store.refresh()) return;
   const text = markdown ? noteMarkdown(store.state.notes) : JSON.stringify(store.state, null, 2);
   if (desktop) {
     try {
@@ -174,8 +292,7 @@ async function restore(event: Event) {
   try {
     if (file.size > 16 * 1024 * 1024) throw new Error();
     const raw = await file.text();
-    const next = mergeComicData(store.state, raw);
-    if (store.save(next)) message.value = "已补充缺失记录，原有笔记和进度已保留。";
+    if (store.merge(raw)) message.value = "已补充缺失记录，原有笔记和进度已保留。";
   } catch { message.value = "备份格式无效或大于 16 MB，未改动原有数据。"; }
 }
 </script>
@@ -203,7 +320,7 @@ async function restore(event: Event) {
             <button v-if="keyword" type="button" aria-label="清空搜索" @click="clearSearch"><AppIcon name="close" :size="16" /></button>
           </div>
           <select v-model="selected" aria-label="漫画来源" @change="reset">
-            <option value="">{{ enabled.length ? "聚合搜索" : "本地漫画" }}</option>
+            <option value="">{{ enabled.some((s) => s.type !== "mangadex" || store.state.includeDex) ? "聚合搜索" : "本地漫画" }}</option>
             <option v-for="s in enabled" :key="s.id" :value="s.id">{{ s.name }}{{ s.type === "mangadex" ? " · 备用" : "" }}</option>
           </select>
           <button class="comic-primary" type="submit" :disabled="!keyword.trim()">搜索漫画</button>
@@ -211,7 +328,7 @@ async function restore(event: Event) {
         <div v-if="!sources.loading" class="source-options">
           <span v-if="enabled.length" class="source-count">已启用 {{ enabled.length }} 个来源</span>
           <label v-if="enabled.some((c) => c.type === 'mangadex')" title="聚合搜索和换源时查询 MangaDex">
-            <input type="checkbox" :checked="store.state.includeDex" @change="store.save({ includeDex: !store.state.includeDex })" /> 包含 MangaDex
+            <input type="checkbox" :checked="store.state.includeDex" @change="setDex(!store.state.includeDex)" /> 包含 MangaDex
           </label>
           <details v-if="available.length" class="quick-enable" :open="!enabled.length">
             <summary><AppIcon name="down" :size="15" />{{ enabled.length ? "添加来源" : "启用在线来源" }}</summary>
@@ -225,15 +342,21 @@ async function restore(event: Event) {
       </div>
     </section>
 
-    <p v-if="error || store.error || sources.error" class="comic-notice" role="alert"><AppIcon name="warning" :size="17" />{{ error || store.error || sources.error }}</p>
-    <section v-if="loading" role="status" class="catalogue loading">正在读取《{{ loading }}》的目录…</section>
+    <p v-if="error || store.error || sources.error" class="comic-notice" role="alert">
+      <AppIcon name="warning" :size="17" />{{ error || store.error || sources.error }}
+      <button v-if="retryBook" class="text-link" @click="retryBook()">重试目录</button>
+      <RouterLink v-if="retryBook" to="/sources?type=manga">管理来源</RouterLink>
+    </p>
+    <section v-if="loading" role="status" class="catalogue loading">
+      <span>正在读取《{{ loading }}》的目录…</span><button class="text-link" @click="cancelBook">取消读取</button>
+    </section>
     <section v-else-if="chapters" ref="catalogue" class="catalogue">
       <header class="book-heading">
         <ComicCover :title="chapters.work.title" :src="covers.get(comicKey(chapters.work))" />
         <div class="book-name">
           <small>{{ chapters.work.source }} · {{ chapters.chapters.length }} 个章节</small>
           <h2>{{ chapters.work.title }}</h2>
-          <span v-if="lastRead">上次读到 {{ lastRead.chapter }} · <span class="page-label">第 {{ lastRead.page }} 页</span></span>
+          <button v-if="lastRead" class="text-link" title="定位到上次阅读的章节" @click="locateProgress">上次读到 {{ lastRead.chapter }} · <span class="page-label">第 {{ lastRead.page }} 页</span><AppIcon name="down" :size="14" /></button>
         </div>
         <button class="comic-close" :aria-label="lookup ? '返回搜索结果' : '收起目录'" :title="lookup ? '返回搜索结果' : '收起目录'" @click="chapters = undefined"><AppIcon name="close" /></button>
         <div class="book-actions">
@@ -246,6 +369,7 @@ async function restore(event: Event) {
           <button v-for="g in sections" :key="g" :aria-pressed="group === g" @click="group = g">{{ g }}</button>
         </div>
         <strong v-else>章节目录</strong>
+        <small v-if="filter || group !== '全部'">{{ shown.length }} 个章节</small>
         <div class="chapter-options">
           <input v-model="filter" type="search" aria-label="筛选漫画章节" placeholder="筛选话数或标题" />
           <button :aria-pressed="descending" @click="descending = !descending"><AppIcon name="sort" :size="16" />{{ descending ? "倒序" : "正序" }}</button>
@@ -272,39 +396,55 @@ async function restore(event: Event) {
             <AppIcon name="right" :size="17" />
           </button>
         </div>
-        <small v-else-if="r.status === '正在搜索…' || r.status === '没有匹配作品'">{{ r.status }}</small>
-        <details v-else class="result-failure"><summary>暂时无法读取 <AppIcon name="down" :size="14" /></summary>{{ r.status }}</details>
+        <div v-else-if="r.error" class="source-failure">
+          <details class="result-failure"><summary>暂时无法读取 <AppIcon name="down" :size="14" /></summary>{{ r.error }}</details>
+          <button class="text-link" :aria-label="'重试 ' + r.source" @click="runSource(r)"><AppIcon name="refresh" :size="14" />重试</button>
+        </div>
+        <small v-else>{{ r.loading ? "正在搜索…" : "没有匹配作品" }}</small>
       </div>
       <div class="result"><strong>本地漫画</strong>
-        <button v-if="localBooks.length" class="text-link" @click="showLocal">查看 {{ localBooks.length }} 本 <AppIcon name="right" :size="15" /></button>
+        <button v-if="localResults.length" class="text-link" @click="showLocal">查看 {{ localResults.length }} 本 <AppIcon name="right" :size="15" /></button>
         <small v-else>没有匹配作品</small>
       </div>
     </section>
 
+    <p v-if="lookup && !requested.length && enabled.length" class="note-hint">本次只查了本地漫画。选中 MangaDex 或勾选「包含 MangaDex」可联网搜索。</p>
     <section id="comic-library" aria-label="我的漫画">
       <nav class="shelf-tabs" aria-label="漫画书架分类">
         <button v-for="(name, i) in tabs" :key="name" :aria-pressed="tab === name" @click="tab = name">
           <AppIcon :name="icons[i]" :size="17" />{{ name }}<small v-if="counts[i]" aria-hidden="true">{{ counts[i] }}</small>
         </button>
       </nav>
+      <div v-if="tab !== '私人笔记' && (totalOnShelf > 12 || shelfQuery)" class="filter-shelf">
+        <input v-model="shelfQuery" type="search" :aria-label="'筛选' + tab" placeholder="在书架中筛选，不联网" />
+        <span>{{ activeCount }} / {{ totalOnShelf }}</span>
+      </div>
+      <div v-if="tab === '我的收藏' && removedFavorite" class="removed-feedback" role="status">
+        已取消收藏《{{ removedFavorite.title }}》
+        <button class="text-link" @click="undoFavorite">撤销</button>
+      </div>
       <div v-if="tab === '继续阅读'" class="shelf">
-        <button v-for="h in history" :key="comicKey(h.work)" class="tile" @click="openBook(h.work, h.resourceId)">
+        <button v-for="h in history.slice(0, limit)" :key="comicKey(h.work)" class="tile" @click="openBook(h.work, h.resourceId)">
           <ComicCover :title="h.work.title" :src="covers.get(comicKey(h.work))" />
           <span><strong>{{ h.work.title }}</strong><small>{{ h.work.source }} · {{ h.chapter }} · <span class="page-label">第 {{ h.page }} 页</span></small></span>
           <AppIcon name="right" :size="18" />
         </button>
       </div>
       <div v-else-if="tab === '我的收藏'" class="shelf">
-        <button v-for="w in favorites" :key="comicKey(w)" class="tile" @click="openBook(w)">
-          <ComicCover :title="w.title" :src="covers.get(comicKey(w))" />
-          <span><strong>{{ w.title }}</strong><small>{{ w.source }}</small></span>
-          <AppIcon name="bookmark" :size="17" />
-        </button>
+        <div v-for="w in favorites.slice(0, limit)" :key="comicKey(w)" class="favorite-entry">
+          <button class="tile" @click="openBook(w)">
+            <ComicCover :title="w.title" :src="covers.get(comicKey(w))" />
+            <span><strong>{{ w.title }}</strong><small>{{ w.source }}</small></span>
+          </button>
+          <button class="unfavorite" :aria-label="'取消收藏 ' + w.title + ' · ' + w.source" title="取消收藏" @click="removeFavorite(w)">
+            <AppIcon name="bookmark" :size="18" />
+          </button>
+        </div>
       </div>
       <template v-else-if="tab === '本地漫画'">
         <div v-if="desktop && localBooks.length" class="local-actions"><RouterLink to="/library"><AppIcon name="plus" :size="16" />导入 CBZ / ZIP</RouterLink></div>
         <div class="shelf">
-          <RouterLink v-for="t in localBooks" :key="t.id" class="tile" :to="'/viewer/local/' + encodeURIComponent(t.id)">
+          <RouterLink v-for="t in localBooks.slice(0, limit)" :key="t.id" class="tile" :to="{ path: '/viewer/local/' + encodeURIComponent(t.id), query: { from: 'comic-shelf' } }">
             <ComicCover :title="t.title" /><span><strong>{{ t.title }}</strong><small>{{ t.sourceName }}</small></span><AppIcon name="right" :size="18" />
           </RouterLink>
         </div>
@@ -319,20 +459,32 @@ async function restore(event: Event) {
         <p class="note-hint">备份包含笔记、在线历史、收藏和偏好。合并只补充缺失的记录。</p>
         <p v-if="message" class="note-hint" role="status">{{ message }}</p>
         <div class="shelf">
-          <button v-for="n in notes" :key="noteKey(n)" class="tile note-card" @click="note = n">
-            <small><time>{{ n.updated.slice(0, 10) }}</time><span v-if="n.rating"><AppIcon name="star" :size="14" />{{ n.rating }}/10</span></small>
-            <strong>{{ noteLabel(n) }}</strong>
-            <span v-if="n.body" class="excerpt">{{ n.body }}</span>
-            <small v-if="n.status || n.tags">{{ [n.status, n.tags].filter(Boolean).join(" · ") }}</small>
-          </button>
+          <article v-for="n in notes.slice(0, limit)" :key="noteKey(n)" class="tile note-card">
+            <button class="note-content" @click="note = n">
+              <small><time>{{ n.updated.slice(0, 10) }}</time><span v-if="n.rating"><AppIcon name="star" :size="14" />{{ n.rating }}/10</span></small>
+              <strong>{{ noteLabel(n) }}</strong>
+              <span v-if="n.body" class="excerpt">{{ n.body }}</span>
+              <small v-if="n.status || n.tags">{{ [n.status, n.tags].filter(Boolean).join(" · ") }}</small>
+            </button>
+            <div class="note-links">
+              <button class="text-link" @click="note = n"><AppIcon name="note" :size="15" />编辑</button>
+              <RouterLink v-if="localNoteLink(n)" class="text-link" :to="localNoteLink(n)!">本地阅读</RouterLink>
+              <button v-if="onlineWorks.has(n.edition)" class="text-link" @click="openOnlineNote(n)">
+                {{ n.page ? "回到这一页" : n.chapterId ? "打开章节" : "打开目录" }}<AppIcon name="arrow" :size="15" />
+              </button>
+            </div>
+          </article>
         </div>
       </template>
-      <div v-if="!counts[tabs.indexOf(tab)]" class="empty-shelf">
+      <button v-if="activeCount > limit" class="load-more" @click="limit += 36">
+        显示更多 · 还有 {{ activeCount - limit }} 条<AppIcon name="down" :size="16" />
+      </button>
+      <div v-if="!activeCount" class="empty-shelf">
         <div><AppIcon :name="icons[tabs.indexOf(tab)]" :size="29" /></div>
         <template v-if="tab === '私人笔记'">
           <h3>没有匹配的笔记。</h3><p>{{ noteFilter ? "试试其他关键词。" : "阅读时可以为作品、章节或某一页写下感想。" }}</p>
         </template>
-        <template v-else-if="lookup"><h3>这里没有匹配的漫画</h3><button class="text-link" @click="clearSearch">清除搜索条件</button></template>
+        <template v-else-if="lookup || shelfQuery"><h3>「{{ tab }}」中没有匹配的漫画</h3><button class="text-link" @click="clearSearch">清除搜索条件</button></template>
         <template v-else-if="tab === '本地漫画'">
           <h3>还没有本地漫画</h3><p>下载的漫画会出现在这里。</p>
           <RouterLink v-if="desktop" to="/library">导入 CBZ / ZIP <AppIcon name="arrow" :size="16" /></RouterLink>
@@ -345,7 +497,7 @@ async function restore(event: Event) {
       </div>
     </section>
     <ComicNotes v-if="note" :note="note" @close="note = undefined" />
-    <ComicReader v-if="reader" :initial="reader.book" :chapter="reader.chapter" @close="reader = undefined" />
+    <ComicReader v-if="reader" :initial="reader.book" :chapter="reader.chapter" :start="reader.start" @switched="updateBook" @close="reader = undefined" />
   </div>
 </template>
 

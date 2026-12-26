@@ -106,7 +106,7 @@ form select { padding-inline:12px 4px; border-left:1px solid var(--border); bord
 .empty-shelf { display:grid; justify-items:center; gap:8px; padding:clamp(36px,6vh,74px) 20px; border:1px solid var(--border); border-radius:16px; background:var(--surface); text-align:center }
 .empty-shelf div { display:grid; place-items:center; width:56px; height:56px; background:var(--accent-soft); color:var(--accent-strong); border-radius:19px; margin-bottom:6px }
 .empty-shelf h3 { font-size:16px }
-.empty-shelf a,.empty-shelf button { margin-top:6px; min-height:30px }
+.empty-shelf a,.empty-shelf button { justify-self:center; margin-top:6px; min-height:30px }
 .empty-shelf a:hover,.text-link:hover { text-decoration:underline }
 .local-actions { margin-bottom:14px }
 .note-actions input[type=search] { width:auto; flex:1 1 190px; padding:9px 12px; background:var(--surface); font-size:14px }
@@ -157,7 +157,8 @@ form select { padding-inline:12px 4px; border-left:1px solid var(--border); bord
   .shelf-tabs { display:grid; grid-template-columns:repeat(4,1fr); gap:0; margin-bottom:15px }
   .shelf-tabs button { font-size:13px; padding-inline:0; gap:4px }
   .shelf-tabs button svg { display:none }
-  .note-actions { gap:6px }
+  .note-actions { display:grid; grid-template-columns:1fr 1fr; gap:6px }
+  .note-actions input[type=search],.note-actions button:first-of-type { grid-column:1/-1; width:100% }
   .note-actions input[type=search] { flex-basis:100% }
   .note-actions button,.import-note,.book-actions button { padding:8px; font-size:12px }
   .result-list button,.tile { gap:12px }
@@ -171,3 +172,26 @@ form select { padding-inline:12px 4px; border-left:1px solid var(--border); bord
   .book-heading { gap:12px }
   .empty-shelf { padding:36px 16px }
 }
+
+.source-failure,.removed-feedback,.loading { display:flex; align-items:center; gap:12px; justify-content:space-between; overflow-wrap:anywhere }
+.source-failure button,.removed-feedback button,.loading button { flex:none; min-height:32px }
+.removed-feedback { font-size:13px; background:var(--accent-soft); padding:5px 14px; margin-bottom:14px; border-radius:10px }
+.comic-notice { flex-wrap:wrap }
+.comic-notice a { color:var(--accent-deep); font-size:13px }
+.favorite-entry { position:relative; min-width:0 }
+.favorite-entry .tile { width:100%; height:100%; padding-right:52px }
+.unfavorite { position:absolute; right:6px; top:50%; transform:translateY(-50%); display:grid; place-items:center; width:40px; height:40px; color:var(--accent-strong); background:none; border:none; border-radius:10px }
+.unfavorite svg { fill:currentColor }
+.unfavorite:hover { background:var(--accent-soft) }
+.unfavorite:hover svg { fill:none }
+.book-name .text-link { flex-wrap:wrap; text-align:left; font-weight:500; line-height:1.5 }
+
+.note-content { display:grid; gap:9px; text-align:left; color:inherit; background:none; border:0; padding:0; overflow-wrap:anywhere }
+.note-links { display:flex; gap:12px; align-items:center; flex-wrap:wrap; border-top:1px solid var(--border); margin-top:auto; padding-top:8px }
+.note-links .text-link { min-height:30px; font-size:12px }
+.note-links .text-link:first-child { margin-right:auto; color:var(--text-muted) }
+.filter-shelf,.load-more { display:flex; align-items:center; gap:12px; color:var(--text-muted); font-size:13px }
+.filter-shelf { margin-bottom:14px }
+.filter-shelf input { max-width:340px; flex:1; min-width:0; background:var(--surface); padding:10px 12px }
+.load-more { margin:18px auto; background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:10px 18px }
+.load-more:hover { color:var(--accent-deep); border-color:var(--accent) }

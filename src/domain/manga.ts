@@ -18,6 +18,13 @@ export interface MangaChapterDescriptor {
   cookie?: string;
 }
 
+/** A short-lived online chapter. Page numbers start at 1. */
+export interface MangaReaderChapter {
+  pageCount: number;
+  referer?: string;
+  pageUrl(page: number, signal?: AbortSignal): Promise<string>;
+}
+
 export interface MangaChapterResult {
   outputPath: string;
   imagePaths: string[];

@@ -202,14 +202,14 @@ export class PublicComicSource implements SourceProvider {
 
   async resolve(key: string) { return parseDownloadTarget(this.resource(key).targetUrl); }
 
-  async prepareMangaDownload(key: string) {
+  async prepareMangaDownload(key: string, signal?: AbortSignal) {
     const item = this.resource(key);
     const chapterId = id.parse(item.metadata.chapterId);
     const path = "/comic/" + item.sourceItemId + "/";
     const komiic = this.origin === origins.komiic;
     const imageUrls = komiic
-      ? pagesResult.parse(await query("imagesByChapterId", { chapterId })).imagesByChapterId.map(({ kid }) => this.origin + "/api/image/" + encodeURIComponent(kid))
-      : await cabinetPages(await html(path + chapterId + ".html"));
+      ? pagesResult.parse(await query("imagesByChapterId", { chapterId }, signal)).imagesByChapterId.map(({ kid }) => this.origin + "/api/image/" + encodeURIComponent(kid))
+      : await cabinetPages(await html(path + chapterId + ".html", signal));
     return { title: String(item.metadata.seriesTitle), chapter: String(item.metadata.chapterName), imageUrls,
       referer: this.origin + (komiic ? path + "chapter/" + chapterId + "/images/all" : "/") };
   }

@@ -1,23 +1,25 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowReactive } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, watch } from "vue";
 import AppIcon from "./AppIcon.vue";
 import type { ResourceItem } from "@/domain/resource";
 import { chapterKey, chapterLabel, comicKey, recommend, uniqueChapter, type ComicWork } from "@/domain/comic-reader";
 import { useSourceConfigStore } from "@/stores/source-config";
 import { useLocalDownloadStore } from "@/stores/local-download";
 import { useComicReader } from "@/stores/comic-reader";
-import { comicError, comicSources, findComics, singleMatch } from "@/infrastructure/manga/comic-catalogue";
-import { comicPages, loadComic, localImage, onlineImage, type ComicBook, type PageImage } from "@/infrastructure/manga/comic-pages";
+import { useComicRequests } from "@/application/comic-requests";
+import { comicError, comicSources, singleMatch } from "@/infrastructure/manga/comic-catalogue";
+import { localImage, type ComicBook, type PageImage } from "@/infrastructure/manga/comic-pages";
 import { normalizeSourceTitle } from "@/infrastructure/sources/source-matching";
 
 const props = defineProps<{ book: ComicBook; current: ResourceItem; page: number }>();
 const emit = defineEmits<{ close: []; switch: [book: ComicBook, chapter: ResourceItem, page: number]; details: [book: ComicBook]; local: [id: string] }>();
 const store = useComicReader();
+const requests = useComicRequests();
 const sources = useSourceConfigStore();
 const downloads = useLocalDownloadStore();
 interface Row {
   name: string; id: string; matches: ComicWork[]; book?: ComicBook; chapter?: ResourceItem;
-  sample?: PageImage; message?: string; loading?: boolean; taskId?: string;
+  sample?: PageImage; message?: string; loading?: boolean; taskId?: string; manual?: boolean; failed?: boolean;
 }
 const modal = ref<HTMLDialogElement>();
 const preview = ref<HTMLElement>();
@@ -57,23 +59,48 @@ function panMove(event: PointerEvent) {
 }
 const candidate = ref<Row>();
 const start = ref(props.page);
+const validStart = computed(() => Number.isSafeInteger(start.value) && start.value >= 1 && start.value <= 2000);
+const stale = ref(false);
+const switchedChapter = computed(() => {
+  const item = candidate.value?.chapter;
+  if (!item || item.id === props.current.id) return false;
+  const key = chapterKey(chapterLabel(item));
+  return !key || key !== chapterKey(chapterLabel(props.current));
+});
 let localRequest = new AbortController();
 let controller = new AbortController();
 const query = ref(props.book.work.title);
 
+function clearOnline() {
+  controller.abort();
+  for (const row of online) row.sample?.release();
+  online.splice(0);
+  candidate.value = undefined;
+}
 function dispose() {
   localRequest.abort();
-  controller.abort();
-  for (const row of rows.value) row.sample?.release();
-  offline.splice(0); online.splice(0);
+  clearOnline();
+  for (const row of offline) row.sample?.release();
+  offline.splice(0);
   candidate.value = undefined;
   left.value = ""; right.value = ""; zoom.value = 1; split.value = 50;
 }
+// An old preview must never appear under new page, work, or source inputs.
+watch(testPage, () => {
+  if (testPage.value === samplePage.value && !stale.value) return;
+  dispose();
+  stale.value = true;
+}, { flush: "sync" });
+watch([query, () => store.state.includeDex, () => JSON.stringify(sources.enabledConfigs.map(
+  (c) => [c.id, c.connectionRevision, c.endpointRevision]).sort())], () => {
+  if (online.length) clearOnline();
+});
 function localSamples() {
   dispose();
   controller = new AbortController();
   samplePage.value = Math.max(1, Math.min(2000, Math.round(testPage.value || 1)));
   testPage.value = samplePage.value;
+  stale.value = false;
   localRequest = new AbortController();
   const signal = localRequest.signal;
   const key = chapterKey(chapterLabel(target.value));
@@ -94,12 +121,13 @@ async function run(row: Row, work?: ComicWork, chapter?: ResourceItem) {
   const signal = controller.signal;
   row.loading = true;
   row.message = "";
+  row.failed = false;
   row.sample?.release(); row.sample = undefined;
   try {
     if (!work) {
       const config = sources.enabledConfigs.find((c) => c.id === row.id);
       if (!config) throw new Error("来源已停用");
-      row.matches = await findComics(config, query.value.trim(), signal);
+      row.matches = await requests.search(config, query.value.trim(), signal);
       work = singleMatch(row.matches, query.value);
       if (!work) { row.message = row.matches.length ? "请选择准确作品" : "没有匹配作品"; return; }
     }
@@ -107,25 +135,21 @@ async function run(row: Row, work?: ComicWork, chapter?: ResourceItem) {
     if (!row.book || comicKey(work) !== comicKey(row.book.work)) {
       row.chapter = undefined;
       row.book = undefined;
-      row.book = comicKey(work) === comicKey(props.book.work) ? props.book : await loadComic(sources.enabledConfigs, work, signal);
+      row.book = comicKey(work) === comicKey(props.book.work) ? props.book : await requests.catalogue(work, signal);
     }
     if (signal.aborted) return;
     row.chapter = chapter ?? uniqueChapter(chapterLabel(target.value), row.book.chapters);
     if (!row.chapter) { row.message = "未能唯一匹配，请手选章节"; return; }
-    const descriptor = await comicPages(sources.enabledConfigs, work, row.chapter);
-    const sample = await onlineImage(descriptor, samplePage.value, signal);
+    const descriptor = await requests.chapter(work, row.chapter, signal);
+    const sample = await requests.image(work, descriptor, samplePage.value, signal);
     if (signal.aborted) sample.release(); else row.sample = sample;
-  } catch (cause) { row.message = comicError(cause); }
+  } catch (cause) { if (!signal.aborted) { row.failed = true; row.message = comicError(cause); } }
   finally { row.loading = false; }
 }
 function compare() {
   if (!query.value.trim()) return;
-  if (samplePage.value !== testPage.value) localSamples();
-  else {
-    controller.abort(); controller = new AbortController();
-    for (const row of online) row.sample?.release();
-    online.splice(0);
-  }
+  if (stale.value || samplePage.value !== testPage.value) localSamples();
+  else { clearOnline(); controller = new AbortController(); }
   for (const config of comicSources(sources.enabledConfigs)) {
     const active = config.id === props.book.work.configId;
     if (!active && config.type === "mangadex" && !store.state.includeDex) continue;
@@ -134,20 +158,27 @@ function compare() {
     void run(row, active ? props.book.work : undefined, active ? target.value : undefined);
   }
 }
+function retryRow(row: Row) {
+  if (!row.loading) void run(row, row.book?.work, row.chapter);
+}
+function selectWork(row: Row, event: Event) {
+  row.manual = false;
+  void run(row, row.matches.find((work) => work.itemId === (event.target as HTMLSelectElement).value));
+}
 function choose(row: Row) {
   if (row.taskId) { emit("local", row.taskId); return; }
   if (!row.book) return;
   const original = uniqueChapter(chapterLabel(props.current), row.book.chapters);
-  candidate.value = { ...row, chapter: original ?? row.chapter };
+  candidate.value = { ...row, chapter: row.manual ? row.chapter : original ?? row.chapter };
   start.value = props.page;
 }
 function confirm() {
   const row = candidate.value;
-  if (row?.book && row.chapter) emit("switch", row.book, row.chapter, Math.max(1, Math.floor(start.value || 1)));
+  if (row?.book && row.chapter && validStart.value) emit("switch", row.book, row.chapter, start.value);
 }
 function selectChapter(row: Row, event: Event) {
   const chapter = row.book?.chapters.find((r) => r.id === (event.target as HTMLSelectElement).value);
-  if (chapter) void run(row, row.book?.work, chapter);
+  if (chapter) { row.manual = true; void run(row, row.book?.work, chapter); }
 }
 onMounted(() => { modal.value?.showModal(); downloads.initialize(); localSamples(); });
 onBeforeUnmount(dispose);
@@ -173,11 +204,13 @@ onBeforeUnmount(dispose);
         </label>
         <label>起始页<input v-model.number="start" type="number" min="1" max="2000" /></label>
       </div>
+      <p v-if="!validStart" class="failure" role="alert">请输入 1 到 2000 之间的整数页码。</p>
+      <p v-if="switchedChapter" class="failure" role="status">目标章节与当前进度无法自动对应，请核对起始位置。</p>
       <p>不同版本可能有插页或缺页，请核对章节和页码。笔记和下载会留在原版本。</p>
       <footer>
         <button @click="candidate = undefined">取消</button>
         <button @click="emit('details', candidate.book)">只看详情</button>
-        <button class="primary-button" @click="confirm">确认换源</button>
+        <button class="primary-button" :disabled="!validStart" @click="confirm">确认换源</button>
       </footer>
     </div>
     <template v-else>
@@ -186,7 +219,7 @@ onBeforeUnmount(dispose);
         <label>对比章节<select v-model="targetId" aria-label="对比章节" @change="localSamples">
           <option v-for="c in book.chapters" :key="c.id" :value="c.id">{{ chapterLabel(c) }}</option>
         </select></label>
-        <label>页码<input v-model.number="testPage" aria-label="对比页" min="1" max="2000" type="number" /></label>
+        <label>页码<input v-model.number="testPage" aria-label="对比页" required min="1" max="2000" type="number" /></label>
         <div class="run">
           <button type="button" @click="localSamples">本地比较</button>
           <button type="submit" class="primary-button" :disabled="!query.trim()">联网比较并测速</button>
@@ -201,7 +234,8 @@ onBeforeUnmount(dispose);
       </div>
       <div class="comparison" :class="{ populated: first }">
         <section class="versions" aria-label="各来源结果">
-          <p v-if="!rows.length" class="no-samples">没有匹配的本地下载。可联网比较已启用的来源。</p>
+          <p v-if="stale" class="no-samples" role="status">页码已更改，请重新选择本地或联网比较。</p>
+          <p v-else-if="!rows.length" class="no-samples">没有匹配的本地下载。可联网比较已启用的来源。</p>
           <article v-for="row in rows" :key="row.id" :class="{ preferred: best === row && sampleRows.length > 1 }">
             <div class="row-heading">
               <b>{{ row.name }}</b>
@@ -211,7 +245,7 @@ onBeforeUnmount(dispose);
             </div>
             <div v-if="row.matches.length || row.book" class="selectors">
               <select v-if="row.matches.length" :aria-label="row.name + ' 作品'" :disabled="row.loading" :value="row.book?.work.itemId ?? ''"
-                @change="run(row, row.matches.find((w) => w.itemId === ($event.target as HTMLSelectElement).value))">
+                @change="selectWork(row, $event)">
                 <option disabled value="">选择作品</option>
                 <option v-for="work in row.matches" :key="work.itemId" :value="work.itemId">{{ work.title }} #{{ work.itemId }}</option>
               </select>
@@ -223,7 +257,8 @@ onBeforeUnmount(dispose);
               <small v-if="row.loading" role="status">正在检查…</small>
               <small v-else-if="row.message" class="failure">{{ row.message }}</small>
               <span v-else-if="row.sample">{{ row.sample.width }} × {{ row.sample.height }} <template v-if="row.sample.speed"> · {{ (row.sample.speed / 1048576).toFixed(2) }} MiB/s</template></span>
-              <button v-if="row.chapter || row.taskId && row.sample" :disabled="row.loading" @click="choose(row)">{{ row.taskId ? "打开本地版" : "选用此源" }}</button>
+              <button v-if="row.failed" :aria-label="'重试 ' + row.name" @click="retryRow(row)"><AppIcon name="refresh" :size="14" />重试</button>
+              <button v-else-if="row.sample && (row.chapter || row.taskId)" :disabled="row.loading" @click="choose(row)">{{ row.taskId ? "打开本地版" : "选用此源" }}</button>
             </div>
           </article>
         </section>

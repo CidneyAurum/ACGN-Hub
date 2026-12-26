@@ -4,7 +4,7 @@ import { withRequestTimeout } from "@/infrastructure/metadata/abortable-request"
 import type { TextFetcher } from "@/application/feed-ports";
 import type { SourceHealth, SourceProvider, SourceSearchQuery, SourceSearchResult } from "@/application/source-ports";
 import type { DownloadTarget } from "@/domain/download";
-import type { MangaChapterDescriptor } from "@/domain/manga";
+import type { MangaChapterDescriptor, MangaReaderChapter } from "@/domain/manga";
 import type { MediaType } from "@/domain/media";
 import type { ResourceItem } from "@/domain/resource";
 import { createTextFetcher } from "@/infrastructure/feeds/text-transport";
@@ -159,25 +159,40 @@ export class MangabzSourceProvider implements SourceProvider {
     return parseDownloadTarget(this.entry(resourceId).resource.targetUrl);
   }
 
-  async prepareMangaDownload(resourceId: string): Promise<MangaChapterDescriptor> {
+  async openMangaChapter(resourceId: string, signal?: AbortSignal): Promise<MangaReaderChapter> {
     const { resource, chapterId: id } = this.entry(resourceId);
     const referer = `${ORIGIN}/m${id}/`;
-    const html = await this.request(referer);
+    const html = await this.request(referer, undefined, signal);
     if (/\bisVip\s*=\s*["']True["']/iu.test(html)) throw new Error("MangaBZ 此章节需要原站权限，请在原站确认；应用不会绕过付费或登录限制");
     if (readVariable(html, "MANGABZ_CID") !== Number(id) || readVariable(html, "MANGABZ_MID") !== Number(resource.sourceItemId)) {
       throw new Error("MangaBZ 章节身份不匹配，已停止下载，请刷新来源");
     }
     const total = readVariable(html, "MANGABZ_IMAGE_COUNT");
     if (!Number.isInteger(total) || total < 1 || total > 2_000) throw new Error("MangaBZ 图片页数无效，无法准备完整章节");
-    const imageUrls: string[] = [];
-    while (imageUrls.length < total) {
-      const page = imageUrls.length + 1;
+    // The catalogue API returns a short run of pages starting at the requested one.
+    // Keep just these signed links for the lifetime of this open chapter.
+    const urls = new Map<number, string>();
+    const pageUrl = async (page: number, caller?: AbortSignal) => {
+      throwIfAborted(caller);
+      if (!Number.isSafeInteger(page) || page < 1 || page > total) throw new Error("MangaBZ 页码超出范围");
+      const cached = urls.get(page);
+      if (cached) return cached;
       const url = `${referer}chapterimage.ashx?cid=${id}&page=${page}`;
-      const batch = decodeImageBatch(await this.request(url, referer), id);
+      const batch = decodeImageBatch(await this.request(url, referer, caller), id);
+      throwIfAborted(caller);
       if (!batch.length) throw new Error(`MangaBZ 第 ${page} 页未返回图片，章节准备未完成`);
-      imageUrls.push(...batch.slice(0, total - imageUrls.length));
-    }
-    if (new Set(imageUrls).size !== total) throw new Error("MangaBZ 返回了重复图片，已停止生成不完整章节");
+      batch.slice(0, total - page + 1).forEach((link, i) => urls.set(page + i, link));
+      return batch[0];
+    };
+    return { pageCount: total, referer, pageUrl };
+  }
+
+  async prepareMangaDownload(resourceId: string, signal?: AbortSignal): Promise<MangaChapterDescriptor> {
+    const { resource } = this.entry(resourceId);
+    const { pageCount, referer, pageUrl } = await this.openMangaChapter(resourceId, signal);
+    const imageUrls: string[] = [];
+    for (let page = 1; page <= pageCount; page++) imageUrls.push(await pageUrl(page, signal));
+    if (new Set(imageUrls).size !== pageCount) throw new Error("MangaBZ 返回了重复图片，已停止生成不完整章节");
     return { imageUrls, title: metadataString(resource, "seriesTitle") || "MangaBZ",
       chapter: metadataString(resource, "chapterName") || "章节", referer };
   }

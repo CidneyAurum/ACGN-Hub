@@ -1,6 +1,18 @@
 import type { Page } from "@playwright/test";
 import { test, expect } from "./fixtures";
 
+// Return a real 503 Response without the browser logging a network failure for the test fixture.
+async function unavailableOnce(page: Page, url: string) {
+  await page.evaluate((target) => {
+    const original = window.fetch;
+    window.fetch = (input, init) => {
+      if (String(input) !== target) return original(input, init);
+      window.fetch = original;
+      return Promise.resolve(new Response(null, { status: 503 }));
+    };
+  }, url);
+}
+
 async function openCatalogue(page: Page) {
   await page.addInitScript(() => {
     localStorage.setItem("acgn-hub.source-configs.v1", JSON.stringify([
@@ -168,4 +180,218 @@ test("横竖屏漫画阅读保留画面、选章、进度条和沉浸模式", as
   await compare.getByRole("button", { name: "看样图" }).click();
   await expect(compare.locator(".zoom")).toBeInViewport();
   expect(await compare.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+});
+
+test("切换笔记范围时保留其他草稿，关闭前可回到编辑", async ({ page }) => {
+  await openCatalogue(page);
+  await page.getByRole("button", { name: "开始阅读" }).click();
+  const reader = page.locator(".online-comic");
+  await expect(reader.locator("main img")).toBeVisible();
+  await reader.getByRole("button", { name: "私人笔记" }).click();
+  const editor = page.locator(".comic-notes");
+  await editor.getByLabel("感想").fill("页笔记草稿");
+  await editor.getByRole("button", { name: "作品", exact: true }).click();
+  await editor.getByLabel("感想").fill("作品已保存");
+  await editor.getByRole("button", { name: "保存笔记" }).click();
+  await expect(editor).toBeVisible({ timeout: 1600 });
+  await expect(editor.getByLabel("感想")).toHaveValue("页笔记草稿");
+  await page.keyboard.press("Escape");
+  await editor.getByRole("button", { name: "继续编辑" }).click();
+  await expect(editor.getByLabel("感想")).toHaveValue("页笔记草稿");
+  await editor.getByRole("button", { name: "保存笔记" }).click();
+  await expect(editor).toBeHidden();
+  const notes = await page.evaluate(() => JSON.parse(localStorage.getItem("acgn-hub.comic-reader.v1")!).notes);
+  expect(notes.map((n: { body: string }) => n.body)).toEqual(["页笔记草稿", "作品已保存"]);
+});
+
+test("阅读偏好在重开后保留，清空跳页框不会回到第一页", async ({ page }) => {
+  await openCatalogue(page);
+  await page.getByRole("button", { name: "开始阅读" }).click();
+  const reader = page.locator(".online-comic");
+  await reader.getByRole("button", { name: "下一页" }).click();
+  const img = reader.locator("main img");
+  await expect(img).toHaveAttribute("alt", "第01话 第 2 页");
+  await reader.getByLabel("在线页码").fill("");
+  await reader.getByLabel("在线页码").press("Enter");
+  await expect(reader.getByLabel("在线页码")).toHaveValue("2");
+  await reader.getByLabel("阅读设置", { exact: true }).click();
+  await reader.getByLabel("画面大小").selectOption({ label: "适合宽度" });
+  await reader.getByLabel("翻页方向").selectOption({ label: "从右到左" });
+  await page.reload();
+  await page.locator(".shelf .tile").first().click();
+  await expect(img).toHaveClass(/wide/, { timeout: 2000 });
+  await expect(img).toHaveAttribute("alt", "第01话 第 2 页");
+  await page.keyboard.press("ArrowLeft");
+  await expect(img).toHaveAttribute("alt", "第01话 第 3 页");
+});
+
+test("换源成功后返回新目录，改动对比页码不会沿用旧图", async ({ page }) => {
+  await openCatalogue(page);
+  await page.getByRole("button", { name: "开始阅读" }).click();
+  const reader = page.locator(".online-comic");
+  await reader.getByRole("button", { name: /画质对比/ }).click();
+  const compare = reader.locator(".compare");
+  await compare.getByRole("button", { name: "联网比较并测速" }).click();
+  await expect(compare.locator(".zoom img")).toHaveCount(2);
+  await compare.getByLabel("对比页").fill("2");
+  await expect(compare.locator(".zoom img")).toHaveCount(0, { timeout: 1600 });
+  await compare.getByRole("button", { name: "联网比较并测速" }).click();
+  await expect(compare.locator(".zoom img")).toHaveCount(2);
+  await compare.locator("article").filter({ hasText: "热辣漫画" }).getByRole("button", { name: "选用此源" }).click();
+  await expect(compare.getByLabel("起始页")).toHaveValue("1");
+  await compare.getByRole("button", { name: "确认换源" }).click();
+  await expect(reader.locator("header")).toContainText("热辣漫画");
+  await reader.getByRole("button", { name: "返回" }).click();
+  await expect(page.locator(".book-heading")).toContainText("热辣漫画");
+  await expect(page.locator(".chapter-list button")).toHaveCount(1);
+});
+
+test("章节筛选按话数精确定位，目录关闭后保留搜索结果", async ({ page }) => {
+  await openCatalogue(page);
+  await page.getByLabel("筛选漫画章节").fill("第1話");
+  await expect(page.locator(".chapter-list button")).toHaveText(["第01话"], { timeout: 1600 });
+  await page.getByRole("button", { name: "返回搜索结果" }).click();
+  await expect(page.locator(".result-list")).toHaveCount(2);
+});
+
+test("单独重试失败来源，保留其他结果，仍能从收藏中移除已离线的版本", async ({ page }) => {
+  const requests = await openCatalogue(page);
+  await page.getByRole("button", { name: "开始阅读" }).click();
+  const reader = page.locator(".online-comic");
+  await expect(reader.locator("main img")).toBeVisible();
+  await reader.getByRole("button", { name: "收藏此版" }).click();
+  await reader.getByRole("button", { name: "返回" }).click();
+  let copySearches = 0, fail = true;
+  await page.route("https://api.2024manga.com/**", async (route) => {
+    copySearches++;
+    return route.fallback();
+  });
+  await page.route("https://komiic.com/api/query", (route) =>
+    fail ? route.fulfill({ json: { data: null, errors: [{ message: "temporarily unavailable" }] } }) : route.fallback());
+  await page.getByRole("button", { name: "搜索漫画" }).click();
+  const retry = page.getByRole("button", { name: "重试 Komiic" });
+  await expect(retry).toBeVisible();
+  await expect(page.locator(".result-list")).toHaveCount(1);
+  const other = copySearches;
+  fail = false;
+  await retry.click();
+  await expect(page.locator(".result-list")).toHaveCount(2);
+  expect(copySearches).toBe(other);
+  fail = true;
+  await page.locator(".shelf-tabs").getByRole("button", { name: "我的收藏" }).click();
+  await page.getByRole("button", { name: /^取消收藏 久保/ }).click();
+  await expect(page.locator(".favorite-entry")).toHaveCount(0);
+  await page.getByRole("button", { name: "撤销" }).click();
+  await expect(page.locator(".favorite-entry")).toHaveCount(1);
+  expect(requests).toHaveLength(1);
+});
+
+test("翻页超时或取消都保留上次成功显示的位置，迟到的图片不能覆盖新页", async ({ page }) => {
+  await openCatalogue(page);
+  const reader = page.locator(".online-comic");
+  const img = reader.locator("main img");
+  await page.getByRole("button", { name: "开始阅读" }).click();
+  await expect(img).toHaveAttribute("alt", "第01话 第 1 页");
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  let inFlight!: () => void;
+  const started = new Promise<void>((resolve) => { inFlight = resolve; });
+  await page.route("**/api/image/1-2", async (route) => {
+    inFlight();
+    await blocked;
+    await route.fallback();
+  }, { times: 1 });
+  await reader.getByRole("button", { name: "下一页" }).click();
+  await started;
+  await expect(reader.getByRole("button", { name: "私人笔记" })).toBeDisabled();
+  await reader.getByRole("button", { name: "取消加载" }).click();
+  await expect(img).toHaveAttribute("alt", "第01话 第 1 页");
+  await unavailableOnce(page, "https://komiic.com/api/image/1-3");
+  await reader.getByLabel("漫画阅读进度").press("End");
+  await expect(reader.getByRole("alert")).toContainText("读取第 3 页失败，HTTP 503");
+  await expect(img).toHaveAttribute("alt", "第01话 第 1 页");
+  const lastPage = () => page.evaluate(() => JSON.parse(localStorage.getItem("acgn-hub.comic-reader.v1")!).history[0].page);
+  expect(await lastPage()).toBe(1);
+  await reader.getByRole("button", { name: "重试", exact: true }).click();
+  await expect(img).toHaveAttribute("alt", "第01话 第 3 页");
+  release();
+  await expect.poll(lastPage).toBe(3);
+  await page.reload();
+  await page.locator(".shelf .tile").first().click();
+  await expect(img).toHaveAttribute("alt", "第01话 第 3 页");
+});
+
+test("换源失败后可以单独重试，手选章节优先且收藏只在图片可用后迁移", async ({ page }) => {
+  await openCatalogue(page);
+  await page.route("https://api.2024manga.com/**", (route) => {
+    if (!new URL(route.request().url()).pathname.endsWith("/chapters")) return route.fallback();
+    return route.fulfill({ json: { code: 200, results: { total: 2, list: [
+      { uuid: "one", name: "第1话", index: 1 }, { uuid: "two", name: "第2话", index: 2 },
+    ] } } });
+  });
+  await page.getByRole("button", { name: "开始阅读" }).click();
+  const reader = page.locator(".online-comic");
+  await reader.getByRole("button", { name: "收藏此版" }).click();
+  await reader.getByRole("button", { name: /画质对比/ }).click();
+  const compare = reader.locator(".compare");
+  await unavailableOnce(page, "https://img.example.test/1.png");
+  await compare.getByRole("button", { name: "联网比较并测速" }).click();
+  const alt = compare.locator("article").filter({ hasText: "热辣漫画" });
+  await expect(alt.getByRole("button", { name: "选用此源" })).toHaveCount(0);
+  await alt.getByRole("button", { name: "重试 热辣漫画" }).click();
+  await expect(compare.locator(".zoom img")).toHaveCount(2);
+  await alt.getByLabel("热辣漫画 章节").selectOption({ label: "第2话" });
+  await alt.getByRole("button", { name: "选用此源" }).click();
+  await expect(compare.getByLabel("换源目标章节").locator("option:checked")).toHaveText("第2话");
+  const submit = compare.getByRole("button", { name: "确认换源" });
+  await compare.getByLabel("起始页").fill("-1");
+  await expect(submit).toBeDisabled();
+  await compare.getByLabel("起始页").fill("2");
+  await unavailableOnce(page, "https://img.example.test/2.png");
+  await submit.click();
+  await expect(reader.getByRole("alert")).toContainText("503");
+  const favorite = () => page.evaluate(() => JSON.parse(localStorage.getItem("acgn-hub.comic-reader.v1")!).favorites[0].source);
+  expect(await favorite()).toBe("Komiic");
+  await reader.getByRole("button", { name: "重试", exact: true }).click();
+  await expect(reader.locator("main img")).toHaveAttribute("alt", "第2话 第 2 页");
+  expect(await favorite()).toBe("热辣漫画");
+});
+
+test("能从在线页笔记回到原版原章，不受上次读到的其他章节影响", async ({ page }) => {
+  await openCatalogue(page);
+  await page.getByRole("button", { name: "开始阅读" }).click();
+  const reader = page.locator(".online-comic");
+  await reader.getByRole("button", { name: "下一页" }).click();
+  await expect(reader.locator("main img")).toHaveAttribute("alt", "第01话 第 2 页");
+  await reader.getByRole("button", { name: "私人笔记" }).click();
+  await page.getByLabel("感想").fill("回到第一页之后的分镜");
+  await page.getByRole("button", { name: "保存笔记" }).click();
+  await reader.getByRole("button", { name: "下一章" }).click();
+  await expect(reader.locator("main img")).toHaveAttribute("alt", "第02话 第 1 页");
+  await reader.getByRole("button", { name: "返回" }).click();
+  await page.locator(".shelf-tabs").getByRole("button", { name: "私人笔记" }).click();
+  await page.getByRole("button", { name: "回到这一页" }).click();
+  await expect(reader.locator("main img")).toHaveAttribute("alt", "第01话 第 2 页");
+});
+
+test("长书架分批显示，离线筛选可找到尚未显示的记录", async ({ page }) => {
+  await page.addInitScript(() => {
+    const history = Array.from({ length: 85 }, (_, id) => ({
+      work: { configId: "demo", revision: "v1", source: "模拟来源", itemId: String(id), title: "星海旅人 " + id },
+      resourceId: "ch" + id, chapter: "第1话", page: 3,
+    }));
+    localStorage.setItem("acgn-hub.comic-reader.v1", JSON.stringify({
+      version: 1, notes: [], favorites: [], filter: "原图", mode: "balanced", includeDex: false, history,
+    }));
+  });
+  await page.goto("/#/comics");
+  const books = page.locator(".shelf .tile");
+  await expect(books).toHaveCount(36);
+  await page.getByRole("button", { name: /显示更多/ }).click();
+  await expect(books).toHaveCount(72);
+  await page.getByLabel("筛选继续阅读").fill("84");
+  await expect(books).toHaveCount(1);
+  await expect(books).toContainText("星海旅人 84");
+  await page.getByLabel("筛选继续阅读").fill("");
+  await expect(books).toHaveCount(36);
 });

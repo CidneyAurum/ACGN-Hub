@@ -1,7 +1,7 @@
 import type { DownloadTarget, DownloadProtocol } from "@/domain/download";
 import type { MediaType } from "@/domain/media";
 import type { ResourceItem } from "@/domain/resource";
-import type { MangaChapterDescriptor, MangaChapterInput, MangaChapterResult } from "@/domain/manga";
+import type { MangaChapterDescriptor, MangaChapterInput, MangaChapterResult, MangaReaderChapter } from "@/domain/manga";
 import type { NovelDownloadDescriptor, NovelDownloadInput, NovelDownloadResult } from "@/domain/novel";
 
 export interface SourceSearchQuery {
@@ -45,7 +45,8 @@ export interface SourceProvider {
   listResources(sourceItemId: string, signal?: AbortSignal): Promise<ResourceItem[]>;
   resolve(resourceId: string): Promise<DownloadTarget>;
   /** Optional native chapter download used by sources that return protected page images. */
-  prepareMangaDownload?(resourceId: string): Promise<MangaChapterDescriptor>;
+  prepareMangaDownload?(resourceId: string, signal?: AbortSignal): Promise<MangaChapterDescriptor>;
+  openMangaChapter?(resourceId: string, signal?: AbortSignal): Promise<MangaReaderChapter>;
   downloadMangaChapter?(resourceId: string, input: MangaChapterInput): Promise<MangaChapterResult>;
   prepareNovelDownload?(resourceId: string): Promise<NovelDownloadDescriptor>;
   downloadNovel?(resourceId: string, input: NovelDownloadInput): Promise<NovelDownloadResult>;

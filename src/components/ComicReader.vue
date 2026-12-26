@@ -1,27 +1,29 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { useComicRequests } from "@/application/comic-requests";
 import { useComicDetails } from "@/application/comic-details";
 import { useRouter } from "vue-router";
 import type { ResourceItem } from "@/domain/resource";
-import type { MangaChapterDescriptor } from "@/domain/manga";
+import type { MangaReaderChapter } from "@/domain/manga";
 import { chapterLabel, comicKey, comicLocation, comicSequence, imageFilters, type ComicPosition } from "@/domain/comic-reader";
 import { useSourceConfigStore } from "@/stores/source-config";
 import { useComicReader } from "@/stores/comic-reader";
-import { comicConfig, comicPages, onlineImage, type ComicBook, type PageImage } from "@/infrastructure/manga/comic-pages";
+import { comicConfig, type ComicBook, type PageImage } from "@/infrastructure/manga/comic-pages";
 import { comicError } from "@/infrastructure/manga/comic-catalogue";
 import AppIcon from "./AppIcon.vue";
 import ComicNotes from "./ComicNotes.vue";
 import ComicCompare from "./ComicCompare.vue";
 
 const props = defineProps<{ initial: ComicBook; chapter: ResourceItem; start?: number; download?: (item: ResourceItem) => void }>();
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{ close: []; switched: [book: ComicBook] }>();
 const router = useRouter();
 const openDetails = useComicDetails();
+const requests = useComicRequests();
 async function details(target: ComicBook) {
   try {
     await openDetails(target, () => compare.value || target === book.value);
     modal.value?.close();
-  } catch (cause) { compare.value = false; error.value = comicError(cause); }
+  } catch (cause) { compare.value = false; retry.value = () => { void details(target); }; error.value = comicError(cause); }
 }
 const store = useComicReader();
 const sources = useSourceConfigStore();
@@ -29,12 +31,14 @@ const modal = ref<HTMLDialogElement>();
 const stage = ref<HTMLElement>();
 const book = shallowRef(props.initial);
 const current = shallowRef(props.chapter);
-const descriptor = shallowRef<MangaChapterDescriptor>();
+const descriptor = shallowRef<MangaReaderChapter>();
 const image = shallowRef<PageImage>();
 const page = ref(props.start || 1);
-const pageCount = computed(() => descriptor.value?.imageUrls.length || 0);
+const pageCount = computed(() => descriptor.value?.pageCount || 0);
 const error = ref(""), message = ref(""), busy = ref(false);
-const compare = ref(false), notes = ref(false), fitWidth = ref(false), reverse = ref(false);
+const compare = ref(false), notes = ref(false);
+const fitWidth = computed({ get: () => store.state.fitWidth ?? false, set: (value: boolean) => { store.save({ fitWidth: value }); } });
+const reverse = computed({ get: () => store.state.reverse ?? false, set: (value: boolean) => { store.save({ reverse: value }); } });
 const favorite = computed(() => store.state.favorites.some((w) => comicKey(w) === comicKey(book.value.work)));
 const position = computed<ComicPosition>(() => ({
   work: book.value.work, chapter: chapterLabel(current.value), resourceId: current.value.id, page: page.value,
@@ -43,7 +47,8 @@ const sequence = computed(() => comicSequence(book.value.chapters, current.value
 const index = computed(() => sequence.value.findIndex((r) => r.id === current.value.id));
 const isInitial = computed(() => comicKey(book.value.work) === comicKey(props.initial.work));
 let controller = new AbortController();
-let retry = () => {};
+const retry = shallowRef<() => void>();
+let messageTimer: ReturnType<typeof setTimeout> | undefined;
 let touch: { x: number; y: number } | undefined;
 const focus = ref(false);
 const options = ref(false);
@@ -70,17 +75,39 @@ function tap(event: MouseEvent) {
   if (x < .25 || x > .75) change((x < .25) !== reverse.value ? -1 : 1);
   else toggleFocus();
 }
+function notify(messageText: string) {
+  clearTimeout(messageTimer);
+  message.value = messageText;
+  messageTimer = setTimeout(() => { message.value = ""; }, 3200);
+}
 function jump(event: Event) {
   const field = event.target as HTMLInputElement;
-  const number = Number(field.value);
+  const number = field.valueAsNumber;
   field.value = String(page.value);
   previewPage.value = undefined;
+  if (!Number.isInteger(number) || number < 1 || number > pageCount.value) {
+    notify("请输入 1 到 " + pageCount.value + " 之间的整数页码");
+    return;
+  }
   if (number !== page.value) void open(book.value, current.value, number);
 }
-
 function toggleFavorite() {
-  const rest = store.state.favorites.filter((w) => comicKey(w) !== comicKey(book.value.work));
-  store.save({ favorites: favorite.value ? rest : [book.value.work, ...rest] });
+  store.setFavorite(book.value.work, !favorite.value);
+}
+function cancelLoading() {
+  controller.abort();
+  busy.value = false;
+  if (image.value) notify("已取消加载，保留当前页");
+  else error.value = "已取消加载";
+}
+function dismissError() {
+  error.value = "";
+  retry.value = undefined;
+  stage.value?.focus({ preventScroll: true });
+}
+function closeReader() {
+  controller.abort();
+  emit("close");
 }
 function configValid(target: ComicBook) {
   try { comicConfig(sources.enabledConfigs, target.work); return true; }
@@ -88,7 +115,7 @@ function configValid(target: ComicBook) {
 }
 watch(() => configValid(book.value), (valid) => {
   if (!valid) { controller.abort(); image.value?.release(); image.value = undefined; descriptor.value = undefined;
-    busy.value = false; error.value = "来源已停用或更改，请重新选择。"; }
+    busy.value = false; retry.value = undefined; compare.value = false; error.value = "漫画来源配置已更改，请重新选择。"; }
 });
 
 async function open(target: ComicBook, chapter: ResourceItem, requested: number, refresh = false) {
@@ -98,25 +125,28 @@ async function open(target: ComicBook, chapter: ResourceItem, requested: number,
   controller = new AbortController();
   const signal = controller.signal;
   error.value = ""; message.value = ""; busy.value = true;
-  retry = () => { void open(target, chapter, requested, true); };
+  retry.value = () => { void open(target, chapter, requested, true); };
   try {
     const config = comicConfig(sources.enabledConfigs, target.work);
     const same = comicKey(book.value.work) === comicKey(target.work) && chapter.id === current.value.id;
-    const pages = same && !refresh && descriptor.value ? descriptor.value : await comicPages(sources.enabledConfigs, target.work, chapter);
+    const pages = same && !refresh && descriptor.value ? descriptor.value : await requests.chapter(target.work, chapter, signal);
     if (signal.aborted) return;
     if (comicConfig(sources.enabledConfigs, target.work).connectionRevision !== config.connectionRevision) throw new Error("来源已变更，请重新打开。");
-    const start = Math.min(Math.max(1, Math.floor(requested || 1)), pages.imageUrls.length);
-    const loaded = await onlineImage(pages, start, signal);
-    if (signal.aborted || !configValid(target)) { loaded.release(); return; }
-    if (!same && favorite.value && comicKey(book.value.work) !== comicKey(target.work)) {
-      const rest = store.state.favorites.filter((w) => ![comicKey(book.value.work), comicKey(target.work)].includes(comicKey(w)));
-      store.save({ favorites: [target.work, ...rest] });
+    const start = Math.min(Math.max(1, Math.floor(requested || 1)), pages.pageCount);
+    const loaded = await requests.image(target.work, pages, start, signal);
+    if (signal.aborted) { loaded.release(); return; }
+    if (!configValid(target) || comicConfig(sources.enabledConfigs, target.work).connectionRevision !== config.connectionRevision) {
+      loaded.release();
+      throw new Error("目标来源已变更，未切换版本。");
     }
+    const previous = book.value.work;
     image.value?.release();
     book.value = target; current.value = chapter; descriptor.value = pages; page.value = start; image.value = loaded;
     stage.value?.scrollTo(0, 0);
-    if (start !== requested) message.value = "此版本只有 " + pages.imageUrls.length + " 页，已调整到第 " + start + " 页。";
-    store.remember(position.value);
+    if (start !== requested) notify("此版本只有 " + pages.pageCount + " 页，已调整到第 " + start + " 页。");
+    store.remember(position.value, previous);
+    if (comicKey(previous) !== comicKey(target.work)) emit("switched", target);
+    retry.value = undefined;
   } catch (cause) {
     if (!signal.aborted) error.value = comicError(cause);
   } finally { if (!signal.aborted) busy.value = false; }
@@ -125,10 +155,10 @@ function select(event: Event) {
   const select = event.target as HTMLSelectElement;
   const target = book.value.chapters.find((r) => r.id === select.value);
   select.value = current.value.id;
-  if (target) void open(book.value, target, 1);
+  if (target && target.id !== current.value.id) void open(book.value, target, 1);
 }
 function change(delta: number) {
-  if (busy.value || notes.value || compare.value) return;
+  if (busy.value || notes.value || compare.value || !image.value) return;
   const next = page.value + delta;
   if (next > pageCount.value && delta > 0) return adjacent(1);
   if (next >= 1 && next <= pageCount.value) void open(book.value, current.value, next);
@@ -165,11 +195,11 @@ onMounted(() => {
   const last = store.state.history.find((h) => comicKey(h.work) === comicKey(props.initial.work) && h.resourceId === props.chapter.id);
   void open(props.initial, props.chapter, props.start ?? last?.page ?? 1);
 });
-onBeforeUnmount(() => { controller.abort(); image.value?.release(); });
+onBeforeUnmount(() => { clearTimeout(messageTimer); controller.abort(); image.value?.release(); });
 </script>
 <template>
   <dialog ref="modal" class="online-comic" :class="{ focused: focus }" aria-label="在线漫画阅读器"
-    @close="emit('close')" @cancel="escape" @keydown="keydown">
+    @close="closeReader" @cancel="escape" @keydown="keydown">
     <header v-show="!focus" class="reader-top">
       <button aria-label="返回" title="返回" class="reader-back" @click="modal?.close()"><AppIcon name="back" /></button>
       <div class="reader-title">
@@ -181,7 +211,7 @@ onBeforeUnmount(() => { controller.abort(); image.value?.release(); });
           <AppIcon name="bookmark" :size="18" /><span>{{ favorite ? "已收藏" : "收藏此版" }}</span>
         </button>
         <button title="画质对比 / 换源" aria-label="画质对比 / 换源" :disabled="busy" @click="compare = true"><AppIcon name="split" :size="19" /><span>画质对比 / 换源</span></button>
-        <button title="私人笔记" aria-label="私人笔记" @click="notes = true"><AppIcon name="note" :size="18" /><span>私人笔记</span></button>
+        <button :disabled="busy || !image" title="私人笔记" aria-label="私人笔记" @click="notes = true"><AppIcon name="note" :size="18" /><span>私人笔记</span></button>
         <button v-if="!download || !isInitial" class="reader-download" aria-label="详情与下载" title="详情与下载" @click="details(book)"><AppIcon name="download" :size="18" /><span>详情与下载</span></button>
         <button v-else class="reader-download" aria-label="下载本话" title="下载本话" :disabled="busy" @click="download(current); modal?.close()"><AppIcon name="download" :size="18" /><span>下载本话</span></button>
       </nav>
@@ -190,9 +220,16 @@ onBeforeUnmount(() => { controller.abort(); image.value?.release(); });
       @touchstart.passive="touch = $event.touches.length === 1 ? { x: $event.touches[0].clientX, y: $event.touches[0].clientY } : undefined"
       @touchend.passive="swipe" @touchcancel="touch = undefined">
       <img v-if="image" :style="{ filter: store.filter }" :class="{ wide: fitWidth }" :src="image.url" :alt="chapterLabel(current) + ' 第 ' + page + ' 页'" draggable="false" />
-      <div v-if="busy" class="read-status" role="status">正在读取漫画…</div>
-      <div v-else-if="error" class="read-status" role="alert" @click.stop>{{ error }} <button @click="retry()">重试</button></div>
-      <div v-else-if="store.error || message" class="read-status" role="status">{{ store.error || message }}</div>
+      <div v-if="busy" class="read-status" role="status" @click.stop>
+        正在读取漫画… <button @click="cancelLoading">取消加载</button>
+      </div>
+      <div v-else-if="error" class="read-status" role="alert" @click.stop>
+        <span>{{ error }}</span>
+        <button v-if="retry" @click="retry()">重试</button>
+        <button v-if="image" @click="dismissError">留在此页</button>
+        <button v-else @click="focus = false; compare = true">换源</button>
+      </div>
+      <div v-else-if="store.error || message" class="read-status read-hint" role="status" @click.stop>{{ store.error || message }}</div>
     </main>
     <button v-if="focus" class="exit-focus" title="显示工具栏" aria-label="显示工具栏" @click="toggleFocus">
       <AppIcon name="focus" :size="16" />{{ page }} / {{ pageCount }}
@@ -260,7 +297,9 @@ onBeforeUnmount(() => { controller.abort(); image.value?.release(); });
 .comic-canvas img.wide { width:min(100%,1280px); height:auto; margin-block:auto }
 .read-status,.exit-focus { position:fixed; color:white; background:#25252eeb; border:1px solid #ffffff25; border-radius:12px; font-size:14px }
 .read-status { top:50%; transform:translateY(-50%); align-self:center; padding:14px 20px; max-width:min(92vw,450px); text-align:center; overflow-wrap:anywhere }
-.read-status button { margin-left:6px }
+.read-status { display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:center }
+.read-status span { line-height:1.65; width:100% }
+.read-status.read-hint { top:auto; bottom:120px; transform:none; padding:8px 14px; pointer-events:none }
 .exit-focus { right:14px; bottom:14px; opacity:.8; padding:7px 12px; font-size:12px; font-variant-numeric:tabular-nums }
 .reader-bottom { position:relative; display:grid; grid-template-columns:1fr auto 1fr; padding-top:14px; padding-bottom:calc(11px + env(safe-area-inset-bottom,0px)); gap:8px }
 .reader-bottom select,.page-number input { font-size:13px; padding:7px; width:auto; max-width:100%; min-width:0; height:36px; border:1px solid var(--border); background:var(--surface-2); border-radius:9px; text-overflow:ellipsis }

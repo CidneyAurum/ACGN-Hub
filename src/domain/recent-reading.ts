@@ -218,22 +218,33 @@ function replayReadingMove(
 }
 
 /** Only a previously verified reader digest can identify an older registered output. */
-export function registeredBookFingerprint(
-  storage: RecentReadingStorage, task: Pick<LocalDownloadTask, "id" | "outputPath" | "contentFingerprint">,
-): LocalFileFingerprint | undefined {
-  if (task.contentFingerprint) return task.contentFingerprint;
-  const kind = getLocalViewerKind(task.outputPath);
-  const owner: ViewerProgressOwner = { collection: "local", id: task.id };
-  const latest = readRecords(storage).find((record) => sameOwner(record, owner) && record.path === task.outputPath && record.kind === kind);
-  if (latest) {
-    const { sizeBytes, modifiedAt, contentSha256 } = latest;
-    return { sizeBytes, modifiedAt, contentSha256 };
-  }
-  const candidates = (savedPositions(storage).get(task.outputPath) ?? []).filter((record) => sameOwner(record, owner) && record.kind === kind);
-  if (candidates.length === 1) {
-    const { sizeBytes, modifiedAt, contentSha256 } = candidates[0];
-    return { sizeBytes, modifiedAt, contentSha256 };
-  }
+type RegisteredBook = Pick<LocalDownloadTask, "id" | "outputPath" | "contentFingerprint">;
+
+/** One lookup per shelf computation. Most imported books already have a full fingerprint. */
+export function bookFingerprintLookup(storage: RecentReadingStorage) {
+  let recent: RecentReadingRecord[] | undefined;
+  let positions: Map<string, ReadingPosition[]> | undefined;
+  return (task: RegisteredBook): LocalFileFingerprint | undefined => {
+    if (task.contentFingerprint) return task.contentFingerprint;
+    const kind = getLocalViewerKind(task.outputPath);
+    const owner: ViewerProgressOwner = { collection: "local", id: task.id };
+    recent ??= readRecords(storage);
+    const latest = recent.find((record) => sameOwner(record, owner) && record.path === task.outputPath && record.kind === kind);
+    if (latest) {
+      const { sizeBytes, modifiedAt, contentSha256 } = latest;
+      return { sizeBytes, modifiedAt, contentSha256 };
+    }
+    positions ??= savedPositions(storage);
+    const candidates = (positions.get(task.outputPath) ?? []).filter((record) => sameOwner(record, owner) && record.kind === kind);
+    if (candidates.length === 1) {
+      const { sizeBytes, modifiedAt, contentSha256 } = candidates[0];
+      return { sizeBytes, modifiedAt, contentSha256 };
+    }
+  };
+}
+
+export function registeredBookFingerprint(storage: RecentReadingStorage, task: RegisteredBook): LocalFileFingerprint | undefined {
+  return bookFingerprintLookup(storage)(task);
 }
 
 export function collectRecentReading(input: {

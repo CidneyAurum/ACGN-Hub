@@ -137,7 +137,7 @@ test("changing a source token during chapter preparation never starts the old pr
   try {
     await page.goto(path);
     await expect(page.locator(".subject-resource-item")).toHaveCount(1);
-    await page.locator(".subject-resource-item").getByRole("button").click();
+    await page.locator(".subject-resource-item").getByRole("button", { name: /下载章节/ }).click();
     await expect.poll(() => preparing).toBe(true);
     await updateSource(page, { token: "new-fixture-token" });
     release();
@@ -170,7 +170,7 @@ for (const whilePreparing of [false, true]) {
     });
 
     await page.goto(path);
-    const download = page.locator(".subject-resource-item").getByRole("button");
+    const download = page.locator(".subject-resource-item").getByRole("button", { name: /下载章节/ });
     await expect(download).toBeEnabled();
     const origin = new URL(page.url()).origin;
     const editor = await context.newPage();
@@ -216,5 +216,36 @@ for (const whilePreparing of [false, true]) {
       release();
       await editor.close();
     }
+  });
+}
+
+for (const when of ["before", "during"] as const) {
+  test("在线阅读在配置变更后丢弃旧请求 · " + when, async ({ page }) => {
+    const path = await seedManga(page);
+    const changed = async () => page.evaluate(() => {
+      // Simulate a window which missed a source repository notification.
+      const key = "acgn-hub.source-configs.v1";
+      const [row] = JSON.parse(localStorage.getItem(key)!);
+      localStorage.setItem(key, JSON.stringify([{ ...row, token: "different", connectionRevision: "next", endpointRevision: "changed" }]));
+    });
+    let chapterRequests = 0, pageRequests = 0;
+    await page.route(chapterUrl, async (route) => {
+      chapterRequests++;
+      if (when === "during") await changed();
+      await route.fulfill({ json: chapterDetails });
+    });
+    await page.route("https://image.example.test/1.jpg", async (route) => {
+      pageRequests++;
+      await route.fulfill({ body: "not a page" });
+    });
+    await page.goto(path);
+    const read = page.locator(".subject-resource-item").getByRole("button", { name: "在线阅读" });
+    await expect(read).toBeEnabled();
+    if (when === "before") await changed();
+    await read.click();
+    await expect(page.locator(".online-comic").getByRole("alert")).toContainText("来源配置已更改", { timeout: 3000 });
+    expect(chapterRequests).toBe(when === "before" ? 0 : 1);
+    expect(pageRequests).toBe(0);
+    expect(await page.evaluate(() => localStorage.getItem("acgn-hub.comic-reader.v1"))).toBeNull();
   });
 }

@@ -495,3 +495,15 @@ D:\ACGN\.work\normal-video-profile\Files\Library\Anime\「脑洞学生会！」�
 - Windows 桌面程序用「久保同学」实测 Komiic 和热辣漫画。Komiic 返回 151 条分话及分卷记录，第 1 话前两页解码尺寸为 923 × 1300 和 1835 × 1285。重新加载后，从书架和作品详情都能恢复到第 2 页，保留页笔记。联网比较第一次热辣漫画请求失败，复测两源同为 923 × 1300，确认后切到热辣漫画。漫画柜 HTTPS 握手未成功，MangaDex 公网测试返回 HTML。漫画柜数据表解析和 MangaDex 目录选择使用固定样本验证。
 - 合成两页图片 ZIP 能打开，普通文本 ZIP 不登记。传书在回环连接上核对了 GET、HEAD 及错误路径，没有向真实手机发送文件。
 - `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib -- --test-threads=2` 在 Windows 通过 217 项，忽略 5 项。3 项目录别名用例在基线和修改后都失败，包括 `private_directory_alias_normalizes_new_and_restored_records_without_allowing_child_links`、`private_root_alias_download_publishes_to_canonical_path` 和 `organize_accepts_private_root_alias_and_rejects_outside_library_ancestor`。未改动这些用例或相关路径校验。
+
+## 漫画书架与阅读交互复测
+
+在 `ab9f2f3` 基础上检查了漫画书架、跨源对比、笔记和本地阅读。Windows 实测使用独立的应用数据目录。
+
+- `npm run typecheck` 和 `npm run build` 通过。Vitest 共 99 个文件、1,311 项测试通过。Windows 桌面端使用 `cargo build --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --offline` 构建。
+- 漫画、书架、阅读器、来源切换、备份和下载相关的 114 项浏览器测试通过。首次三进程运行时 Chrome 在加载一个页面时报告 `ERR_NO_BUFFER_SPACE`，两进程完整复跑通过。修正原生取图失败的页码后，另复跑漫画阅读与来源配置两组 22 项，全部通过。
+- `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib -- manga cbz local_viewer --test-threads=2` 通过 34 项。依赖外部 EPUB 样本的 1 项按原设置跳过。本轮未复跑无关的全量原生测试。
+- 复现并修复了跨范围笔记草稿丢失、清空跳页框回到第一页、改变对比页码后残留旧图、章节简繁与补零检索不匹配。另验证了打开笔记时暂停自动接续、替换文件后阻止旧笔记跳转、配置变更后拒绝使用旧来源，以及取消翻页后丢弃延迟响应。
+- 使用 750 个独立的模拟 CBZ 成品，计时范围为取已排序的本地任务并逐条核对文件归属。Windows 本机单次观察从约 745 ms 降至约 20 ms，不包含实际文件读取、页面渲染和网络耗时。
+- 实际搜索「久保同学」，在 Komiic 的 151 条卷话目录中筛选、翻页并重载页面，验证第 2 页续读、反向翻页偏好、笔记跳转与详情页入口。Komiic 和热辣漫画完成同页比较及换源，关闭后目录跟随切换。漫画柜本次能读取第 1 话第 1 页，并跳到第 19 页。另验证了两页图片 ZIP 和普通文本 ZIP 的识别。
+- MangaBZ 的 39 页固定样本从第 36 页开始读取，连读第 37 页仅请求一次图片地址列表。完整下载仍校验 39 页并按序打包。公网实测时，MangaBZ 曾能返回作品和章节，但图片服务器 HTTPS 握手失败，复测时搜索也遇到握手失败。MangaDex 搜索返回 HTML，本机未验证这两个来源的在线阅读。

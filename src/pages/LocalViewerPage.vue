@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import ComicTransfer from "@/components/ComicTransfer.vue";
 import ComicNotes from "@/components/ComicNotes.vue";
-import { imageFilters, type ComicLocation } from "@/domain/comic-reader";
+import { imageFilters, localComicLocation, type ComicLocation } from "@/domain/comic-reader";
 import { useComicReader } from "@/stores/comic-reader";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
@@ -30,6 +30,8 @@ import {
 const route = useRoute();
 const resumeRoute = computed(() => route.query.resume !== undefined);
 const searchJump = computed(() => route.query.at !== undefined);
+const comicReturn = computed(() => route.query.from === "comic-notes" ? "/comics?tab=notes"
+  : route.query.from === "comic-shelf" ? "/comics?tab=local" : undefined);
 const android = isAndroidRuntime();
 const router = useRouter();
 const downloadStore = useDownloadStore();
@@ -41,9 +43,7 @@ function showComicNote() {
   const opened = session.value;
   if (!opened || opened.kind !== "comic") return;
   const reading = route.params.collection === "local" ? localStore.tasks.find((t) => t.id === route.params.id)?.reading : undefined;
-  const edition = reading?.comicEdition || reading?.bookEdition || reading?.editionId || "local:" + opened.contentSha256;
-  comicNote.value = { edition, title: reading?.seriesTitle || seriesTitle.value || opened.title,
-    chapter: reading?.unitTitle || opened.title, chapterId: reading?.resourceId || opened.contentSha256, page: page.value + 1 };
+  comicNote.value = localComicLocation(reading, opened.contentSha256, seriesTitle.value || opened.title, page.value + 1);
 }
 const mediaTitles = useMediaTitlesStore();
 const stage = ref<HTMLElement>();
@@ -287,7 +287,7 @@ function checkAutoContinue(): void {
   if (cancelChangedAutoTarget()) return;
   const next = series.value.next;
   const eligible = canAutoContinueReading({
-    enabled: autoContinue.value && !notesOpen.value, interacted: readingInteracted.value,
+    enabled: autoContinue.value && !notesOpen.value && !comicNote.value && !sharingComic.value, interacted: readingInteracted.value,
     ready: readingReadyAtEnd(), atEnd: atReadingEnd(), hasNext: Boolean(next), cancelled: autoCancelled.value,
   });
   if (!next || !eligible || chapterChanging.value || document.visibilityState === "hidden") { cancelAutoContinue(); return; }
@@ -398,6 +398,14 @@ function notesVisibility(open: boolean): void {
   notesOpen.value = open;
   if (open) { cancelAutoContinue(); readingInteracted.value = false; userReadingInputUntil = 0; }
 }
+
+// A pending countdown must not replace a page while its note or transfer is open.
+watch([comicNote, sharingComic], ([note, sending]) => {
+  if (!note && !sending) return;
+  cancelAutoContinue();
+  readingInteracted.value = false;
+  userReadingInputUntil = 0;
+}, { flush: "sync" });
 
 function jumpReadingNote(location: ReadingLocation): void {
   if (location.kind !== session.value?.kind) return;
@@ -690,6 +698,7 @@ function releaseSession(): void {
 }
 
 function changedResumeFile(): string {
+  if (comicReturn.value) return "文件已变更，请返回漫画书架重新核对。";
   return searchJump.value ? "文件已变更，请重新搜索正文或批注。" : "文件已变更，请返回首页重新核对续读记录。";
 }
 
@@ -1016,7 +1025,8 @@ onBeforeUnmount(() => {
     <header class="viewer-heading">
       <div><p>YOUR LOCAL STORIES</p><h1>{{ session?.title || target?.title || '打开本地作品' }}</h1><span>{{ session ? kindLabel : '从已完成的下载，继续故事' }}</span></div>
       <div class="viewer-heading-actions">
-        <RouterLink v-if="searchJump" to="/library/search">← 返回搜索</RouterLink>
+        <RouterLink v-if="comicReturn" :to="comicReturn">← {{ searchJump ? "返回私人笔记" : "返回漫画书架" }}</RouterLink>
+        <RouterLink v-else-if="searchJump" to="/library/search">← 返回搜索</RouterLink>
         <RouterLink v-else to="/downloads">← 返回下载</RouterLink>
         <button v-if="!android && !target?.path.toLowerCase().endsWith('.zip') && (!resumeRoute || session)" type="button" :disabled="!target || openingSystem || loading" @click="openSystem">{{ openingSystem ? '正在打开…' : '系统程序打开 ↗' }}</button>
       </div>
@@ -1040,7 +1050,8 @@ onBeforeUnmount(() => {
         <span>◇</span><h2>暂时无法打开</h2><p>{{ error }}</p>
         <div>
           <button type="button" @click="loadViewer">重新尝试</button>
-          <RouterLink v-if="searchJump" to="/library/search">返回正文搜索</RouterLink>
+          <RouterLink v-if="comicReturn" :to="comicReturn">返回漫画书架</RouterLink>
+          <RouterLink v-else-if="searchJump" to="/library/search">返回正文搜索</RouterLink>
           <RouterLink v-else-if="resumeRoute" to="/">返回首页</RouterLink>
           <RouterLink v-else to="/downloads">回到下载中心</RouterLink>
         </div>

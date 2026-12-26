@@ -587,15 +587,25 @@ where
 }
 
 #[tauri::command]
-async fn read_manga_page(url: String, referer: Option<String>) -> Result<tauri::ipc::Response, String> {
+async fn read_manga_page(
+    url: String,
+    referer: Option<String>,
+    page_number: usize,
+) -> Result<tauri::ipc::Response, String> {
+    if page_number == 0 {
+        return Err("漫画页码无效".into());
+    }
     let url = reqwest::Url::parse(&url).map_err(|_| "漫画图片地址无效")?;
     network::public_url(&url)?;
     let referer = validate_optional_header(referer, "Referer")?;
     if let Some(value) = referer.as_deref() {
         network::public_url(&reqwest::Url::parse(value).map_err(|_| "漫画来源地址无效")?)?;
     }
-    let page = fetch_manga_page(&network::client()?, url, referer.as_deref(), None, 1).await?;
-    image_format::ImageFormat::detect(&page.bytes).ok_or("来源未返回支持的漫画图片")?;
+    let page = fetch_manga_page(&network::client()?, url, referer.as_deref(), None, page_number)
+        .await
+        .map_err(|message| message.replacen("下载第", "读取第", 1))?;
+    image_format::ImageFormat::detect(&page.bytes)
+        .ok_or_else(|| format!("第 {page_number} 页没有返回可识别的漫画图片"))?;
     Ok(tauri::ipc::Response::new(page.bytes))
 }
 

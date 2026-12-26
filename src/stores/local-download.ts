@@ -1,5 +1,6 @@
-import { computed, ref } from "vue";
+import { computed, reactive, ref } from "vue";
 import { defineStore } from "pinia";
+import { PathClaimIndex } from "@/domain/path-claim-index";
 import type { LocalDownloadKind, LocalDownloadStage, LocalDownloadTask } from "@/domain/local-download";
 import { getLocalViewerKind, sameLocalFileFingerprint, type LocalFileMetadata } from "@/domain/local-viewer";
 import { bookContentKey, bookExtension, bookReadingMetadata, FILE_REVIEW_LIMIT, isBookFile, isBookFingerprint, referencedBookContentKeys,
@@ -19,7 +20,34 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
   const settlements = new Map<string, boolean>();
   const cleanupInFlight = new Map<string, Promise<void>>();
   const fingerprintChecks = new Map<string, symbol>();
-  const cleaningPaths = new Set<string>();
+  const cleaningPaths = reactive(new Set<string>());
+  // A shelf enumerates all finished chapters. Build the ownership index once per
+  // change, with the same path boundaries as individual writer/cleanup checks.
+  const claims = computed(() => {
+    const writers = new PathClaimIndex(), owners = new PathClaimIndex();
+    const outputs = new Map<string, { key: string; path: string }>();
+    for (const task of tasks.value) {
+      const key = pathKey(task.outputPath);
+      if (runningIds.value.has(task.id)) writers.add(key, task.id);
+      let owns = false;
+      for (const item of task.cleanupPaths ?? []) {
+        const path = pathKey(item.path);
+        owners.add(path, task.id);
+        if (path === key) owns = true;
+      }
+      if (task.libraryReference) {
+        owners.add(key, task.id);
+        owns = isBookFingerprint(task.contentFingerprint) && isBookFile(task.outputPath);
+      }
+      if (owns && task.stage === "completed") outputs.set(task.id, { key, path: task.outputPath });
+    }
+    return { writers, owners, outputs };
+  });
+  const cleaning = computed(() => {
+    const index = new PathClaimIndex();
+    for (const path of cleaningPaths) index.add(path, path);
+    return index;
+  });
   let initialized = false;
   let storageWritable = false;
   let persistedText: string | null = null;
@@ -372,22 +400,15 @@ export const useLocalDownloadStore = defineStore("local-downloads", () => {
   }
 
   function hasOtherWriter(id: string, key: string): boolean {
-    return tasks.value.some((task) => task.id !== id && runningIds.value.has(task.id) && pathsOverlap(pathKey(task.outputPath), key));
+    return claims.value.writers.hasOverlap(key, id);
   }
   function hasOtherOwner(id: string, key: string): boolean {
-    return tasks.value.some((task) => task.id !== id && (
-      task.libraryReference && pathsOverlap(pathKey(task.outputPath), key) ||
-      task.cleanupPaths?.some((item) => pathsOverlap(pathKey(item.path), key))
-    ));
+    return claims.value.owners.hasOverlap(key, id);
   }
   function ownedOutputPath(id: string): string | undefined {
-    const task = tasks.value.find((value) => value.id === id);
-    if (!task || task.stage !== "completed") return;
-    const key = pathKey(task.outputPath);
-    const ownsPath = task.libraryReference ? isBookFingerprint(task.contentFingerprint) && isBookFile(task.outputPath)
-      : task.cleanupPaths?.some((item) => pathKey(item.path) === key);
-    if (!ownsPath || hasOtherWriter(id, key) || hasOtherOwner(id, key) || cleaningPaths.has(key)) return;
-    return task.outputPath;
+    const output = claims.value.outputs.get(id);
+    if (!output || hasOtherWriter(id, output.key) || hasOtherOwner(id, output.key) || cleaning.value.hasOverlap(output.key)) return;
+    return output.path;
   }
 
   function assertWritable(): void {

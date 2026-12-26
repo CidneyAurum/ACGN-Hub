@@ -1,3 +1,4 @@
+import type { LocalDownloadReading } from "./local-download";
 import type { ResourceItem } from "./resource";
 import { resourceBookEdition } from "./book-reading-edition";
 import { sourceEndpointRevision } from "./exact-source-work";
@@ -21,20 +22,43 @@ export function comicKey(work: ComicWork) {
 export function chapterLabel(item: ResourceItem) {
   return String(item.metadata.chapterName || item.title);
 }
+export function localComicLocation(reading: LocalDownloadReading | undefined, hash: string, title: string, page: number): ComicLocation {
+  return {
+    edition: reading?.comicEdition || reading?.bookEdition || reading?.editionId || "local:" + hash,
+    title: reading?.seriesTitle || title,
+    chapter: reading?.unitTitle || title,
+    chapterId: reading?.resourceId || hash,
+    page,
+  };
+}
+
 export function comicLocation(position: ComicPosition): ComicLocation {
   return { edition: comicKey(position.work), title: position.work.title + " · " + position.work.source,
     chapterId: position.resourceId, chapter: position.chapter, page: position.page };
 }
 
 export function chapterKey(label: string): string | undefined {
-  const text = label.normalize("NFKC").trim();
+  const text = label.normalize("NFKC").trim().replace(/([卷巻])(?=第?\s*\d)/g, "$1 ");
   if (/番外|特別|特别|特典|附录|外传|外傳|短篇|序章|加筆|加笔|extra|special|oneshot|[上下中]篇|[(（][上下中][)）]/i.test(text)) return;
   const chapter = text.match(/(?:^|\s)(?:第\s*)?(\d+(?:\.\d+)?)\s*[话話章回集](?![上下中])/)
     ?? text.match(/(?:^|\s)(?:ch(?:apter)?\.?|話|话)\s*(\d+(?:\.\d+)?)(?=\s|$)/i)
     ?? text.match(/^(\d+(?:\.\d+)?)$/);
   if (chapter) return "chapter:" + Number(chapter[1]);
-  const volume = text.match(/^(?:第\s*)?(\d+(?:\.\d+)?)\s*[卷巻](?:$|\s)/) ?? text.match(/^(?:vol\.?|卷|巻)\s*(\d+(?:\.\d+)?)$/i);
+  const volume = text.match(/^(?:第\s*)?(\d+(?:\.\d+)?)\s*[卷巻](?:$|\s|[·:])/) ?? text.match(/^(?:vol\.?|卷|巻)\s*(\d+(?:\.\d+)?)$/i);
   if (volume) return "volume:" + Number(volume[1]);
+}
+
+/** A number is an exact unit filter. A bare number may refer to either a volume or a chapter. */
+export function matchesComicChapter(label: string, filter: string): boolean {
+  const normalize = (value: string) => value.normalize("NFKC").toLowerCase().replace(/話/g, "话").replace(/巻/g, "卷").replace(/\s+/g, "");
+  const query = normalize(filter);
+  if (!query) return true;
+  const unit = query.match(/^(?:第)?(\d+(?:\.\d+)?)([话卷章回集])?$/);
+  if (!unit) return normalize(label).includes(query);
+  const key = chapterKey(label);
+  if (!key) return normalize(label).includes(query);
+  const [kind, number] = key.split(":");
+  return Number(number) === Number(unit[1]) && (!unit[2] || kind === (unit[2] === "卷" ? "volume" : "chapter"));
 }
 
 export function uniqueChapter(label: string, items: ResourceItem[]): ResourceItem | undefined {
@@ -46,10 +70,15 @@ export function uniqueChapter(label: string, items: ResourceItem[]): ResourceIte
 
 export function comicSequence(resources: ResourceItem[], current: ResourceItem) {
   const edition = resourceBookEdition(current);
+  if (!edition) return [current];
   const kind = chapterKey(chapterLabel(current))?.split(":")[0];
-  return resources.filter((r) => resourceBookEdition(r) === edition &&
-    (!kind || chapterKey(chapterLabel(r))?.split(":")[0] === kind))
-    .sort((a, b) => (a.chapter ?? a.volume ?? Infinity) - (b.chapter ?? b.volume ?? Infinity));
+  const entries = resources.flatMap((item) => {
+    if (resourceBookEdition(item) !== edition) return [];
+    const key = chapterKey(chapterLabel(item))?.split(":");
+    if (key?.[0] !== kind) return [];
+    return [{ item, number: key ? Number(key[1]) : Infinity }];
+  });
+  return entries.sort((a, b) => a.number - b.number).map(({ item }) => item);
 }
 
 export type CompareMode = "balanced" | "quality" | "speed";

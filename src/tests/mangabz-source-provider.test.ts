@@ -245,3 +245,30 @@ describe("MangabzSourceProvider", () => {
     await expect(empty.listResources("7020")).rejects.toThrow("没有可下载图片章节");
   });
 });
+
+describe("MangaBZ online page lookup", () => {
+  it("opens a 39-page chapter without fetching every batch, including when resuming near the end", async () => {
+    const requested: number[] = [];
+    const provider = new MangabzSourceProvider(undefined, { minIntervalMs: 0, fetcher: async (url) => {
+      if (!url.includes("chapterimage")) return response(chapterHtml);
+      const page = Number(new URL(url).searchParams.get("page"));
+      requested.push(page);
+      return response(packedBatch(page));
+    } });
+    provider.restoreResource(savedResource(provider));
+    const chapter = await provider.openMangaChapter("saved");
+    expect(chapter.pageCount).toBe(39);
+    expect(requested).toEqual([]);
+    expect(await chapter.pageUrl(36)).toContain("/36_page.jpg");
+    expect(await chapter.pageUrl(37)).toContain("/37_page.jpg");
+    expect(requested).toEqual([36]);
+    await expect(chapter.pageUrl(40)).rejects.toThrow("超出范围");
+    const abort = new AbortController();
+    abort.abort();
+    await expect(chapter.pageUrl(1, abort.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(requested).toEqual([36]);
+    expect(await chapter.pageUrl(1)).toContain("/1_page.jpg");
+    expect(requested).toEqual([36, 1]);
+    expect(JSON.stringify(chapter)).not.toContain("key=");
+  });
+});

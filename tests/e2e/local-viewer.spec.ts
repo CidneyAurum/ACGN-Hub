@@ -1621,3 +1621,42 @@ test("cancel opening retires a pending reader session and allows a clean retry",
   await expect.poll(() => simulation.closed).toEqual([chapterOneSessionId]);
   await expect(page.getByText("已停止打开文件。", { exact: true })).toHaveCount(0);
 });
+
+test("本地漫画笔记暂停接续，并核对文件后返回原页", async ({ page }) => {
+  const first = localTask("comic-note-1", "manga", "灯塔 - 第1话.cbz", {
+    reading: { mediaId: "lighthouse", seriesTitle: "灯塔", unitTitle: "第1话", unitNumber: 1 },
+    contentFingerprint: { contentSha256, sizeBytes: 1200, modifiedAt },
+  });
+  const second = localTask("comic-note-2", "manga", "灯塔 - 第2话.cbz", {
+    reading: { mediaId: "lighthouse", seriesTitle: "灯塔", unitTitle: "第2话", unitNumber: 2 },
+    contentFingerprint: { contentSha256: "b".repeat(64), sizeBytes: 1200, modifiedAt },
+  });
+  const simulation = await simulateViewer(page);
+  simulation.imageSizes = [{ width: 600, height: 900 }, { width: 600, height: 900 }, { width: 1200, height: 100 }];
+  simulation.readable.set(second.outputPath, { ...comicSession(chapterTwoSessionId), contentSha256: "b".repeat(64) });
+  await seedTasks(page, [first, second]);
+  await page.goto("/#/comics?tab=local");
+  await page.locator(".shelf .tile").filter({ hasText: "灯塔 - 第1话" }).click();
+  const stage = page.locator('[aria-label="漫画阅读区域"]');
+  await stage.hover();
+  await page.mouse.wheel(0, 20000);
+  await expect(page.getByRole("status")).toContainText(/秒后继续/);
+  await page.getByRole("button", { name: "私人笔记" }).click();
+  const editor = page.locator(".comic-notes");
+  await editor.getByLabel("感想").fill("最后一页");
+  await expect(page.locator(".viewer-auto-next")).toHaveCount(0);
+  await editor.getByRole("button", { name: "保存笔记" }).click();
+  await chooseSinglePageMode(page);
+  await page.getByRole("button", { name: "← 上一页" }).click();
+  await expectComicPage(page, 2, 600);
+  await page.getByRole("link", { name: /返回漫画书架/ }).click();
+  await page.locator(".shelf-tabs").getByRole("button", { name: "私人笔记" }).click();
+  await page.getByRole("link", { name: "本地阅读" }).click();
+  await expectComicPage(page, 3, 1200);
+  await page.getByRole("link", { name: /返回私人笔记/ }).click();
+  await expect(page.getByText("最后一页")).toBeVisible();
+  simulation.prepare = async () => ({ ...comicSession(), contentSha256: "c".repeat(64) });
+  await page.getByRole("link", { name: "本地阅读" }).click();
+  await expect(page.getByRole("alert")).toContainText("文件已变更");
+  await expect(stage).not.toBeVisible();
+});

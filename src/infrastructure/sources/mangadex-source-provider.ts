@@ -188,10 +188,10 @@ export class MangaDexSourceProvider implements SourceProvider {
     return parseDownloadTarget(entry.resource.targetUrl);
   }
 
-  async prepareMangaDownload(resourceId: string): Promise<MangaChapterDescriptor> {
+  async prepareMangaDownload(resourceId: string, signal?: AbortSignal): Promise<MangaChapterDescriptor> {
     const entry = this.chapters.get(resourceId);
     if (!entry) throw new Error("MangaDex 章节已过期，请重新刷新来源");
-    const response = atHomeResponseSchema.parse(await this.fetchJson(this.baseUrl + "/at-home/server/" + encodeURIComponent(entry.chapterId)));
+    const response = atHomeResponseSchema.parse(await this.fetchJson(this.baseUrl + "/at-home/server/" + encodeURIComponent(entry.chapterId), signal));
     if (response.result !== "ok") throw new Error("MangaDex 章节图片服务不可用");
     const imageUrls = response.chapter.data.map((fileName) => response.baseUrl + "/data/" + response.chapter.hash + "/" + encodeURIComponent(fileName));
     if (!imageUrls.length) throw new Error("MangaDex 章节没有可下载图片");
