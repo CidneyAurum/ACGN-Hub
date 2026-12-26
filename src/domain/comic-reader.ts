@@ -22,6 +22,20 @@ export function comicKey(work: ComicWork) {
 export function chapterLabel(item: ResourceItem) {
   return String(item.metadata.chapterName || item.title);
 }
+export function chapterLanguage(item: ResourceItem) {
+  const code = String(item.language || item.metadata.translatedLanguage || "").toLowerCase();
+  if (code === "zh-hk" || code === "zh-tw" || code === "zh-hant") return "繁中";
+  if (code === "zh" && item.sourceId.startsWith("mangadex:")) return "简中";
+  if (code.startsWith("zh")) return "中文";
+  return code === "en" ? "英文" : code === "ja" ? "日文" : code;
+}
+export function isChineseChapter(item: ResourceItem) {
+  return ["中文", "简中", "繁中"].includes(chapterLanguage(item));
+}
+export function compactChapter(item: ResourceItem) {
+  if (!item.sourceId.startsWith("mangadex:") || item.chapter == null) return chapterLabel(item);
+  return "第" + item.chapter + "话";
+}
 export function localComicLocation(reading: LocalDownloadReading | undefined, hash: string, title: string, page: number): ComicLocation {
   return {
     edition: reading?.comicEdition || reading?.bookEdition || reading?.editionId || "local:" + hash,

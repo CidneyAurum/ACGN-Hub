@@ -1021,9 +1021,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="local-viewer">
+  <section class="local-viewer" :class="{ 'mobile-comic': android && session?.kind === 'comic' }">
     <header class="viewer-heading">
-      <div><p>YOUR LOCAL STORIES</p><h1>{{ session?.title || target?.title || '打开本地作品' }}</h1><span>{{ session ? kindLabel : '从已完成的下载，继续故事' }}</span></div>
+      <div><p>YOUR LOCAL STORIES</p><h1>{{ (android && session?.kind === 'comic' ? target?.title : session?.title) || target?.title || '打开本地作品' }}</h1><span>{{ session ? kindLabel : '从已完成的下载，继续故事' }}</span></div>
       <div class="viewer-heading-actions">
         <RouterLink v-if="comicReturn" :to="comicReturn">← {{ searchJump ? "返回私人笔记" : "返回漫画书架" }}</RouterLink>
         <RouterLink v-else-if="searchJump" to="/library/search">← 返回搜索</RouterLink>
@@ -1057,7 +1057,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <template v-else-if="session">
-      <ComicTransfer v-if="sharingComic && session.kind === 'comic'" :session-id="session.sessionId" :title="session.title" @close="sharingComic = false" />
+      <ComicTransfer v-if="sharingComic && session.kind === 'comic'" :session-id="session.sessionId" :title="target?.title || session.title" @close="sharingComic = false" />
       <ComicNotes v-if="comicNote" :location="comicNote" @close="comicNote = undefined" />
       <div class="viewer-toolbar" aria-label="观看设置">
         <div class="viewer-toolbar-group"><span>{{ kindLabel }}</span><template v-if="session.kind === 'comic'"><button type="button" :class="{ active: comicMode === 'continuous' }" :aria-pressed="comicMode === 'continuous'" @click="changeComicMode('continuous')">连续滚动</button><button type="button" :class="{ active: comicMode === 'single' }" :aria-pressed="comicMode === 'single'" @click="changeComicMode('single')">单页翻页</button><template v-if="comicMode === 'single'"><button type="button" :class="{ active: fit === 'width' }" :aria-pressed="fit === 'width'" @click="fit = 'width'">适合宽度</button><button type="button" :class="{ active: fit === 'height' }" :aria-pressed="fit === 'height'" @click="fit = 'height'">适合高度</button></template></template><template v-else-if="session.kind === 'text'"><button type="button" :disabled="fontSize <= 14" aria-label="缩小字号" @click="fontSize = Math.max(14, fontSize - 1)">A−</button><span class="viewer-font-size">{{ fontSize }}</span><button type="button" :disabled="fontSize >= 30" aria-label="放大字号" @click="fontSize = Math.min(30, fontSize + 1)">A＋</button></template></div>
@@ -1069,14 +1069,14 @@ onBeforeUnmount(() => {
               <option v-for="(_, name) in imageFilters" :key="name">{{ name }}</option>
             </select>
             <button type="button" @click="showComicNote">私人笔记</button>
-            <button v-if="!android" type="button" @click="sharingComic = true">局域网传书</button>
+            <button type="button" @click="sharingComic = true">局域网传书</button>
           </template>
           <ReaderNotes v-if="noteIdentity" :identity="noteIdentity" :title="series.currentIndex >= 0 ? seriesTitle : target?.title || session.title"
             :capture="captureNote" @jump="jumpReadingNote" @visibility="notesVisibility" />
           <button type="button" @click="toggleFullScreen">{{ fullScreen ? '退出全屏' : '全屏观看' }}</button>
         </div>
       </div>
-      <nav class="viewer-series-toolbar" aria-label="作品阅读顺序">
+      <nav v-if="!android || session.kind !== 'comic' || series.items.length > 1" class="viewer-series-toolbar" aria-label="作品阅读顺序">
         <strong :title="seriesTitle">{{ seriesTitle }}</strong><select :value="series.currentIndex" aria-label="作品章节目录" :disabled="series.items.length < 2 || chapterChanging" @change="selectUnit"><option v-for="(item, index) in series.items" :key="item.collection + ':' + item.id + ':' + item.path" :value="index">{{ unitLabel(item) }}</option></select>
         <button type="button" :disabled="!series.previous || chapterChanging" @click="navigateUnit(series.previous)">上一话 / 卷</button><button type="button" :disabled="!series.next || chapterChanging" @click="navigateUnit(series.next)">下一话 / 卷</button><button type="button" :aria-pressed="autoContinue" @click="toggleAutoContinue">自动接续{{ autoContinue ? '已开启' : '已关闭' }}</button>
       </nav>
@@ -1120,7 +1120,7 @@ onBeforeUnmount(() => {
         <button type="button" :disabled="page >= pageCount - 1 && !series.next" @click="nextComicPage">{{ page >= pageCount - 1 && series.next ? '下一话 →' : '下一页 →' }}</button>
       </footer>
       <div v-if="autoCountdown && autoTarget" class="viewer-auto-next" role="status"><span>{{ autoCountdown }} 秒后继续：{{ autoTarget.unitTitle || autoTarget.title }}</span><button type="button" @click="cancelAutoContinue(true)">取消本次接续</button><button type="button" @click="continueAutoTarget">立即继续</button></div>
-      <p v-else-if="!series.next" class="viewer-series-end">已到最后一话 / 卷已下载内容</p>
+      <p v-else-if="!series.next && (!android || session.kind !== 'comic' || series.items.length > 1)" class="viewer-series-end">已到最后一话 / 卷已下载内容</p>
       <p class="viewer-footnote">{{ session.kind === 'comic' ? comicMode === 'continuous' ? '向下滚动连续阅读 · 页码可直接跳转 · 自动记住已读位置' : '左右滑动或 ← → 翻页 · Home / End 首尾页 · 自动记住已读页码' : session.kind === 'video' ? '使用视频控件播放、调节音量或全屏 · 自动记住播放位置' : '滚动阅读 · 自动记住阅读位置' }}</p>
       </template>
     </div>
@@ -1141,4 +1141,20 @@ onBeforeUnmount(() => {
   .viewer-heading{gap:12px;margin-bottom:18px}.viewer-heading p{font-size:9px;margin-bottom:6px}.viewer-heading h1{font-size:20px;margin-bottom:4px}.viewer-heading-actions{gap:10px;width:100%;justify-content:space-between}.viewer-heading-actions>a,.viewer-heading-actions>button{min-height:44px;display:inline-flex;align-items:center;font-size:12px}.viewer-toolbar{gap:8px;padding:9px}.viewer-toolbar-group{gap:5px;max-width:100%;flex-wrap:wrap}.viewer-toolbar-group>span:first-child{display:none}.viewer-toolbar button,.novel-settings summary{min-height:40px;padding:9px 10px;font-size:12px}.viewer-series-toolbar{padding:9px;gap:7px}.viewer-series-toolbar strong{flex-basis:100%;max-width:100%;font-size:12px}.viewer-series-toolbar select{flex:1 1 100%;width:100%;max-width:100%;min-height:42px;font-size:12px}.viewer-series-toolbar button{min-height:40px;font-size:12px;padding:8px 10px}.viewer-stage{height:56dvh;min-height:260px;max-height:none}.viewer-stage.kind-video{min-height:230px}.novel-contents{padding:9px;gap:7px;flex-wrap:wrap}.novel-contents label{font-size:11px}.novel-contents select{max-width:100%;min-height:42px;font-size:12px;flex:1 1 180px}.novel-contents>span{display:none}.viewer-text-scroll{padding:22px 18px;-webkit-overflow-scrolling:touch}.viewer-surface .viewer-pagination{padding:10px 9px;gap:8px}.viewer-pagination>button{min-height:44px;font-size:12px;padding:8px 10px;flex:1 1 auto}.viewer-pagination>form{justify-content:center;gap:7px;order:3;flex-basis:100%}.viewer-pagination input{min-height:42px;width:66px;font-size:14px}.viewer-pagination form>button{min-height:42px;font-size:12px}.viewer-auto-next{font-size:12px;padding:10px}.viewer-auto-next>span{flex-basis:100%;text-align:center;overflow-wrap:anywhere}.viewer-auto-next button{min-height:40px;font-size:12px}.novel-settings>div{position:fixed;left:max(16px,env(safe-area-inset-left,0px));right:max(16px,env(safe-area-inset-right,0px));top:auto;bottom:calc(87px + env(safe-area-inset-bottom,0px));min-width:0;z-index:120;padding:16px;border-radius:16px;box-shadow:0 6px 45px #37214a35}.novel-settings label{font-size:13px}.novel-settings select{width:58%;min-height:44px;font-size:13px}.viewer-surface:is(:fullscreen,.is-immersive) .novel-settings>div{bottom:calc(20px + env(safe-area-inset-bottom,0px))}.viewer-surface:is(:fullscreen,.is-immersive) .viewer-series-toolbar strong{display:none}.viewer-surface:is(:fullscreen,.is-immersive) .viewer-series-toolbar select{flex:1 1 110px;width:auto}.viewer-surface:is(:fullscreen,.is-immersive) .viewer-series-toolbar{max-height:160px;overflow:auto}.viewer-surface:is(:fullscreen,.is-immersive) .viewer-pagination{padding:8px}.viewer-surface:is(:fullscreen,.is-immersive) .viewer-pagination>form{order:0;flex:0 1 auto}.viewer-surface:is(:fullscreen,.is-immersive) .viewer-pagination>button{flex:0 1 auto}.viewer-float-page{width:40px;min-height:64px}.viewer-float-page.previous{left:max(7px,env(safe-area-inset-left,0px))}.viewer-float-page.next{right:max(7px,env(safe-area-inset-right,0px))}
 }
 @media(max-width:1000px) and (max-height:500px){.viewer-surface:is(:fullscreen,.is-immersive) .viewer-toolbar{padding:5px 9px;flex-wrap:nowrap}.viewer-surface:is(:fullscreen,.is-immersive) .viewer-toolbar-group{flex-wrap:nowrap}.viewer-surface:is(:fullscreen,.is-immersive) .viewer-series-toolbar{padding:5px 9px;max-height:110px}.viewer-surface:is(:fullscreen,.is-immersive) .novel-contents{padding:5px 9px}.viewer-surface:is(:fullscreen,.is-immersive) .viewer-stage{min-height:80px}.viewer-surface:is(:fullscreen,.is-immersive) .viewer-pagination{padding:4px 9px}.viewer-surface:is(:fullscreen,.is-immersive) .viewer-toolbar button{min-height:36px}}
+.mobile-comic .viewer-heading { flex-direction:row; align-items:center; gap:10px; margin-bottom:12px }
+.mobile-comic .viewer-heading > div:first-child { min-width:0; flex:1 }
+.mobile-comic .viewer-heading-actions { width:auto; max-width:48% }
+.mobile-comic .viewer-toolbar :deep(.reader-notes summary) { color:var(--text); background:var(--surface-2); border-color:var(--border); min-height:36px }
+.mobile-comic .viewer-heading h1 { margin:0; color:var(--text-strong); font-size:18px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.mobile-comic .viewer-heading p,.mobile-comic .viewer-heading > div > span { display:none }
+.mobile-comic .viewer-heading-actions a { color:var(--accent-deep); padding:10px 0 }
+.mobile-comic .viewer-surface:not(:fullscreen):not(.is-immersive),
+.mobile-comic .viewer-surface :is(.viewer-toolbar,.viewer-series-toolbar,.viewer-pagination,.viewer-footnote,.viewer-series-end) {
+  background:var(--surface); border-color:var(--border); color:var(--text-muted)
+}
+.mobile-comic .viewer-surface :is(.viewer-toolbar,.viewer-series-toolbar,.viewer-pagination) :is(button,select,input) {
+  background:var(--surface-2); border-color:var(--border); color:var(--text); min-height:36px
+}
+.mobile-comic .viewer-surface :is(.viewer-toolbar,.viewer-series-toolbar,.viewer-pagination) :is(strong,form,span) { color:var(--text-muted) }
+.mobile-comic .viewer-surface .viewer-toolbar button.active { background:var(--accent-soft); color:var(--accent-deep); border-color:var(--accent) }
 </style>

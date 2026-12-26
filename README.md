@@ -2,11 +2,11 @@
 
 为喜欢的故事留一个位置。面向 Windows 与 Android 的动画、漫画、轻小说与 Galgame 收藏工作台，将作品发现、资源检索、下载整理和离线阅读放在一起。
 
-**[Windows x64 · 0.5.5](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.5)** · **[Android · 0.5.6](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.6)** · [English](README.en.md)
+**[Windows x64 · 0.5.5](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.5)** · **[Android · 0.5.7](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.7)** · [English](README.en.md)
 
 **Windows 0.5.5 新增本地书架、缺卷与版本面板、离线正文搜索、书签批注、追更摘要和资料备份。** 阅读器按文件内容区分续读位置，避免替换文件沿用旧进度。[Windows 0.5.5 使用指南](docs/releases/v0.5.5-usage.md)
 
-**Android 0.5.6 同步动漫观看页。** 自动找源和手动搜索使用 Giri，视频在应用内播放。[Android 0.5.6 版本说明](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.6)
+**Android 0.5.7 新增漫画书架。** 从「更多 → 漫画阅读」聚合搜索、上下滚动、比较页图和换源。优先显示中文源，遇到外语章节可点「找中文」查找已有译本。支持从手机导入 CBZ / ZIP、保存私人笔记和导出备份。[漫画使用指南](docs/comic-reader.md) · [Android 0.5.7 下载](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.7)
 
 ## 发现、收藏，再慢慢看
 
@@ -52,7 +52,7 @@ Windows 普通直链和 BT 下载使用内置引擎。JMComic、公开投稿等�
 
 ## 同一套书架，适配电脑与手机
 
-Android APK 包含 **arm64-v8a 与 x86_64**，最低为 **Android 8.0 / API 26**。安装后通过底部导航进入书架、资源和下载；更多工具从菜单打开。漫画支持触屏翻页及横竖屏阅读，完成的文件可调用系统「导出 / 分享」选择器。
+Android APK 包含 **arm64-v8a 与 x86_64**，最低为 **Android 8.0 / API 26**。安装后通过底部导航进入书架、资源和下载；更多工具从菜单打开。漫画支持连续滚动、触屏翻页及横竖屏阅读，完成的文件可调用系统「导出 / 分享」选择器。
 
 | 能力 | Windows x64 | Android |
 | --- | --- | --- |

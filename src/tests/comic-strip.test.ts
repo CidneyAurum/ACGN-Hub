@@ -10,6 +10,17 @@ describe("online strip geometry", () => {
     const rotated = stripLayout(5, 400, 800, new Map([[1, .5], [2, 1], [3, 2]]));
     expect(restoreStripTop(after, rotated, 2400)).toBe(960);
   });
+  it("keeps the visible page across rotations near the seam between pages", () => {
+    const portrait = stripLayout(5, 400, 800, new Map());
+    const landscape = stripLayout(5, 800, 320, new Map());
+    for (const [from, to] of [[portrait, landscape], [landscape, portrait]]) {
+      for (const fraction of [.70, .82, .94, 1, 1.12]) {
+        const top = from.tops[2] * fraction;
+        const restored = restoreStripTop(from, to, top);
+        expect(stripWindow(to, restored).current).toBe(stripWindow(from, top).current);
+      }
+    }
+  });
   it("makes even a landscape last page reachable and clips the display window for long chapters", () => {
     const layout = stripLayout(2000, 400, 820, new Map([[2000, .47]]));
     const end = layout.height - layout.viewport;

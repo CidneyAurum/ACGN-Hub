@@ -2,11 +2,11 @@
 
 A library for anime, manga, light novels and visual novels on Windows and Android. Discover works, compare sources, manage downloads and read your offline collection in one place.
 
-**[Windows x64 · 0.5.5](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.5)** · **[Android · 0.5.6](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.6)** · [中文](README.md)
+**[Windows x64 · 0.5.5](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.5)** · **[Android · 0.5.7](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.7)** · [中文](README.md)
 
 **Windows 0.5.5 adds a local bookshelf, an edition and missing-volume view, offline text search, bookmarks and annotations, update summaries, and profile backup.** The reader verifies file contents before restoring a reading position, so a replacement file gets its own progress. [Windows 0.5.5 user guide (Chinese)](docs/releases/v0.5.5-usage.md)
 
-**Android 0.5.6 brings the updated anime watch page to Android.** Use Giri for automatic lookup and manual search, then play videos in the app. [Android 0.5.6 release notes (Chinese)](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.6)
+**Android 0.5.7 adds a manga shelf.** Open More → Manga Reader for multi-source search, continuous scrolling, page comparisons and source switching. Chinese sources appear first. Use “找中文” on a foreign-language chapter to find existing Chinese translations. Import CBZ / ZIP files, take private notes and export backups through the Android file picker. [Android 0.5.7 release](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.7)
 
 ## Features
 
@@ -45,7 +45,7 @@ Confirm output folders in **Settings**, enable the sources you need in **Sources
 
 ## Windows and Android
 
-One Android APK includes **arm64-v8a and x86_64**, with a minimum of **Android 8.0 / API 26**. Bottom navigation opens the library, sources and downloads, with additional tools in the menu. Comics support touch paging and portrait / landscape reading. Completed files can open Android's system export / share chooser.
+One Android APK includes **arm64-v8a and x86_64**, with a minimum of **Android 8.0 / API 26**. Bottom navigation opens the library, sources and downloads, with additional tools in the menu. Comics support vertical scrolling, touch paging and portrait / landscape reading. Completed files can open Android's system export / share chooser.
 
 | Capability | Windows x64 | Android |
 | --- | --- | --- |

@@ -20,6 +20,7 @@ mod letmoe;
 mod manga_downloads;
 mod media_images;
 mod mobile_http;
+mod mobile_comics;
 mod mobile_files;
 mod network;
 mod organized_recovery;
@@ -1718,6 +1719,7 @@ pub fn run() {
             mobile_http::mobile_http_resume,
             mobile_http::mobile_http_cancel,
             mobile_files::share_downloaded_file,
+            mobile_comics::comic_document,
             portable_profile::get_portable_profile,
             portable_profile::relocate_portable_profile,
             qbittorrent::qbittorrent_request,

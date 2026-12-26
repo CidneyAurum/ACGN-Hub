@@ -219,6 +219,7 @@ function removeBook(task: LocalDownloadTask): void {
         <button :disabled="busy" type="button" class="ghost-button" @click="chooseRepair">找回移动的文件</button>
       </div>
     </div>
+    <p v-else-if="isAndroidRuntime()" class="muted">到 <RouterLink to="/comics?tab=local">本地漫画</RouterLink> 导入 CBZ 或 ZIP 漫画。</p>
     <p v-else class="muted">在 Windows 桌面端可导入文件或找回移动的书籍。</p>
     <p v-if="busy" class="muted" role="status">正在核对文件…</p>
     <p v-if="message" role="status">{{ message }}</p>

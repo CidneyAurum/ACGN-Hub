@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use tauri::Manager;
 
 #[cfg(target_os = "android")]
-struct AndroidFiles(tauri::plugin::PluginHandle<tauri::Wry>);
+pub(crate) struct AndroidFiles(pub(crate) tauri::plugin::PluginHandle<tauri::Wry>);
 
 pub fn init() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri::plugin::Builder::new("acgn-files")

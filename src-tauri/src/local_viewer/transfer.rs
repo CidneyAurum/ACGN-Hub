@@ -34,8 +34,8 @@ pub fn stop_comic_transfer(id: u64) {
 
 #[tauri::command]
 pub fn start_comic_transfer(session_id: String, address: String) -> Result<Link, String> {
-    if !cfg!(windows) {
-        return Err("仅 Windows 版支持局域网传书".into());
+    if !cfg!(any(windows, target_os = "android")) {
+        return Err("当前平台不支持局域网传书".into());
     }
     let ip = address
         .parse::<Ipv4Addr>()

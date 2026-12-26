@@ -6,7 +6,7 @@ import { mergeComicData, noteAt, noteKey, noteMarkdown, useComicReader } from "@
 import { PublicComicSource, cabinetPages } from "@/infrastructure/sources/public-comic-source";
 import type { ResourceItem } from "@/domain/resource";
 import { onlineImage } from "@/infrastructure/manga/comic-pages";
-import { singleMatch } from "@/infrastructure/manga/comic-catalogue";
+import { comicError, comicTitleIncludes, singleMatch } from "@/infrastructure/manga/comic-catalogue";
 import { bookContentKey } from "@/domain/local-book-library";
 
 const work = { configId: "comic", itemId: "23", revision: "v1", title: "同学", source: "来源" };
@@ -32,6 +32,16 @@ describe("漫画跨源与私人记录", () => {
     expect(comicSequence([a, item("第1卷", "vol"), item("第2话", "x", "b"), b], a)).toEqual([a, b]);
     expect(singleMatch([work, { ...work, itemId: "another" }], "同學")).toBeUndefined();
     expect(comicKey({ ...work, revision: "v2" })).not.toBe(comicKey(work));
+  });
+  it("matches one Chinese spelling across sources without choosing between duplicate editions", () => {
+    const zh = { ...work, title: "孤獨搖滾" };
+    expect(singleMatch([zh], "孤独摇滚！")).toBe(zh);
+    expect(comicTitleIncludes(zh.title + " · 第01话", "孤独摇滚")).toBe(true);
+    expect(singleMatch([zh, { ...work, title: "孤独摇滚！" }], "孤独摇滚")).toBeUndefined();
+    expect(singleMatch([{ ...work, title: "孤獨搖滾 外傳" }], "孤独摇滚！")).toBeUndefined();
+  });
+  it("describes a WebView timeout in the reader's language", () => {
+    expect(comicError(new DOMException("signal timed out", "TimeoutError"))).toMatch(/超时.*重试/);
   });
   it("ranks by normalized pixels and measured rate, or just pixels offline", () => {
     const a = { width: 1000, height: 2000, speed: 10 };

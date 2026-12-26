@@ -54,14 +54,18 @@ export function isBookFingerprint(value: unknown): value is LocalFileFingerprint
 }
 
 export function bookDraft(file: CheckedBookFile): BookImportDraft {
-  const filename = file.path.split(/[\\/]/).pop() ?? file.path;
+  return { ...file, ...bookLabel(file.path), edition: "", mediaId: "", selected: true };
+}
+
+export function bookLabel(path: string): Pick<BookImportDraft, "title" | "unitNumber"> {
+  const filename = path.split(/[\\/]/).pop() ?? path;
   const stem = filename.slice(0, filename.lastIndexOf(".")).normalize("NFKC").trim();
   const suffix = stem.match(/(?:[\s._·\-–—]+\s*|^)(?:第\s*(\d{1,5}(?:\.\d{1,3})?)\s*(?:卷|话|話|章|節|节)|(?:vol(?:ume)?|chapter|ch)\.?[\s._-]*(\d{1,5}(?:\.\d{1,3})?))$/i);
   const title = (suffix ? stem.slice(0, suffix.index).trim() : stem) || stem;
-  return { ...file, title: title.slice(0, 150), unitNumber: suffix ? Number(suffix[1] ?? suffix[2]) : "", edition: "", mediaId: "", selected: true };
+  return { title: title.slice(0, 150), unitNumber: suffix ? Number(suffix[1] ?? suffix[2]) : "" };
 }
 
-export function bookReadingMetadata(book: BookImportDraft): LocalDownloadReading {
+export function bookReadingMetadata(book: Pick<BookImportDraft, "title" | "unitNumber" | "edition" | "mediaId" | "path">): LocalDownloadReading {
   const seriesTitle = book.title.trim();
   const edition = book.edition.trim();
   const unitNumber = book.unitNumber === "" ? undefined : book.unitNumber;

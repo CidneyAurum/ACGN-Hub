@@ -34,7 +34,7 @@ provide(appThemeKey, appTheme);
 watch(appTheme, (value) => { document.documentElement.dataset.theme = value; }, { immediate: true, flush: "sync" });
 function onSystemThemeChange(event: MediaQueryListEvent): void { systemDark.value = event.matches; }
 const android = computed(() => { runtime.phase; return isAndroidRuntime(); });
-function isDesktopTool(path: string): boolean { return android.value && ["/organizer", "/manga", "/games"].includes(path); }
+function isDesktopTool(path: string): boolean { return android.value && ["/organizer", "/games"].includes(path); }
 const mainNav = [
   { path: "/", label: "发现", icon: "home" },
   { path: "/library", label: "我的收藏", icon: "library" },

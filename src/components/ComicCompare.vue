@@ -1,21 +1,25 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowReactive, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowReactive, watch } from "vue";
 import AppIcon from "./AppIcon.vue";
 import type { ResourceItem } from "@/domain/resource";
-import { chapterKey, chapterLabel, comicKey, recommend, uniqueChapter, type ComicWork } from "@/domain/comic-reader";
+import { chapterKey, chapterLabel, isChineseChapter, chapterLanguage, comicKey, recommend, uniqueChapter, type ComicWork } from "@/domain/comic-reader";
 import { useSourceConfigStore } from "@/stores/source-config";
 import { useLocalDownloadStore } from "@/stores/local-download";
 import { useComicReader } from "@/stores/comic-reader";
 import { useComicRequests } from "@/application/comic-requests";
-import { comicError, comicSources, singleMatch } from "@/infrastructure/manga/comic-catalogue";
+import { useComicSources } from "@/application/comic-sources";
+import { comicError, singleMatch } from "@/infrastructure/manga/comic-catalogue";
 import { localImage, type ComicBook, type PageImage } from "@/infrastructure/manga/comic-pages";
 import { normalizeSourceTitle } from "@/infrastructure/sources/source-matching";
 
-const props = defineProps<{ book: ComicBook; current: ResourceItem; page: number }>();
+const props = defineProps<{ book: ComicBook; current: ResourceItem; page: number; chineseOnly?: boolean }>();
 const emit = defineEmits<{ close: []; switch: [book: ComicBook, chapter: ResourceItem, page: number]; details: [book: ComicBook]; local: [id: string] }>();
 const store = useComicReader();
 const requests = useComicRequests();
 const sources = useSourceConfigStore();
+const { enabled, chinese, suggestion, enable, adding, problem } = useComicSources();
+const sameSourceChinese = computed(() => props.book.chapters.filter(isChineseChapter));
+const needSource = computed(() => props.chineseOnly && !chinese.value.length && !sameSourceChinese.value.length);
 const downloads = useLocalDownloadStore();
 interface Row {
   name: string; id: string; matches: ComicWork[]; book?: ComicBook; chapter?: ResourceItem;
@@ -102,6 +106,7 @@ function localSamples() {
   testPage.value = samplePage.value;
   stale.value = false;
   localRequest = new AbortController();
+  if (props.chineseOnly) return;
   const signal = localRequest.signal;
   const key = chapterKey(chapterLabel(target.value));
   for (const task of downloads.tasks) {
@@ -150,13 +155,22 @@ function compare() {
   if (!query.value.trim()) return;
   if (stale.value || samplePage.value !== testPage.value) localSamples();
   else { clearOnline(); controller = new AbortController(); }
-  for (const config of comicSources(sources.enabledConfigs)) {
+  for (const config of enabled.value) {
     const active = config.id === props.book.work.configId;
+    if (props.chineseOnly && config.type === "mangadex" && (!active || !sameSourceChinese.value.length)) continue;
     if (!active && config.type === "mangadex" && !store.state.includeDex) continue;
     const row = shallowReactive<Row>({ id: config.id, name: config.name, matches: active ? [props.book.work] : [] });
+    if (active && props.chineseOnly) row.book = { work: props.book.work, chapters: sameSourceChinese.value };
     online.push(row);
-    void run(row, active ? props.book.work : undefined, active ? target.value : undefined);
+    void run(row, active ? props.book.work : undefined, active && !props.chineseOnly ? target.value : undefined);
   }
+}
+async function findChinese() {
+  if (needSource.value && suggestion.value) {
+    await enable(suggestion.value);
+    await nextTick();
+  }
+  if (modal.value?.open && !needSource.value) compare();
 }
 function retryRow(row: Row) {
   if (!row.loading) void run(row, row.book?.work, row.chapter);
@@ -174,22 +188,30 @@ function choose(row: Row) {
 }
 function confirm() {
   const row = candidate.value;
-  if (row?.book && row.chapter && validStart.value) emit("switch", row.book, row.chapter, start.value);
+  if (row?.book && row.chapter && validStart.value) {
+    const book = comicKey(row.book.work) === comicKey(props.book.work) ? props.book : row.book;
+    emit("switch", book, row.chapter, start.value);
+  }
 }
 function selectChapter(row: Row, event: Event) {
   const chapter = row.book?.chapters.find((r) => r.id === (event.target as HTMLSelectElement).value);
   if (chapter) { row.manual = true; void run(row, row.book?.work, chapter); }
 }
-onMounted(() => { modal.value?.showModal(); downloads.initialize(); localSamples(); });
+onMounted(() => {
+  modal.value?.showModal();
+  downloads.initialize();
+  localSamples();
+  if (props.chineseOnly && !needSource.value) compare();
+});
 onBeforeUnmount(dispose);
 </script>
 
 <template>
-  <dialog ref="modal" class="compare" :class="{ confirming: candidate?.chapter }" aria-label="画质对比与换源"
+  <dialog ref="modal" class="compare" :class="{ confirming: candidate?.chapter }" :aria-label="chineseOnly ? '查找中文版' : '画质对比与换源'"
     @close="emit('close')" @keydown.stop @keydown.esc="candidate && ($event.preventDefault(), candidate = undefined)"
     @cancel="candidate && ($event.preventDefault(), candidate = undefined)">
     <header>
-      <AppIcon name="split" :size="22" /><h2>{{ candidate?.chapter ? "确认阅读位置" : "画质对比与换源" }}</h2>
+      <AppIcon name="split" :size="22" /><h2>{{ candidate?.chapter ? "确认阅读位置" : chineseOnly ? "查找中文版" : "画质对比与换源" }}</h2>
       <button v-if="first && !candidate" class="see-sample" @click="preview?.scrollIntoView({ block: 'start' })">看样图</button>
       <button class="comic-close" aria-label="关闭对比" @click="modal?.close()"><AppIcon name="close" /></button>
     </header>
@@ -214,18 +236,21 @@ onBeforeUnmount(dispose);
       </footer>
     </div>
     <template v-else>
-      <form class="sample-picker" @submit.prevent="compare">
+      <form class="sample-picker" @submit.prevent="chineseOnly ? findChinese() : compare()">
         <label>作品名<input v-model="query" aria-label="换源搜索词" type="search" /></label>
         <label>对比章节<select v-model="targetId" aria-label="对比章节" @change="localSamples">
           <option v-for="c in book.chapters" :key="c.id" :value="c.id">{{ chapterLabel(c) }}</option>
         </select></label>
         <label>页码<input v-model.number="testPage" aria-label="对比页" required min="1" max="2000" type="number" /></label>
         <div class="run">
-          <button type="button" @click="localSamples">本地比较</button>
-          <button type="submit" class="primary-button" :disabled="!query.trim()">联网比较并测速</button>
+          <button v-if="chineseOnly" type="submit" class="primary-button" :disabled="!!adding || !query.trim() || (needSource && !suggestion)">
+            {{ needSource && suggestion ? "启用 " + suggestion.name + " 并搜索" : "搜索中文版" }}
+          </button>
+          <button v-if="!chineseOnly" type="button" @click="localSamples">本地比较</button>
+          <button v-if="!chineseOnly" type="submit" class="primary-button" :disabled="!query.trim()">联网比较并测速</button>
         </div>
       </form>
-      <div class="criteria">
+      <div v-if="!chineseOnly" class="criteria">
         <select :value="store.state.mode" aria-label="推荐偏好" @change="store.save({ mode: ($event.target as HTMLSelectElement).value as typeof store.state.mode })">
           <option value="balanced">综合推荐</option><option value="quality">画质优先</option><option value="speed">速度优先</option>
         </select>
@@ -234,11 +259,14 @@ onBeforeUnmount(dispose);
       </div>
       <div class="comparison" :class="{ populated: first }">
         <section class="versions" aria-label="各来源结果">
-          <p v-if="stale" class="no-samples" role="status">页码已更改，请重新选择本地或联网比较。</p>
+          <p v-if="problem" class="failure" role="alert">{{ problem }}</p>
+          <p v-else-if="needSource" class="no-samples">还没有启用中文源。可在漫画书架添加来源。</p>
+          <p v-else-if="chineseOnly && !rows.length" class="no-samples">点击搜索中文版，查找对应章节。</p>
+          <p v-else-if="stale" class="no-samples" role="status">页码已更改，请重新选择本地或联网比较。</p>
           <p v-else-if="!rows.length" class="no-samples">没有匹配的本地下载。可联网比较已启用的来源。</p>
           <article v-for="row in rows" :key="row.id" :class="{ preferred: best === row && sampleRows.length > 1 }">
             <div class="row-heading">
-              <b>{{ row.name }}</b>
+              <b>{{ row.name }}</b><small v-if="row.chapter && chapterLanguage(row.chapter)">{{ chapterLanguage(row.chapter) }}</small>
               <small v-if="row.taskId">本地</small>
               <small v-else-if="row.id === book.work.configId">当前来源</small>
               <strong v-if="best === row && sampleRows.length > 1"><AppIcon name="check" :size="14" />推荐</strong>

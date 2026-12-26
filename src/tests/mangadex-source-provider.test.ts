@@ -219,6 +219,7 @@ describe("MangaDexSourceProvider", () => {
     const descriptor = await provider.prepareMangaDownload(resources[0].id);
 
     expect(matches[0].title).toBe("Test Manga");
+    expect(matches[0].raw?.chineseTitle).toBe("测试漫画");
     expect(matches[0].coverUrl).toContain("cover.png");
     expect(resources[0].metadata.downloadMode).toBe("manga_cbz");
     expect(descriptor.imageUrls).toEqual([

@@ -3,9 +3,11 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vu
 import { useComicRequests } from "@/application/comic-requests";
 import { useComicDetails } from "@/application/comic-details";
 import { useRouter } from "vue-router";
+import { onBackButtonPress } from "@tauri-apps/api/app";
+import { isAndroidRuntime } from "@/shared/runtime";
 import type { ResourceItem } from "@/domain/resource";
 import type { MangaReaderChapter } from "@/domain/manga";
-import { chapterLabel, comicKey, comicLocation, comicSequence, imageFilters, type ComicPosition } from "@/domain/comic-reader";
+import { chapterLabel, chapterLanguage, compactChapter, isChineseChapter, comicKey, comicLocation, comicSequence, imageFilters, type ComicPosition } from "@/domain/comic-reader";
 import { useSourceConfigStore } from "@/stores/source-config";
 import { useComicReader } from "@/stores/comic-reader";
 import { comicConfig, type ComicBook, type PageImage } from "@/infrastructure/manga/comic-pages";
@@ -40,7 +42,14 @@ const image = shallowRef<PageImage>();
 const page = ref(props.start || 1);
 const pageCount = computed(() => descriptor.value?.pageCount || 0);
 const error = ref(""), message = ref(""), busy = ref(false);
-const compare = ref(false), notes = ref(false);
+const compare = ref(false), notes = ref(false), chineseOnly = ref(false);
+const language = computed(() => chapterLanguage(current.value));
+const foreign = computed(() => !!language.value && !isChineseChapter(current.value));
+function showCompare(chinese = false) {
+  options.value = false;
+  chineseOnly.value = chinese;
+  compare.value = true;
+}
 const fitWidth = computed({ get: () => store.state.fitWidth ?? false, set: (value: boolean) => { store.save({ fitWidth: value }); } });
 const reverse = computed({ get: () => store.state.reverse ?? false, set: (value: boolean) => { store.save({ reverse: value }); } });
 const favorite = computed(() => store.state.favorites.some((w) => comicKey(w) === comicKey(book.value.work)));
@@ -240,12 +249,22 @@ function local(id: string) {
   modal.value?.close();
   void router.push("/viewer/local/" + encodeURIComponent(id));
 }
+let backListener: Awaited<ReturnType<typeof onBackButtonPress>> | undefined;
 onMounted(() => {
   modal.value?.showModal();
+  if (isAndroidRuntime()) {
+    void onBackButtonPress(() => {
+      const dialog = modal.value?.querySelector<HTMLDialogElement>("dialog[open]") ?? modal.value;
+      if (dialog?.open && dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
+    }).then((listener) => {
+      if (modal.value?.open) backListener = listener;
+      else void listener.unregister();
+    }).catch(() => { /* The toolbar back button stays available. */ });
+  }
   const last = store.state.history.find((h) => comicKey(h.work) === comicKey(props.initial.work) && h.resourceId === props.chapter.id);
   void open(props.initial, props.chapter, props.start ?? last?.page ?? 1);
 });
-onBeforeUnmount(() => { clearTimeout(messageTimer); controller.abort(); image.value?.release(); });
+onBeforeUnmount(() => { void backListener?.unregister(); clearTimeout(messageTimer); controller.abort(); image.value?.release(); });
 </script>
 <template>
   <dialog ref="modal" class="online-comic" :class="{ focused: focus }" aria-label="在线漫画阅读器"
@@ -254,9 +273,10 @@ onBeforeUnmount(() => { clearTimeout(messageTimer); controller.abort(); image.va
       <button aria-label="返回" title="返回" class="reader-back" @click="modal?.close()"><AppIcon name="back" /></button>
       <div class="reader-title">
         <strong :title="book.work.title">{{ book.work.title }}</strong>
-        <small>{{ book.work.source }} · {{ chapterLabel(current) }}</small>
+        <small :title="chapterLabel(current)">{{ language ? language + " · " : "" }}{{ compactChapter(current) }} · {{ book.work.source }}</small>
       </div>
       <nav aria-label="漫画工具" @click="options = false">
+        <button v-if="foreign" class="find-chinese" :disabled="busy" title="查找中文版" aria-label="查找中文版" @click="showCompare(true)">找中文</button>
         <button class="reader-mode" :disabled="busy" :aria-label="continuous ? '切换到单页翻页' : '切换到连续滚动'"
           :title="continuous ? '切换到单页翻页' : '切换到连续滚动'" @click="setMode(continuous ? 'single' : 'continuous')">
           <AppIcon :name="continuous ? 'list' : 'manga'" :size="17" />
@@ -265,7 +285,7 @@ onBeforeUnmount(() => { clearTimeout(messageTimer); controller.abort(); image.va
         <button :aria-pressed="favorite" :title="favorite ? '取消收藏' : '收藏此版'" :aria-label="favorite ? '已收藏' : '收藏此版'" @click="toggleFavorite">
           <AppIcon name="bookmark" :size="18" /><span>{{ favorite ? "已收藏" : "收藏此版" }}</span>
         </button>
-        <button title="画质对比 / 换源" aria-label="画质对比 / 换源" :disabled="busy || (!!image && !readable)" @click="compare = true"><AppIcon name="split" :size="19" /><span>画质对比 / 换源</span></button>
+        <button title="画质对比 / 换源" aria-label="画质对比 / 换源" :disabled="busy || (!!image && !readable)" @click="showCompare()"><AppIcon name="split" :size="19" /><span>画质对比 / 换源</span></button>
         <button :disabled="!readable" title="私人笔记" aria-label="私人笔记" @click="notes = true"><AppIcon name="note" :size="18" /><span>私人笔记</span></button>
         <button v-if="!download || !isInitial" class="reader-download" aria-label="详情与下载" title="详情与下载" @click="details(book)"><AppIcon name="download" :size="18" /><span>详情与下载</span></button>
         <button v-else class="reader-download" aria-label="下载本话" title="下载本话" :disabled="busy" @click="download(current); modal?.close()"><AppIcon name="download" :size="18" /><span>下载本话</span></button>
@@ -286,7 +306,7 @@ onBeforeUnmount(() => { clearTimeout(messageTimer); controller.abort(); image.va
         <span>{{ error }}</span>
         <button v-if="retry" @click="retry()">重试</button>
         <button v-if="image" @click="dismissError">留在此页</button>
-        <button v-else @click="focus = false; compare = true">换源</button>
+        <button v-else @click="focus = false; showCompare()">换源</button>
       </div>
       <div v-else-if="store.error || message" class="read-status read-hint" role="status" @click.stop>{{ store.error || message }}</div>
     </main>
@@ -297,7 +317,7 @@ onBeforeUnmount(() => { clearTimeout(messageTimer); controller.abort(); image.va
       <div class="chapter-switch">
         <button aria-label="上一章" title="上一章" :disabled="busy || index <= 0" @click="adjacent(-1)"><AppIcon name="left" :size="17" /></button>
         <select aria-label="在线章节" :title="chapterLabel(current)" :value="current.id" :disabled="busy" @change="select">
-          <option v-for="c in book.chapters" :key="c.id" :value="c.id">{{ chapterLabel(c) }}</option>
+          <option v-for="c in book.chapters" :key="c.id" :value="c.id">{{ c.sourceId.startsWith("mangadex:") ? chapterLanguage(c) + " · " + compactChapter(c) + " · " : "" }}{{ chapterLabel(c) }}</option>
         </select>
         <button aria-label="下一章" title="下一章" :disabled="busy || index >= sequence.length - 1" @click="adjacent(1)"><AppIcon name="right" :size="17" /></button>
       </div>
@@ -335,7 +355,7 @@ onBeforeUnmount(() => { clearTimeout(messageTimer); controller.abort(); image.va
         :style="{ '--position': pagePercent + '%' }" @input="previewPage = Number(($event.target as HTMLInputElement).value)"
         @change="jump" @pointercancel="previewPage = undefined" />
     </footer>
-    <ComicCompare v-if="compare" :book="book" :current="current" :page="page" @close="compare = false" @switch="open" @local="local" @details="details" />
+    <ComicCompare v-if="compare" :chinese-only="chineseOnly" :book="book" :current="current" :page="page" @close="compare = false" @switch="open" @local="local" @details="details" />
     <ComicNotes v-if="notes" :location="comicLocation(position)" @close="notes = false" />
   </dialog>
 </template>
@@ -352,6 +372,7 @@ onBeforeUnmount(() => { clearTimeout(messageTimer); controller.abort(); image.va
 .reader-title strong { color:var(--text-strong) }
 .reader-title small { font-size:12px; color:var(--text-muted) }
 .reader-top button,.reader-bottom button { min-height:36px; padding:8px 10px; border:0; background:none; flex:none }
+.reader-top button.find-chinese { color:var(--accent-deep); font-size:12px; font-weight:600; white-space:nowrap; background:var(--accent-soft); padding-inline:7px; margin-right:3px }
 .reader-top button.reader-download,.reader-top button[aria-pressed=true],.reader-bottom button[aria-expanded=true] { background:var(--accent-soft); color:var(--accent-deep) }
 .reader-top button[aria-pressed=true] svg { fill:currentColor }
 .reader-top .reader-back { width:38px; height:38px; border-radius:12px; background:var(--surface-raised); color:var(--accent-deep) }

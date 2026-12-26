@@ -261,7 +261,7 @@ export class MangaDexSourceProvider implements SourceProvider {
       title: preferredTitle(item),
       ...(coverFile ? { coverUrl: "https://uploads.mangadex.org/covers/" + item.id + "/" + encodeURIComponent(coverFile) + ".256.jpg" } : {}),
       ...(typeof item.attributes.year === "number" ? { releaseYear: item.attributes.year } : {}),
-      raw: item,
+      raw: { ...item, chineseTitle: chineseTitle(item) },
     };
   }
 
@@ -310,6 +310,13 @@ function titleAliases(item: Manga): string[] {
     ...Object.values(item.attributes.title),
     ...item.attributes.altTitles.flatMap((value) => Object.values(value)),
   ];
+}
+
+function chineseTitle(item: Manga): string | undefined {
+  for (const lang of ["zh", "zh-hk", "zh-tw"]) {
+    const title = item.attributes.title[lang] || item.attributes.altTitles.find((alias) => alias[lang])?.[lang];
+    if (title?.trim()) return title.trim();
+  }
 }
 
 function preferredTitle(item: Manga): string {

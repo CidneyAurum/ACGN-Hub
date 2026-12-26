@@ -40,12 +40,12 @@ onBeforeUnmount(stop);
     <strong>{{ title }}</strong>
     <p>仅在可信的家庭网络使用。通过明文 HTTP 发送当前漫画，知道链接的人均可下载。关闭窗口或满 10 分钟后停止。</p>
     <template v-if="link">
-      <p>在同一网络的手机浏览器打开以下地址</p>
+      <p>在同一网络的另一台设备上，用浏览器打开以下地址</p>
       <code>{{ link.url }}</code>
     </template>
-    <label v-else>电脑的局域网 IPv4 地址<input v-model="address" :disabled="busy" placeholder="例如 192.168.1.10" /></label>
+    <label v-else>本机的局域网 IPv4 地址<input v-model="address" :disabled="busy" placeholder="例如 192.168.1.10" /></label>
     <p v-if="error" role="alert">{{ error }}</p>
-    <footer><button type="button" @click="modal?.close()">{{ link ? "停止传书" : "取消" }}</button>
+    <footer><button autofocus type="button" @click="modal?.close()">{{ link ? "停止传书" : "取消" }}</button>
       <button v-if="!link" type="button" class="primary-button" :disabled="!address.trim() || busy" @click="start">生成临时链接</button></footer>
   </dialog>
 </template>

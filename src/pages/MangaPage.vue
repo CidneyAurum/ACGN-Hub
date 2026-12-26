@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import { createMangaChapterService } from "@/infrastructure/manga/tauri-manga-chapter-service";
-import { isTauriRuntime } from "@/shared/runtime";
-import { joinWindowsPath, sanitizeFileName } from "@/domain/organization";
+import { isTauriRuntime, isAndroidRuntime } from "@/shared/runtime";
+import { joinWindowsPath, sanitizeFileName, sanitizeMobileFileName } from "@/domain/organization";
 import { loadSettings } from "@/shared/settings";
 import { useLocalDownloadStore } from "@/stores/local-download";
 
+const android = isAndroidRuntime();
 const title = ref("");
 const chapter = ref("");
 const imageText = ref("");
@@ -24,7 +25,7 @@ async function packageChapter(): Promise<void> {
   result.value = "";
   completedTaskId.value = "";
   if (!isTauriRuntime()) {
-    error.value = "漫画章节下载和 CBZ 打包只在桌面端可用";
+    error.value = "请在 ACGN Hub 应用内打包漫画";
     return;
   }
   const cleanTitle = title.value.trim();
@@ -38,8 +39,12 @@ async function packageChapter(): Promise<void> {
     return;
   }
   const settings = loadSettings();
-  if (!isAbsoluteWindowsPath(settings.obsidianEbookDirectory) || !isAbsoluteWindowsPath(settings.incomingDirectory)) {
-    error.value = "请先在设置中填写有效的 Obsidian 电子书和 Incoming 绝对路径";
+  if (android && imageUrls.value.some((url) => !/^https:\/\//i.test(url))) {
+    error.value = "安卓端只支持 HTTPS 图片地址";
+    return;
+  }
+  if (!validDirectory(settings.obsidianEbookDirectory) || !validDirectory(settings.incomingDirectory)) {
+    error.value = android ? "请重新打开应用以初始化书架目录" : "请先在设置中填写有效的 Obsidian 电子书和 Incoming 绝对路径";
     return;
   }
   running.value = true;
@@ -48,7 +53,8 @@ async function packageChapter(): Promise<void> {
     const stamp = Date.now();
     const outputRoot = settings.obsidianEbookDirectory;
     const tempDirectory = joinWindowsPath(settings.incomingDirectory, "MangaTemp", String(stamp));
-      const mangaFile = `${sanitizeFileName(`${cleanTitle} - ${cleanChapter}`).slice(0, 165)}.cbz`;
+    const label = cleanTitle + " - " + cleanChapter;
+    const mangaFile = android ? sanitizeMobileFileName(label + ".cbz") : sanitizeFileName(label).slice(0, 165) + ".cbz";
     const outputPath = joinWindowsPath(outputRoot, mangaFile);
     localTaskId = localDownloadStore.create({
       kind: "manga",
@@ -80,12 +86,12 @@ async function packageChapter(): Promise<void> {
       result.value = "任务已取消，已清理本次生成文件。";
       return;
     }
-    result.value = `已下载 ${packaged.pageCount} 页 CBZ 到 Obsidian 电子书目录：${packaged.outputPath}`;
+    result.value = android ? "已生成 " + packaged.pageCount + " 页 CBZ，已加入本地漫画。" : `已下载 ${packaged.pageCount} 页 CBZ 到 Obsidian 电子书目录：${packaged.outputPath}`;
     completedTaskId.value = localTaskId!;
     cookie.value = "";
     referer.value = "";
   } catch (cause) {
-    const message = cause instanceof Error ? cause.message : "漫画章节打包失败";
+    const message = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "漫画章节打包失败";
     if (localTaskId) {
       try { await localDownloadStore.fail(localTaskId, message); }
       catch { error.value = "任务已停止，但临时文件未能清理，请检查 Incoming 目录。"; }
@@ -96,7 +102,8 @@ async function packageChapter(): Promise<void> {
   }
 }
 
-function isAbsoluteWindowsPath(value: string): boolean {
+function validDirectory(value: string): boolean {
+  if (android) return value.startsWith("/") && !value.startsWith("//") && !value.split("/").some((p) => p === ".." || p === ".");
   return /^(?:[A-Za-z]:[\\/]|\\\\)/.test(value.trim());
 }
 </script>

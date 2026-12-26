@@ -475,6 +475,20 @@ fn image_entry(name: &str) -> bool {
         "jpg" | "jpeg" | "png" | "gif" | "webp" | "avif")
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn import_comic_page_count(file: &mut File) -> Result<usize, String> {
+    let size = file.metadata().map_err(|_| "无法读取漫画文件信息")?.len();
+    if size == 0 || size > MAX_ARCHIVE_BYTES { return Err("漫画为空或超过 512 MB".into()); }
+    let pages = list_comic_pages(file)?;
+    // Check signatures and ZIP checksums before registering a private copy.
+    // Read one bounded entry at a time, using the same checks as the viewer.
+    let mut archive = zip::ZipArchive::new(file).map_err(|_| "漫画归档已损坏")?;
+    for (index, page) in pages.iter().enumerate() {
+        comic_image(&mut archive, page).map_err(|error| format!("第 {} 页：{error}", index + 1))?;
+    }
+    Ok(pages.len())
+}
+
 fn list_comic_pages(file: &mut File) -> Result<Vec<ComicPage>, String> {
     preflight_zip_directory(file)?;
     let mut archive = zip::ZipArchive::new(file).map_err(|_| "CBZ 不是有效的 ZIP 漫画归档，或文件已损坏")?;
@@ -585,6 +599,16 @@ fn protocol_error(status: StatusCode, message: &str, head: bool) -> Response<Vec
     reply
 }
 
+fn comic_image(archive: &mut zip::ZipArchive<&mut File>, chosen: &ComicPage) -> Result<(Vec<u8>, &'static str), String> {
+    let mut entry = archive.by_index(chosen.index).map_err(|_| "无法读取此漫画页")?;
+    if entry.name().replace('\\', "/") != chosen.name || entry.size() != chosen.size { return Err("漫画归档内容已变化，请重新打开".into()); }
+    let mut bytes = Vec::new();
+    (&mut entry).take(chosen.size.min(MAX_PAGE_BYTES) + 1).read_to_end(&mut bytes).map_err(|_| "漫画页已损坏，无法读取")?;
+    if bytes.len() as u64 > MAX_PAGE_BYTES || bytes.len() as u64 != chosen.size { return Err("漫画页大小无效或超过 50 MB".into()); }
+    let mime = ImageFormat::detect(&bytes).map(ImageFormat::mime).ok_or("此漫画页不是受支持的真实图片")?;
+    Ok((bytes, mime))
+}
+
 fn read_comic_page(media: &mut LocalMedia, page: usize, head: bool) -> Result<Response<Vec<u8>>, String> {
     let pages = match &media.content {
         Content::Comic(pages) | Content::Epub(pages) => pages,
@@ -592,12 +616,7 @@ fn read_comic_page(media: &mut LocalMedia, page: usize, head: bool) -> Result<Re
     };
     let chosen = pages.get(page).cloned().ok_or("漫画页码超出范围")?;
     let mut archive = zip::ZipArchive::new(&mut media.source.file).map_err(|_| "CBZ 已损坏，无法读取")?;
-    let mut entry = archive.by_index(chosen.index).map_err(|_| "无法读取此漫画页")?;
-    if entry.name().replace('\\', "/") != chosen.name || entry.size() != chosen.size { return Err("漫画归档内容已变化，请重新打开".into()); }
-    let mut bytes = Vec::new();
-    (&mut entry).take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes).map_err(|_| "漫画页已损坏，无法读取")?;
-    if bytes.len() as u64 > MAX_PAGE_BYTES || bytes.len() as u64 != chosen.size { return Err("漫画页大小无效或超过 50 MB".into()); }
-    let mime = ImageFormat::detect(&bytes).map(ImageFormat::mime).ok_or("此漫画页不是受支持的真实图片")?;
+    let (bytes, mime) = comic_image(&mut archive, &chosen)?;
     let length = bytes.len();
     crate::diagnostics::record(&format!("local_viewer.page index={page} bytes={length}"));
     let mut reply = response(StatusCode::OK, mime, if head { Vec::new() } else { bytes });

@@ -1,25 +1,25 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { sourceEndpointRevision } from "@/domain/exact-source-work";
+import { bookLabel, bookReadingMetadata } from "@/domain/local-book-library";
 import { useRoute } from "vue-router";
 import { encodeLocalViewerResumeExpectation } from "@/domain/local-viewer";
 import { bookFingerprintLookup } from "@/domain/recent-reading";
 import { useComicRequests } from "@/application/comic-requests";
 import { useComicDetails } from "@/application/comic-details";
-import { DEFAULT_RESOURCE_SOURCE_CONFIGS } from "@/infrastructure/sources/default-sources";
-import type { SourceConfig } from "@/domain/source";
+import { useComicSources } from "@/application/comic-sources";
 import { invoke } from "@tauri-apps/api/core";
 import ComicShelfArt from "@/components/ComicShelfArt.vue";
 import ComicCover from "@/components/ComicCover.vue";
 import ComicReader from "@/components/ComicReader.vue";
 import ComicNotes from "@/components/ComicNotes.vue";
 import AppIcon from "@/components/AppIcon.vue";
-import { chapterKey, chapterLabel, comicKey, localComicLocation, matchesComicChapter, type ComicWork } from "@/domain/comic-reader";
+import { chapterKey, chapterLabel, chapterLanguage, compactChapter, isChineseChapter, comicKey, localComicLocation, matchesComicChapter, type ComicWork } from "@/domain/comic-reader";
 import type { ResourceItem } from "@/domain/resource";
 import { useComicReader, noteMarkdown, noteKey, noteLabel, type ComicNote } from "@/stores/comic-reader";
 import { useSourceConfigStore } from "@/stores/source-config";
 import { useLocalDownloadStore } from "@/stores/local-download";
-import { comicSources, comicError, type findComics } from "@/infrastructure/manga/comic-catalogue";
+import { comicError, comicTitleIncludes, type findComics } from "@/infrastructure/manga/comic-catalogue";
 import type { ComicBook } from "@/infrastructure/manga/comic-pages";
 import { normalizeSourceTitle } from "@/infrastructure/sources/source-matching";
 import { isAndroidRuntime, isTauriRuntime } from "@/shared/runtime";
@@ -27,22 +27,7 @@ import { isAndroidRuntime, isTauriRuntime } from "@/shared/runtime";
 const requests = useComicRequests();
 const openDetails = useComicDetails(), sources = useSourceConfigStore(), store = useComicReader();
 const local = useLocalDownloadStore();
-const enabled = computed(() => comicSources(sources.enabledConfigs));
-const adding = ref("");
-const available = computed(() => DEFAULT_RESOURCE_SOURCE_CONFIGS.flatMap((preset) => {
-  if (!["builtin:komiic", "builtin:manhuagui", "builtin:hot-manga", "builtin:mangadex"].includes(preset.id)) return [];
-  const saved = sources.configs.find((c) => c.id === preset.id || c.url === preset.url);
-  return saved?.enabled ? [] : [saved ?? preset];
-}));
-async function enable(config: SourceConfig) {
-  if (adding.value) return;
-  adding.value = config.id;
-  try {
-    if (sources.configs.some((c) => c.id === config.id)) await sources.patch(config, { enabled: true });
-    else await sources.save({ ...config, enabled: true, updatedAt: new Date().toISOString() });
-  } catch (cause) { error.value = comicError(cause); }
-  finally { adding.value = ""; }
-}
+const { enabled, available, adding, enable, problem, chinese, suggestion } = useComicSources();
 const selected = ref(""), keyword = ref(""), lookup = ref("");
 const note = ref<ComicNote>(), noteFilter = ref(""), message = ref("");
 const chapters = shallowRef<ComicBook>(), reader = shallowRef<{ book: ComicBook; chapter: ResourceItem; start?: number }>();
@@ -53,7 +38,7 @@ const tabs = ["继续阅读", "我的收藏", "本地漫画", "私人笔记"] as
 const route = useRoute();
 const tab = ref<typeof tabs[number]>(route.query.tab === "notes" ? "私人笔记" : route.query.tab === "local" ? "本地漫画" : "继续阅读");
 interface SourceResult {
-  id: string; source: string; works: Awaited<ReturnType<typeof findComics>>;
+  id: string; source: string; multilingual: boolean; works: Awaited<ReturnType<typeof findComics>>;
   loading: boolean; error?: string;
 }
 const results = ref<SourceResult[]>([]);
@@ -63,14 +48,14 @@ const shelfQuery = ref("");
 const shelfFilter = computed(() => normalizeSourceTitle(shelfQuery.value || lookup.value));
 const localResults = computed(() => {
   const term = normalizeSourceTitle(lookup.value);
-  return term ? libraryBooks.value.filter((t) => normalizeSourceTitle(t.title).includes(term)) : libraryBooks.value;
+  return term ? libraryBooks.value.filter((t) => comicTitleIncludes(t.title, term)) : libraryBooks.value;
 });
 const localBooks = computed(() => !shelfQuery.value ? localResults.value :
-  libraryBooks.value.filter((t) => normalizeSourceTitle(t.title).includes(shelfFilter.value)));
+  libraryBooks.value.filter((t) => comicTitleIncludes(t.title, shelfFilter.value)));
 const history = computed(() => !shelfFilter.value ? store.state.history :
-  store.state.history.filter((h) => normalizeSourceTitle(h.work.title).includes(shelfFilter.value)));
+  store.state.history.filter((h) => comicTitleIncludes(h.work.title, shelfFilter.value)));
 const favorites = computed(() => !shelfFilter.value ? store.state.favorites :
-  store.state.favorites.filter((w) => normalizeSourceTitle(w.title).includes(shelfFilter.value)));
+  store.state.favorites.filter((w) => comicTitleIncludes(w.title, shelfFilter.value)));
 const notes = computed(() => {
   const term = noteFilter.value.trim().toLowerCase();
   return term ? store.state.notes.filter((n) => [noteLabel(n), n.body, n.status, n.tags].join(" ").toLowerCase().includes(term)) : store.state.notes;
@@ -109,7 +94,11 @@ function openOnlineNote(n: ComicNote) {
   if (work) void openBook(work, n.chapterId || undefined, n.page || 1);
 }
 let searchRequest = new AbortController(), bookRequest = new AbortController();
-const desktop = isTauriRuntime() && !isAndroidRuntime();
+const android = isAndroidRuntime();
+const desktop = isTauriRuntime() && !android;
+const documentBusy = ref(false);
+const importMessage = ref("");
+const importedId = ref("");
 const icons = ["clock", "bookmark", "folder", "note"];
 const searchInput = ref<HTMLInputElement>();
 const filter = ref(""), descending = ref(false);
@@ -123,7 +112,8 @@ const counts = computed(() => [history.value.length, favorites.value.length, loc
 const activeCount = computed(() => counts.value[tabs.indexOf(tab.value)]);
 const totalOnShelf = computed(() => [store.state.history.length, store.state.favorites.length, libraryBooks.value.length, store.state.notes.length][tabs.indexOf(tab.value)]);
 const pending = computed(() => results.value.filter((r) => r.loading).length);
-const requested = computed(() => enabled.value.filter((config) =>
+const chineseOnly = ref(false);
+const requested = computed(() => chineseOnly.value ? chinese.value : enabled.value.filter((config) =>
   selected.value ? selected.value === config.id : config.type !== "mangadex" || store.state.includeDex));
 const lastRead = computed(() => {
   const book = chapters.value;
@@ -132,11 +122,42 @@ const lastRead = computed(() => {
 const entries = computed(() => (chapters.value?.chapters ?? []).map((item) => {
   const label = chapterLabel(item);
   const key = chapterKey(label);
-  return { item, label, category: key?.startsWith("chapter:") ? "分话" : key ? "单行本" : "其他" };
+  return { item, label, language: chapterLanguage(item), category: key?.startsWith("chapter:") ? "分话" : key ? "单行本" : "其他" };
 }));
-const sections = computed(() => groups.filter((g) => g === "全部" || entries.value.some((e) => e.category === g)));
+const multilingual = computed(() => chapters.value?.chapters[0]?.sourceId.startsWith("mangadex:"));
+const languages = computed(() => [...new Set(entries.value.map((e) => e.language).filter(Boolean))]);
+const hasChinese = computed(() => entries.value.some((e) => isChineseChapter(e.item)));
+const language = ref("");
+const byLanguage = computed(() => entries.value.filter((e) => !language.value || e.language === language.value));
+const startChapter = computed(() => byLanguage.value.find((e) => e.item.id === lastRead.value?.resourceId)
+  ?? byLanguage.value.find((e) => e.category === "分话") ?? byLanguage.value[0]);
+const startLabel = computed(() => {
+  const first = startChapter.value;
+  const resume = first && first.item.id === lastRead.value?.resourceId;
+  if (multilingual.value && first?.language) return (resume ? "续读" : "阅读") + first.language + "版";
+  return resume ? "接着读" : "开始阅读";
+});
+function changeLanguage(value: string) {
+  language.value = value;
+  group.value = "全部";
+  filter.value = "";
+}
+async function searchChinese() {
+  const title = chapters.value?.work.title;
+  if (!title) return;
+  if (!chinese.value.length && suggestion.value) {
+    await enable(suggestion.value);
+    await nextTick();
+  }
+  if (!chinese.value.length) return;
+  keyword.value = title;
+  selected.value = "";
+  chineseOnly.value = enabled.value.some((c) => c.type === "mangadex");
+  await search();
+}
+const sections = computed(() => groups.filter((g) => g === "全部" || byLanguage.value.some((e) => e.category === g)));
 const shown = computed(() => {
-  const items = entries.value.filter(({ category, label }) =>
+  const items = byLanguage.value.filter(({ category, label }) =>
     (group.value === "全部" || group.value === category) && matchesComicChapter(label, filter.value));
   return descending.value ? items.reverse() : items;
 });
@@ -152,17 +173,20 @@ function showLocal() {
   void nextTick(() => document.getElementById("comic-library")?.scrollIntoView({ block: "nearest" }));
 }
 function startReading(book: ComicBook) {
-  const chapter = book.chapters.find((item) => item.id === lastRead.value?.resourceId)
-    ?? entries.value.find((e) => e.category === "分话")?.item ?? book.chapters[0];
+  const chapter = startChapter.value?.item;
   if (chapter) reader.value = { book, chapter };
 }
 
 function updateBook(book: ComicBook) {
   group.value = "全部"; filter.value = ""; descending.value = false;
   chapters.value = book;
+  // The catalogue starts in Chinese. Resuming a specific history item still opens that exact translation.
+  language.value = multilingual.value && languages.value.length > 1
+    ? entries.value.find((e) => isChineseChapter(e.item))?.language ?? "" : "";
 }
 function locateProgress() {
   if (!lastRead.value) return;
+  language.value = "";
   group.value = "全部"; filter.value = "";
   void nextTick(() => {
     const el = chapterList.value?.querySelector<HTMLButtonElement>("[aria-current=step]");
@@ -191,6 +215,7 @@ let initialized = false;
 watch(() => JSON.stringify(enabled.value.map((c) => [c.id, c.connectionRevision, c.endpointRevision]).sort()), () => {
   if (!initialized) return;
   if (selected.value && !enabled.value.some((config) => config.id === selected.value)) selected.value = "";
+  if (!chinese.value.length || !enabled.value.some((c) => c.type === "mangadex")) chineseOnly.value = false;
   reset();
 });
 onMounted(async () => {
@@ -224,11 +249,18 @@ async function search() {
   await nextTick();
   if (signal.aborted || keyword.value.trim() !== query) return;
   lookup.value = query;
-  results.value = requested.value.map((c) => ({ id: c.id, source: c.name, works: [], loading: false }));
+  results.value = requested.value.map((c) => ({ id: c.id, source: c.name, multilingual: c.type === "mangadex", works: [], loading: false }));
   results.value.forEach((result) => { void runSource(result); });
   if (!results.value.length) tab.value = "本地漫画";
 }
+function selectSource(event: Event) {
+  const value = (event.target as HTMLSelectElement).value;
+  chineseOnly.value = value === "chinese-only";
+  selected.value = chineseOnly.value ? "" : value;
+  reset();
+}
 function setDex(value: boolean) {
+  chineseOnly.value = false;
   if (store.save({ includeDex: value }) && lookup.value && !selected.value && !chapters.value) void search();
 }
 async function openBook(work: ComicWork, resume?: string, start?: number) {
@@ -269,9 +301,55 @@ async function details(book: ComicBook) {
   try { await openDetails(book, () => book === chapters.value, lookup.value); }
   catch (cause) { error.value = comicError(cause); }
 }
+async function importComic() {
+  if (!android || documentBusy.value) return;
+  documentBusy.value = true;
+  importMessage.value = "";
+  importedId.value = "";
+  try {
+    const known = libraryBooks.value.flatMap((task) => task.contentFingerprint ? [task.contentFingerprint.contentSha256] : []);
+    const file = await invoke<{ cancelled?: boolean; duplicate?: boolean; name: string; path: string; directory: string; pages: number; sha256: string }>(
+      "comic_document", { action: "importComic", known });
+    if (file.cancelled) return;
+    if (file.duplicate || libraryBooks.value.some((task) => task.outputPath === file.path || task.contentFingerprint?.contentSha256 === file.sha256)) {
+      importMessage.value = "书架里已有相同漫画，已跳过导入。";
+      return;
+    }
+    const label = bookLabel(file.name);
+    const reading = bookReadingMetadata({ ...label, path: file.path, title: label.title || "导入漫画", edition: "", mediaId: "" });
+    const title = [reading.seriesTitle, reading.unitTitle].filter(Boolean).join(" · ");
+    const id = local.create({ kind: "manga", title, reading, sourceName: "本地导入", directory: file.directory,
+      outputPath: file.path, totalUnits: file.pages });
+    if (await local.complete(id, "已复制到应用私有书架")) {
+      importedId.value = id;
+      importMessage.value = "已导入《" + title + "》，共 " + file.pages + " 页。";
+      keyword.value = ""; shelfQuery.value = ""; reset();
+      tab.value = "本地漫画";
+    }
+  } catch (cause) { importMessage.value = comicError(cause); }
+  finally { documentBusy.value = false; }
+}
+
+async function mobileBackup(action: "writeNotes" | "writeBackup" | "readBackup", content?: string) {
+  if (documentBusy.value) return;
+  documentBusy.value = true;
+  message.value = "";
+  try {
+    const result = await invoke<{ cancelled?: boolean; content?: string }>("comic_document", { action, content });
+    if (result.cancelled) return;
+    if (action === "readBackup") {
+      if (store.merge((result.content ?? "").replace(/^\uFEFF/, ""))) message.value = "已补充缺失记录，原有笔记和进度已保留。";
+    } else message.value = "已保存到所选位置。";
+  } catch (cause) {
+    message.value = cause instanceof SyntaxError || cause instanceof Error && cause.name === "ZodError"
+      ? "请选择 ACGN 漫画记录 JSON，原有记录未改动。" : comicError(cause);
+  } finally { documentBusy.value = false; }
+}
+
 async function download(markdown: boolean) {
   if (!store.refresh()) return;
   const text = markdown ? noteMarkdown(store.state.notes) : JSON.stringify(store.state, null, 2);
+  if (android) return mobileBackup(markdown ? "writeNotes" : "writeBackup", text);
   if (desktop) {
     try {
       const saved = await invoke<boolean>(markdown ? "save_reading_notes_markdown" : "save_comic_backup", { content: text });
@@ -304,7 +382,7 @@ async function restore(event: Event) {
       <nav aria-label="漫画工具">
         <RouterLink to="/sources?type=manga"><AppIcon name="sliders" :size="16" />管理来源</RouterLink>
         <RouterLink to="/resources?type=manga"><AppIcon name="download" :size="16" />批量下载</RouterLink>
-        <RouterLink v-if="desktop" to="/manga"><AppIcon name="archive" :size="16" />打包 CBZ</RouterLink>
+        <RouterLink v-if="desktop || android" to="/manga"><AppIcon name="archive" :size="16" />打包 CBZ</RouterLink>
       </nav>
     </header>
 
@@ -319,7 +397,8 @@ async function restore(event: Event) {
               placeholder="输入漫画名或简称" @input="lookup && keyword.trim() !== lookup && reset()" />
             <button v-if="keyword" type="button" aria-label="清空搜索" @click="clearSearch"><AppIcon name="close" :size="16" /></button>
           </div>
-          <select v-model="selected" aria-label="漫画来源" @change="reset">
+          <select :value="chineseOnly ? 'chinese-only' : selected" aria-label="漫画来源" @change="selectSource">
+            <option v-if="chinese.length && enabled.some((s) => s.type === 'mangadex')" value="chinese-only">仅中文源</option>
             <option value="">{{ enabled.some((s) => s.type !== "mangadex" || store.state.includeDex) ? "聚合搜索" : "本地漫画" }}</option>
             <option v-for="s in enabled" :key="s.id" :value="s.id">{{ s.name }}{{ s.type === "mangadex" ? " · 备用" : "" }}</option>
           </select>
@@ -327,7 +406,7 @@ async function restore(event: Event) {
         </form>
         <div v-if="!sources.loading" class="source-options">
           <span v-if="enabled.length" class="source-count">已启用 {{ enabled.length }} 个来源</span>
-          <label v-if="enabled.some((c) => c.type === 'mangadex')" title="聚合搜索和换源时查询 MangaDex">
+          <label v-if="!chineseOnly && enabled.some((c) => c.type === 'mangadex')" title="聚合搜索和换源时查询 MangaDex">
             <input type="checkbox" :checked="store.state.includeDex" @change="setDex(!store.state.includeDex)" /> 包含 MangaDex
           </label>
           <details v-if="available.length" class="quick-enable" :open="!enabled.length">
@@ -342,8 +421,8 @@ async function restore(event: Event) {
       </div>
     </section>
 
-    <p v-if="error || store.error || sources.error" class="comic-notice" role="alert">
-      <AppIcon name="warning" :size="17" />{{ error || store.error || sources.error }}
+    <p v-if="error || problem || store.error || sources.error" class="comic-notice" role="alert">
+      <AppIcon name="warning" :size="17" />{{ error || problem || store.error || sources.error }}
       <button v-if="retryBook" class="text-link" @click="retryBook()">重试目录</button>
       <RouterLink v-if="retryBook" to="/sources?type=manga">管理来源</RouterLink>
     </p>
@@ -361,15 +440,28 @@ async function restore(event: Event) {
         <button class="comic-close" :aria-label="lookup ? '返回搜索结果' : '收起目录'" :title="lookup ? '返回搜索结果' : '收起目录'" @click="chapters = undefined"><AppIcon name="close" /></button>
         <div class="book-actions">
           <button @click="details(chapters)">作品详情与下载</button>
-          <button class="comic-primary" @click="startReading(chapters)"><AppIcon name="manga" :size="16" />{{ lastRead ? "接着读" : "开始阅读" }}</button>
+          <button class="comic-primary" @click="startReading(chapters)"><AppIcon name="manga" :size="16" />{{ startLabel }}</button>
         </div>
       </header>
+      <div v-if="multilingual" class="chapter-languages">
+        <div v-if="languages.length > 1" class="categories" role="group" aria-label="章节语言">
+          <button :aria-pressed="!language" @click="changeLanguage('')">全部语言</button>
+          <button v-for="lang in languages" :key="lang" :aria-pressed="language === lang" @click="changeLanguage(lang)">{{ lang }}</button>
+        </div>
+        <small v-else-if="hasChinese">{{ languages[0] }}版</small>
+        <template v-if="!hasChinese">
+          <small>此版本暂无中文章节{{ languages.length ? "，仅有" + languages.join("、") : "" }}</small>
+          <button v-if="chinese.length || suggestion" class="text-link" :disabled="!!adding" @click="searchChinese">
+            {{ chinese.length ? "查找中文版" : "启用 " + suggestion?.name + " 查找中文版" }}<AppIcon name="right" :size="14" />
+          </button>
+        </template>
+      </div>
       <div class="chapter-tools">
         <div v-if="sections.length > 2" class="categories" role="group" aria-label="章节分类">
           <button v-for="g in sections" :key="g" :aria-pressed="group === g" @click="group = g">{{ g }}</button>
         </div>
         <strong v-else>章节目录</strong>
-        <small v-if="filter || group !== '全部'">{{ shown.length }} 个章节</small>
+        <small v-if="language || filter || group !== '全部'">{{ shown.length }} 个章节</small>
         <div class="chapter-options">
           <input v-model="filter" type="search" aria-label="筛选漫画章节" placeholder="筛选话数或标题" />
           <button :aria-pressed="descending" @click="descending = !descending"><AppIcon name="sort" :size="16" />{{ descending ? "倒序" : "正序" }}</button>
@@ -377,7 +469,10 @@ async function restore(event: Event) {
       </div>
       <div ref="chapterList" class="chapter-list">
         <button v-for="{ item, label } in shown" :key="item.id" :title="label" :aria-current="item.id === lastRead?.resourceId ? 'step' : undefined"
-          @click="reader = { book: chapters, chapter: item }">{{ label }}</button>
+          @click="reader = { book: chapters, chapter: item }">
+          {{ compactChapter(item) }}
+          <small v-if="multilingual">{{ chapterLanguage(item) }}{{ item.volume != null ? " · 卷" + item.volume : "" }}</small>
+        </button>
         <p v-if="!shown.length">没有符合条件的章节。</p>
       </div>
     </section>
@@ -388,7 +483,7 @@ async function restore(event: Event) {
         <button class="comic-close" aria-label="关闭搜索结果" @click="clearSearch"><AppIcon name="close" /></button>
       </header>
       <div v-for="r in results" :key="r.id" class="result">
-        <strong>{{ r.source }}</strong>
+        <strong>{{ r.source }} <small>{{ r.multilingual ? "多语言" : "中文源" }}</small></strong>
         <div v-if="r.works.length" class="result-list">
           <button v-for="work in r.works" :key="comicKey(work)" :title="work.title" @click="openBook(work)">
             <ComicCover :src="work.cover" :title="work.title" />
@@ -442,6 +537,12 @@ async function restore(event: Event) {
         </div>
       </div>
       <template v-else-if="tab === '本地漫画'">
+        <div v-if="android" class="local-actions android-import">
+          <button class="comic-primary" :disabled="documentBusy" @click="importComic"><AppIcon name="plus" :size="17" />{{ documentBusy ? "正在导入…" : "导入 CBZ / ZIP" }}</button>
+          <small>复制到应用内，原文件保留。卸载应用会删除副本。</small>
+          <span v-if="importMessage" role="status">{{ importMessage }}</span>
+          <RouterLink v-if="importedId" :to="{ path: '/viewer/local/' + encodeURIComponent(importedId), query: { from: 'comic-shelf' } }">立即阅读</RouterLink>
+        </div>
         <div v-if="desktop && localBooks.length" class="local-actions"><RouterLink to="/library"><AppIcon name="plus" :size="16" />导入 CBZ / ZIP</RouterLink></div>
         <div class="shelf">
           <RouterLink v-for="t in localBooks.slice(0, limit)" :key="t.id" class="tile" :to="{ path: '/viewer/local/' + encodeURIComponent(t.id), query: { from: 'comic-shelf' } }">
@@ -452,9 +553,10 @@ async function restore(event: Event) {
       <template v-else>
         <div class="note-actions">
           <input v-model="noteFilter" type="search" aria-label="搜索笔记" placeholder="搜索书名、标签或感想" />
-          <button :disabled="!store.state.notes.length" @click="download(true)"><AppIcon name="download" :size="16" />导出 Markdown</button>
-          <button @click="download(false)">备份漫画记录</button>
-          <label class="import-note">合并备份<input type="file" accept=".json" @change="restore" /></label>
+          <button :disabled="documentBusy || !store.state.notes.length" @click="download(true)"><AppIcon name="download" :size="16" />导出 Markdown</button>
+          <button :disabled="documentBusy" @click="download(false)">备份漫画记录</button>
+          <button v-if="android" :disabled="documentBusy" @click="mobileBackup('readBackup')">合并备份</button>
+          <label v-else class="import-note">合并备份<input type="file" accept=".json" @change="restore" /></label>
         </div>
         <p class="note-hint">备份包含笔记、在线历史、收藏和偏好。合并只补充缺失的记录。</p>
         <p v-if="message" class="note-hint" role="status">{{ message }}</p>

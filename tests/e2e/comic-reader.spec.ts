@@ -494,3 +494,78 @@ test("滚动遇到失败页只在成功重试后记进度，已读页仍可返�
   await reader.getByRole("button", { name: "上一页" }).click();
   await expect.poll(saved).toBe(1);
 });
+
+async function openDexTranslations(page: Page, languages: string[]) {
+  await page.setViewportSize({ width: 360, height: 720 });
+  await page.addInitScript(() => {
+    localStorage.setItem("acgn-hub.source-configs.v1", JSON.stringify([{
+      type: "mangadex", name: "MangaDex", url: "https://api.mangadex.org", id: "fixture:dex",
+      enabled: true, createdAt: "2026-01-01", updatedAt: "2026-01-01",
+    }]));
+  });
+  const work = { id: "11111111-2222-3333-4444-555555555555", attributes: { title: { zh: "孤独摇滚！" } } };
+  const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFAgH/q842AAAAAElFTkSuQmCC", "base64");
+  await page.route("https://api.mangadex.org/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.startsWith("/at-home")) return route.fulfill({ json: { result: "ok", baseUrl: "https://img.example.test", chapter: { hash: "1", data: ["a.png"] } } });
+    const data = path === "/manga" ? [work] : path.endsWith("/feed") ? languages.map((lang) => ({
+      id: "first-" + lang, attributes: { translatedLanguage: lang, volume: "1", chapter: "1", pages: 1 },
+    })) : work;
+    return route.fulfill({ json: { result: "ok", data } });
+  });
+  await page.route("https://img.example.test/**", (route) => route.fulfill({ contentType: "image/png", body: image }));
+  await page.route("https://komiic.com/api/query", (route) => {
+    const { operationName, variables } = route.request().postDataJSON();
+    const title = "孤獨搖滾";
+    const data = {
+      searchComicAndAuthorQuery: { searchComicsAndAuthors: { comics: JSON.stringify(variables).includes("！") ? [] : [{ id: "1232", title }] } },
+      comicByIds: { comicByIds: [{ title }] },
+      chapterByComicId: { chaptersByComicId: [{ id: "1", serial: "01", type: "chapter" }] },
+      imagesByChapterId: { imagesByChapterId: [{ kid: "1-1" }] },
+    }[operationName as string];
+    return route.fulfill({ json: { data } });
+  });
+  await page.route("https://komiic.com/api/image/**", (route) => route.fulfill({ contentType: "image/png", body: image }));
+  await page.goto("/#/comics");
+  await page.getByRole("combobox", { name: "漫画来源" }).selectOption("fixture:dex");
+  await page.getByRole("searchbox", { name: "搜索漫画" }).fill("孤独摇滚！");
+  await page.getByRole("button", { name: "搜索漫画" }).click();
+  await page.locator(".result-list button").first().click();
+  await expect(page.locator(".chapter-list")).toBeVisible();
+}
+
+test("MangaDex 混合语言目录优先简中，允许明确选择英文", async ({ page }) => {
+  await openDexTranslations(page, ["en", "zh-hk", "zh", "ja"]);
+  const group = page.getByRole("group", { name: "章节语言" });
+  await expect(group.getByRole("button", { name: "简中" })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".chapter-list button")).toHaveCount(1);
+  await expect(page.locator(".chapter-list button")).toContainText("简中");
+  await expect(page.getByRole("button", { name: "阅读简中版" })).toBeVisible();
+  await group.getByRole("button", { name: "英文" }).click();
+  await page.getByRole("button", { name: "阅读英文版" }).click();
+  await expect(page.locator(".reader-title")).toContainText("英文 · 第1话");
+  await page.getByRole("button", { name: "查找中文版" }).click();
+  await page.getByLabel("MangaDex 章节", { exact: true }).selectOption({ index: 1 });
+  const find = page.getByRole("dialog", { name: "查找中文版" });
+  await expect(find.getByLabel("MangaDex 章节").locator("option")).toHaveCount(3);
+  await find.getByText("选用此源").click();
+  await find.getByText("确认换源").click();
+  await expect(page.locator(".reader-title")).toContainText("简中 · 第1话");
+  await expect(page.getByLabel("在线章节").locator("option")).toHaveCount(4);
+});
+
+test("纯英文版先说明语言，明确启用中文源后按简繁标题换源", async ({ page }) => {
+  await openDexTranslations(page, ["en"]);
+  await expect(page.getByText("此版本暂无中文章节，仅有英文")).toBeVisible();
+  await page.getByRole("button", { name: "阅读英文版" }).click();
+  const reader = page.getByRole("dialog", { name: "在线漫画阅读器" });
+  await reader.getByRole("button", { name: "查找中文版" }).click();
+  const find = page.getByRole("dialog", { name: "查找中文版" });
+  await find.getByRole("button", { name: "启用 Komiic 并搜索" }).click();
+  await expect(find.locator("article")).toHaveCount(1);
+  await find.getByText("选用此源").click();
+  await find.getByText("确认换源").click();
+  await expect(reader.locator(".reader-title")).toContainText("中文 · 第01话 · Komiic");
+  await expect(reader.getByRole("button", { name: "查找中文版" })).toHaveCount(0);
+  await expect(reader.getByRole("button", { name: "私人笔记" })).toBeEnabled();
+});
