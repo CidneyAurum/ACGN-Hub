@@ -495,8 +495,8 @@ test("滚动遇到失败页只在成功重试后记进度，已读页仍可返�
   await expect.poll(saved).toBe(1);
 });
 
-async function openDexTranslations(page: Page, languages: string[]) {
-  await page.setViewportSize({ width: 360, height: 720 });
+async function openDexTranslations(page: Page, languages: string[], viewport = { width: 360, height: 720 }) {
+  await page.setViewportSize(viewport);
   await page.addInitScript(() => {
     localStorage.setItem("acgn-hub.source-configs.v1", JSON.stringify([{
       type: "mangadex", name: "MangaDex", url: "https://api.mangadex.org", id: "fixture:dex",
@@ -568,4 +568,27 @@ test("纯英文版先说明语言，明确启用中文源后按简繁标题换�
   await expect(reader.locator(".reader-title")).toContainText("中文 · 第01话 · Komiic");
   await expect(reader.getByRole("button", { name: "查找中文版" })).toHaveCount(0);
   await expect(reader.getByRole("button", { name: "私人笔记" })).toBeEnabled();
+});
+
+test("电脑端从英文目录查找中文版，仅查中文源并在聚合搜索中优先显示", async ({ page }) => {
+  await openDexTranslations(page, ["en"], { width: 1280, height: 860 });
+  const book = page.locator(".catalogue");
+  await expect(book.getByRole("button", { name: "阅读英文版" })).toBeVisible();
+  await book.getByRole("button", { name: "启用 Komiic 查找中文版" }).click();
+  const sources = page.getByRole("combobox", { name: "漫画来源" });
+  await expect(sources.locator("option:checked")).toHaveText("仅中文源");
+  const labels = page.locator(".search-results .result > strong");
+  await expect(labels).toHaveText([/Komiic.*中文源/, "本地漫画"]);
+  await expect(page.locator(".result-list button")).toContainText("孤獨搖滾");
+  await sources.selectOption({ label: "聚合搜索" });
+  await page.getByRole("checkbox", { name: "包含 MangaDex" }).check();
+  await page.getByRole("button", { name: "搜索漫画" }).click();
+  await expect(labels).toHaveText([/Komiic.*中文源/, /MangaDex.*多语言/, "本地漫画"]);
+  await page.locator(".result-list").first().getByRole("button").click();
+  await page.getByRole("button", { name: "开始阅读" }).click();
+  const reader = page.getByRole("dialog", { name: "在线漫画阅读器" });
+  await expect(reader.locator(".reader-title")).toContainText("中文 · 第01话 · Komiic");
+  await expect(reader.getByRole("button", { name: "切换到单页翻页" })).toBeVisible();
+  await expect(reader.getByRole("button", { name: "查找中文版" })).toHaveCount(0);
+  expect(await reader.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 });

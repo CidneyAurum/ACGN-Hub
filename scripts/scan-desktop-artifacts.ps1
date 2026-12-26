@@ -19,7 +19,9 @@ New-Item -ItemType Directory -Force -Path $evidenceDirectory | Out-Null
 
 $protection = Get-MpComputerStatus
 if (-not $protection.AntivirusEnabled -or -not $protection.RealTimeProtectionEnabled) { throw 'Defender must remain enabled.' }
-$platform = Get-ChildItem -LiteralPath (Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform') -Directory | Sort-Object Name -Descending | Select-Object -First 1
+$platform = Get-ChildItem -LiteralPath (Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform') -Directory |
+    Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'MpCmdRun.exe') -PathType Leaf } |
+    Sort-Object Name -Descending | Select-Object -First 1
 if (-not $platform) { throw 'Defender platform was not found.' }
 $scanner = Join-Path $platform.FullName 'MpCmdRun.exe'
 if ((Get-AuthenticodeSignature -LiteralPath $scanner).Status -ne 'Valid') { throw 'Defender scanner signature is not valid.' }

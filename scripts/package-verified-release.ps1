@@ -198,7 +198,7 @@ $manifest = [ordered]@{
     }
     sourcesCuration = [ordered]@{
         animePrimary = @('Mikan RSS', 'AcgnX RSS', 'configured anime RSS')
-        chineseMangaPrimary = @('MangaBZ', 'CopyManga')
+        chineseMangaPrimary = if ($releaseVersion -ge [version]'0.5.8') { @('MangaBZ', 'CopyManga', 'Hot Manga', 'Komiic', 'Manhuagui') } else { @('MangaBZ', 'CopyManga') }
         chineseNovelPrimary = if ($releaseVersion -ge [version]'0.5.3') { @('Wenku8 public per-volume EPUB; higher-quality available illustrations preferred', 'LNovel TXT; illustrations excluded') } else { @('LNovel TXT; illustrations excluded') }
         backup = @('MangaDex multilingual original pages', 'public video submissions', 'Internet Archive public files')
         officialFreeware = if ($releaseVersion -ge [version]'0.5.3') { 'Curated itch.io author-published complete freeware; platform files kept separate, normal anonymous free-download flow, fresh target resolved at queue start and failed retry; no site-wide coverage claim' } else { 'See official release references' }
@@ -283,6 +283,15 @@ $manifest = [ordered]@{
     removedSourceDataHandling = 'source entries and configuration removed; downloaded files and other user data preserved'
     mangaImageHandling = 'original source bytes; no image transcoding or recompression; byte-signature validation'
     nativeEvidenceAttached = [bool]$nativeRelativePath
+}
+if ($releaseVersion -ge [version]'0.5.8') {
+    $manifest['comicReader'] = [ordered]@{
+        preferredLanguages = @('zh-Hans', 'zh-Hant')
+        search = 'Chinese sources first; optional Chinese-only search; MangaDex language filters'
+        switch = 'Find existing Chinese editions and confirm chapter and page before switching'
+        reading = 'Continuous vertical scrolling or single pages; resume the selected edition'
+        guide = 'docs/comic-reader.md'
+    }
 }
 if ($nativeRelativePath) {
     if ($releaseVersion -ge [version]'0.4.0') { $manifest['workflowNativeEvidence'] = $nativeRelativePath }
