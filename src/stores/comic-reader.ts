@@ -32,6 +32,7 @@ const schema = z.object({
   favorites: z.array(work).max(2000), filter: z.enum(["原图", "轻度增强", "高对比"]),
   mode: z.enum(["quality", "balanced", "speed"]), includeDex: z.boolean(),
   fitWidth: z.boolean().optional(), reverse: z.boolean().optional(),
+  readingMode: z.enum(["continuous", "single"]).optional(),
 });
 type State = z.infer<typeof schema>;
 export function mergeComicData(current: State, raw: string): State {
@@ -92,7 +93,7 @@ export const useComicReader = defineStore("comic-reader", () => {
       return true;
     } catch { error.value = "漫画记录未保存，请检查存储空间和输入长度。"; return false; }
   }
-  function save(patch: Partial<Pick<State, "mode" | "includeDex" | "filter" | "fitWidth" | "reverse">>): boolean {
+  function save(patch: Partial<Pick<State, "mode" | "includeDex" | "filter" | "fitWidth" | "reverse" | "readingMode">>): boolean {
     return refresh() && commit(patch);
   }
   function merge(raw: string) {

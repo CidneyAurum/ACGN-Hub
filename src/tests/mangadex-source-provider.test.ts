@@ -227,3 +227,51 @@ describe("MangaDexSourceProvider", () => {
     ]);
   });
 });
+
+describe("MangaDex transport and readable chapters", () => {
+  it.each([403, 429])("does not send aliases after an HTTP %i refusal", async (status) => {
+    let calls = 0;
+    const provider = new MangaDexSourceProvider("https://api.example", { fetcher: async () => {
+      calls++;
+      return { status, json: async () => ({}) };
+    } });
+    await expect(provider.search({ keyword: "久保同学", aliases: ["Kubo"], mediaType: "manga" })).rejects.toThrow(String(status));
+    expect(calls).toBe(1);
+  });
+
+  it("surfaces an HTML response instead of an opaque parse error", async () => {
+    const provider = new MangaDexSourceProvider("https://api.example", { fetcher: async () => ({
+      status: 200, json: async () => JSON.parse("<html>Verification required</html>"),
+    }) });
+    await expect(provider.healthCheck()).resolves.toMatchObject({ ok: false, message: expect.stringContaining("浏览器验证") });
+  });
+
+  it("honors the caller timeout and keeps the native error category in the source check", async () => {
+    const provider = new MangaDexSourceProvider("https://api.example", { timeoutMs: 6500, fetcher: async (_, init) => {
+      expect(init.timeoutMs).toBe(6500);
+      throw "[NETWORK_TLS] HTTPS 握手失败";
+    } });
+    expect(await provider.healthCheck()).toMatchObject({ ok: false, message: "[NETWORK_TLS] HTTPS 握手失败" });
+  });
+
+  it("shows translated release titles and group credit, while excluding off-site chapters", async () => {
+    const group = "fe7f7131-be5e-4d74-bf57-32224abce4a6";
+    const provider = new MangaDexSourceProvider("https://api.example", { fetcher: async (url) => {
+      if (!url.includes("/feed?")) return response({ result: "ok", data: [{
+        id: directMangaId, attributes: { title: { "ja-ro": "Skybound" }, altTitles: [{ zh: "天空来客" }] },
+      }] });
+      expect(new URL(url).searchParams.getAll("includes[]")).toContain("scanlation_group");
+      return response({ result: "ok", data: [
+        { id: "outside", attributes: { externalUrl: "https://publisher.example/", pages: 7 } },
+        { id: "empty", attributes: { pages: 0 } },
+        { id: "available", attributes: { chapter: "1", translatedLanguage: "en", pages: 8, externalUrl: null },
+          relationships: [{ type: "scanlation_group", id: group, attributes: { name: "Community Books" } }] },
+      ] });
+    } });
+    const [work] = await provider.search({ keyword: "天空来客", mediaType: "manga", aliases: [] });
+    expect(work.title).toBe("天空来客");
+    const chapters = await provider.listResources(work.sourceItemId);
+    expect(chapters).toHaveLength(1);
+    expect(chapters[0].metadata).toMatchObject({ chapterName: "Ch.1 [en] · Community Books", scanlationGroupIds: [group] });
+  });
+});

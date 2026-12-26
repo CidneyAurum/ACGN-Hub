@@ -1,4 +1,5 @@
 import { throwIfAborted } from "@/shared/abort-signals";
+import { MinIntervalLimiter } from "@/infrastructure/metadata/rate-limiter";
 import { withRequestTimeout } from "@/infrastructure/metadata/abortable-request";
 import { z } from "zod";
 import type { SourceHealth, SourceProvider, SourceSearchQuery, SourceSearchResult } from "@/application/source-ports";
@@ -10,6 +11,11 @@ import { createJsonFetcher, type JsonFetcher } from "@/infrastructure/metadata/j
 import { parseDownloadTarget } from "@/shared/validation";
 import { sourceCatalogueTitleSearch } from "./source-matching";
 import { isMangaDexLinkInput, mangaDexWorkId, normalizeMangaDexId } from "./mangadex-links";
+
+// Catalogue searches, paged feeds and @Home lookups share the public API.
+const apiLimiter = new MinIntervalLimiter(250);
+
+class MangaDexUnavailable extends Error {}
 
 const mangaSchema = z.object({
   id: z.string().min(1),
@@ -38,6 +44,7 @@ const chapterSchema = z.object({
     volume: z.string().nullable().optional(),
     translatedLanguage: z.string().default(""),
     pages: z.number().int().nonnegative().default(0),
+    externalUrl: z.string().nullish(),
   }).passthrough(),
 }).passthrough();
 
@@ -91,7 +98,7 @@ export class MangaDexSourceProvider implements SourceProvider {
     this.baseUrl = parsed.origin;
     this.id = "mangadex:" + this.baseUrl;
     this.fetcher = options.fetcher ?? createJsonFetcher();
-    this.timeoutMs = options.timeoutMs ?? 8_000;
+    this.timeoutMs = options.timeoutMs ?? 15_000;
   }
 
   async search(query: SourceSearchQuery): Promise<SourceSearchResult[]> {
@@ -112,7 +119,18 @@ export class MangaDexSourceProvider implements SourceProvider {
     for (const keyword of terms) {
       if (keyword === fallbackTerm && !succeeded) break;
       let items: Manga[];
-      try { items = await this.searchManga(keyword, query.signal); succeeded = true; } catch (cause) { throwIfAborted(query.signal); failure = cause; continue; }
+      try {
+        items = await this.searchManga(keyword, query.signal);
+        succeeded = true;
+      } catch (cause) {
+        throwIfAborted(query.signal);
+        if (cause instanceof MangaDexUnavailable) {
+          if (result.size) break;
+          throw cause;
+        }
+        failure = cause;
+        continue;
+      }
       for (const item of items) {
         const { score } = match(preferredTitle(item), titleAliases(item));
         if (score <= 0) continue;
@@ -135,10 +153,11 @@ export class MangaDexSourceProvider implements SourceProvider {
     const chapters = await this.loadChapters(sourceItemId, signal);
     const result: ResourceItem[] = [];
     for (const chapter of chapters) {
-      if (!chapter.attributes.pages) continue;
+      if (!chapter.attributes.pages || chapter.attributes.externalUrl) continue;
       const language = chapter.attributes.translatedLanguage || "";
       const scanlationGroupIds = chapterScanlationGroups(chapter.relationships);
-      const chapterName = formatChapter(chapter);
+      const credits = chapterCredits(chapter.relationships);
+      const chapterName = formatChapter(chapter) + (credits ? " · " + credits : "");
       const chapterNumber = parseNumber(chapter.attributes.chapter);
       const volumeNumber = parseNumber(chapter.attributes.volume);
       const resource: ResourceItem = {
@@ -168,9 +187,9 @@ export class MangaDexSourceProvider implements SourceProvider {
       this.chapters.set(resource.id, { resource, chapterId: chapter.id });
       result.push(resource);
     }
-    // Resolve @Home only when the user downloads a chapter. Probing every
+    // Resolve @Home only on reading or download. Probing every
     // chapter here adds many requests and hides valid entries on outages.
-    if (!result.length) throw new Error("MangaDex 找到了作品，但当前中/日/英语言没有可下载图片章节；站外阅读或零页章节无法生成 CBZ，请选择其它来源。");
+    if (!result.length) throw new Error("MangaDex 已连接并找到作品，但中、日、英目录中没有可下载图片章节。站外链接和零页章节无法在应用内阅读，请换一部作品或来源。");
     return result
       .sort((left, right) => mangaLanguageScore(right.language) - mangaLanguageScore(left.language) || (left.chapter ?? 0) - (right.chapter ?? 0));
   }
@@ -251,7 +270,7 @@ export class MangaDexSourceProvider implements SourceProvider {
     const query = languages.map((language) => "translatedLanguage[]=" + encodeURIComponent(language)).join("&");
     const chapters = new Map<string, Chapter>();
     for (let offset = 0; offset < 2_000; offset += 100) {
-      const url = this.baseUrl + "/manga/" + encodeURIComponent(mangaId) + "/feed?limit=100&offset=" + offset + "&order[volume]=asc&order[chapter]=asc&" + query;
+      const url = this.baseUrl + "/manga/" + encodeURIComponent(mangaId) + "/feed?limit=100&offset=" + offset + "&order[volume]=asc&order[chapter]=asc&includes[]=scanlation_group&" + query;
       const parsed = chapterFeedResponseSchema.safeParse(await this.fetchJson(url, signal));
       if (!parsed.success || parsed.data.result !== "ok") throw new Error("MangaDex 章节列表响应无效");
       const before = chapters.size;
@@ -263,15 +282,26 @@ export class MangaDexSourceProvider implements SourceProvider {
   }
 
   private async fetchJson(url: string, caller?: AbortSignal): Promise<unknown> {
-    return withRequestTimeout(this.timeoutMs, caller, async (signal) => {
-      const response = await this.fetcher(url, {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        signal,
+    if (this.baseUrl === "https://api.mangadex.org") await apiLimiter.wait(caller);
+    try {
+      return await withRequestTimeout(this.timeoutMs, caller, async (signal) => {
+        const response = await this.fetcher(url, {
+          method: "GET", headers: { Accept: "application/json" }, timeoutMs: this.timeoutMs, signal,
+        });
+        if (response.status === 429) throw new MangaDexUnavailable("MangaDex 请求过于频繁（HTTP 429），请稍后再试。");
+        if (response.status === 403) throw new MangaDexUnavailable("MangaDex 暂时拒绝访问（HTTP 403），请稍后在原站确认。");
+        if (response.status < 200 || response.status >= 300) throw new Error("MangaDex API HTTP " + response.status);
+        return response.json();
       });
-      if (response.status < 200 || response.status >= 300) throw new Error("MangaDex API HTTP " + response.status);
-      return response.json();
-    });
+    } catch (cause) {
+      throwIfAborted(caller);
+      if (cause instanceof SyntaxError) throw new MangaDexUnavailable("MangaDex API 未返回有效数据，可能需要浏览器验证或正在维护。");
+      if (typeof cause === "string" && (cause.startsWith("[NETWORK_") || cause.startsWith("MangaDex API "))) {
+        throw new MangaDexUnavailable(cause);
+      }
+      if (cause instanceof Error && cause.name === "TimeoutError") throw new MangaDexUnavailable("MangaDex 请求超时，请稍后重试。");
+      throw cause;
+    }
   }
 }
 
@@ -284,7 +314,18 @@ function titleAliases(item: Manga): string[] {
 
 function preferredTitle(item: Manga): string {
   const titles = item.attributes.title;
-  return titles["zh"] || titles["zh-hk"] || titles["zh-tw"] || titles.en || Object.values(titles)[0] || item.id;
+  const translated = item.attributes.altTitles.find((alias) => alias.zh)?.zh
+    || item.attributes.altTitles.find((alias) => alias["zh-hk"])?.["zh-hk"];
+  return titles.zh || titles["zh-hk"] || titles["zh-tw"] || titles.en || translated || Object.values(titles)[0] || item.id;
+}
+
+function chapterCredits(relationships: unknown): string {
+  if (!Array.isArray(relationships)) return "";
+  const names = relationships.flatMap((entry) => {
+    const name = entry?.attributes?.name;
+    return entry?.type === "scanlation_group" && typeof name === "string" && name.trim() ? [name.trim()] : [];
+  });
+  return [...new Set(names)].join(" / ");
 }
 
 function chapterScanlationGroups(relationships: unknown): string[] | undefined {

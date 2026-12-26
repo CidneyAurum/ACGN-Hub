@@ -173,12 +173,15 @@ async fn metadata_json_request(
 
     let timeout = timeout_ms.unwrap_or(10_000).clamp(500, 35_000);
     let client = network::client()?;
-    let mut request = client
-        .request(request_method, url)
+    let mangadex = parsed.host_str() == Some("api.mangadex.org");
+    let mut request = network::manga_request(&parsed, client.request(request_method, url))
         .timeout(std::time::Duration::from_millis(timeout));
     if let Some(headers) = headers {
         for (name, value) in headers {
             let normalized = name.to_ascii_lowercase();
+            if mangadex && normalized == "user-agent" {
+                continue;
+            }
             if !matches!(
                 normalized.as_str(),
                 "accept"
@@ -217,6 +220,11 @@ async fn metadata_json_request(
         .map_err(|error| network::request_error(&error))?;
     let status = response.status().as_u16();
     let bytes = read_http_bytes(response, 8 * 1024 * 1024).await?;
+    if mangadex && (200..300).contains(&status)
+        && bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<')
+    {
+        return Err("MangaDex API 返回网页，可能需要浏览器验证或正在维护。请稍后重试。".into());
+    }
     let body = match serde_json::from_slice::<Value>(&bytes) {
         Ok(body) => body,
         Err(_) if !(200..300).contains(&status) => {
@@ -626,7 +634,8 @@ async fn fetch_manga_page(
         diagnostics::record(&format!(
             "manga.download.request.begin page={page} attempt={attempt}"
         ));
-        let mut request = client.get(url.clone()).timeout(Duration::from_secs(30));
+        let mut request = network::manga_request(&url, client.get(url.clone()))
+            .timeout(Duration::from_secs(30));
         if let Some(value) = referer {
             request = request.header(reqwest::header::REFERER, value);
         }
@@ -1150,11 +1159,14 @@ async fn feed_text_request(
     }
     let timeout = timeout_ms.unwrap_or(10_000).clamp(500, 30_000);
     let client = public_http_client(&parsed, timeout).await?;
-    let mut request = client
-        .get(parsed)
+    let mangabz = matches!(parsed.host_str(), Some("mangabz.com" | "www.mangabz.com"));
+    let mut request = network::manga_request(&parsed, client.get(parsed.clone()))
         .timeout(std::time::Duration::from_millis(timeout));
     if let Some(headers) = headers {
         for (name, value) in headers {
+            if mangabz && name.eq_ignore_ascii_case("user-agent") {
+                continue;
+            }
             if !matches!(
                 name.to_ascii_lowercase().as_str(),
                 "accept" | "user-agent" | "referer"

@@ -18,13 +18,23 @@ interface ChapterEntry { resource: ResourceItem; chapterId: string }
 
 const ORIGIN = "https://mangabz.com";
 const ID = /^[1-9]\d{0,11}$/;
-const AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+const WWW = "https://www.mangabz.com";
+
+function connectionFailed(cause: unknown): boolean {
+  // The native transport reports a sanitized code. Never switch on an HTTP
+  // response, a verification page, a user cancellation or a parsing error.
+  if (cause instanceof Error && cause.name === "TimeoutError") return true;
+  const message = cause instanceof Error ? cause.message : String(cause);
+  return /^\[NETWORK_(DNS|TLS|CONNECT|TIMEOUT|READ|REQUEST)\]/.test(message) ||
+    (cause instanceof TypeError && /failed to fetch|networkerror|network request failed/i.test(message));
+}
 const sharedLimiters = new WeakMap<TextFetcher, MinIntervalLimiter>();
 /** Public MangaBZ reader: no login, remote script execution or persisted CDN keys. */
 export class MangabzSourceProvider implements SourceProvider {
   readonly id = "mangabz:" + ORIGIN;
   readonly name = "MangaBZ 漫画";
   readonly supportedTypes: MediaType[] = ["manga"];
+  private preferredOrigin: string;
   private readonly fetcher: TextFetcher;
   private readonly timeoutMs: number;
   private readonly limiter: MinIntervalLimiter;
@@ -37,6 +47,7 @@ export class MangabzSourceProvider implements SourceProvider {
       parsed.port || parsed.username || parsed.password || !["", "/"].includes(parsed.pathname) || parsed.search || parsed.hash) {
       throw new Error("MangaBZ 地址只支持 https://mangabz.com 或 https://www.mangabz.com");
     }
+    this.preferredOrigin = parsed.origin;
     this.fetcher = options.fetcher ?? createTextFetcher();
     this.timeoutMs = options.timeoutMs ?? 15_000;
     if (options.minIntervalMs !== undefined) this.limiter = new MinIntervalLimiter(options.minIntervalMs);
@@ -68,14 +79,15 @@ export class MangabzSourceProvider implements SourceProvider {
         url.searchParams.set("title", term);
         url.searchParams.set("page", String(page));
         const document = parseHtml(await this.request(url.href, undefined, query.signal));
+        const list = find(document, (node) => hasClass(node, "mh-list"));
+        if (!list) throw new Error("MangaBZ 未返回可识别的搜索列表，请在原站确认访问状态");
         succeeded = true;
         if (page === 1 && term === terms[0]) {
           const pagination = find(document, (node) => hasClass(node, "page-pagination"));
           canReadSecondPage = Boolean(pagination && find(pagination, (node) =>
             node.tag === "a" && Boolean(node.attributes.href) && content(node).trim() === "2"));
         }
-        const list = find(document, (node) => hasClass(node, "mh-list"));
-        for (const item of list?.children ?? []) {
+        for (const item of list.children) {
           const heading = find(item, (node) => node.tag === "h2");
           const link = find(heading ?? item, (node) => node.tag === "a" && Boolean(node.attributes.href));
           const id = mangaId(link?.attributes.href);
@@ -161,8 +173,9 @@ export class MangabzSourceProvider implements SourceProvider {
 
   async openMangaChapter(resourceId: string, signal?: AbortSignal): Promise<MangaReaderChapter> {
     const { resource, chapterId: id } = this.entry(resourceId);
-    const referer = `${ORIGIN}/m${id}/`;
-    const html = await this.request(referer, undefined, signal);
+    const path = "/m" + id + "/";
+    const html = await this.request(ORIGIN + path, undefined, signal);
+    let referer = this.preferredOrigin + path;
     if (/\bisVip\s*=\s*["']True["']/iu.test(html)) throw new Error("MangaBZ 此章节需要原站权限，请在原站确认；应用不会绕过付费或登录限制");
     if (readVariable(html, "MANGABZ_CID") !== Number(id) || readVariable(html, "MANGABZ_MID") !== Number(resource.sourceItemId)) {
       throw new Error("MangaBZ 章节身份不匹配，已停止下载，请刷新来源");
@@ -179,22 +192,24 @@ export class MangabzSourceProvider implements SourceProvider {
       if (cached) return cached;
       const url = `${referer}chapterimage.ashx?cid=${id}&page=${page}`;
       const batch = decodeImageBatch(await this.request(url, referer, caller), id);
+      referer = this.preferredOrigin + path;
       throwIfAborted(caller);
       if (!batch.length) throw new Error(`MangaBZ 第 ${page} 页未返回图片，章节准备未完成`);
       batch.slice(0, total - page + 1).forEach((link, i) => urls.set(page + i, link));
       return batch[0];
     };
-    return { pageCount: total, referer, pageUrl };
+    return { pageCount: total, get referer() { return referer; }, pageUrl };
   }
 
   async prepareMangaDownload(resourceId: string, signal?: AbortSignal): Promise<MangaChapterDescriptor> {
     const { resource } = this.entry(resourceId);
-    const { pageCount, referer, pageUrl } = await this.openMangaChapter(resourceId, signal);
+    const reader = await this.openMangaChapter(resourceId, signal);
+    const { pageCount, pageUrl } = reader;
     const imageUrls: string[] = [];
     for (let page = 1; page <= pageCount; page++) imageUrls.push(await pageUrl(page, signal));
     if (new Set(imageUrls).size !== pageCount) throw new Error("MangaBZ 返回了重复图片，已停止生成不完整章节");
     return { imageUrls, title: metadataString(resource, "seriesTitle") || "MangaBZ",
-      chapter: metadataString(resource, "chapterName") || "章节", referer };
+      chapter: metadataString(resource, "chapterName") || "章节", referer: reader.referer };
   }
 
   async healthCheck(): Promise<SourceHealth> {
@@ -202,8 +217,8 @@ export class MangabzSourceProvider implements SourceProvider {
     try {
       const document = parseHtml(await this.request(`${ORIGIN}/manga-list-p1/`));
       if (!find(document, (node) => hasClass(node, "mh-list"))) throw new Error("MangaBZ 目录响应格式无效");
-      return { ok: true, checkedAt, message: "公开目录可访问；章节图片将在下载时重新核实" };
-    } catch (cause) { return { ok: false, checkedAt, message: cause instanceof Error ? cause.message : "MangaBZ 不可用" }; }
+      return { ok: true, checkedAt, message: "目录可用（" + new URL(this.preferredOrigin).host + "），图片在阅读或下载时检查" };
+    } catch (cause) { return { ok: false, checkedAt, message: cause instanceof Error ? cause.message : typeof cause === "string" && cause.startsWith("[NETWORK_") ? cause : "MangaBZ 不可用" }; }
   }
 
   private entry(resourceId: string): ChapterEntry {
@@ -213,17 +228,34 @@ export class MangabzSourceProvider implements SourceProvider {
   }
 
   private async request(url: string, referer = ORIGIN + "/", caller?: AbortSignal): Promise<string> {
-    await this.limiter.wait(caller);
-    return withRequestTimeout(this.timeoutMs, caller, async (signal) => {
-      const response = await this.fetcher(url, { method: "GET", headers: { Accept: "text/html,application/javascript;q=0.9,*/*;q=0.5", Referer: referer, "User-Agent": AGENT }, signal });
-      if (response.status < 200 || response.status >= 300) throw new Error(`MangaBZ HTTP ${response.status}，请稍后重试或在原站确认访问状态`);
-      const body = await response.text();
-      if (body.length > 4_000_000) throw new Error("MangaBZ 响应过大，已停止解析");
-      if (/<(?:title|h1)[^>]*>[^<]*(?:Just a moment|Access Denied|Forbidden|人机验证|人機驗證|验证码|驗證碼)/iu.test(body) || /class\s*=\s*["'][^"']*captcha-container/iu.test(body)) {
-        throw new Error("MangaBZ 要求人机验证或限制访问，请在原站处理后重试；应用不会绕过验证");
+    const preferred = this.preferredOrigin;
+    const endpoint = new URL(url);
+    const ref = new URL(referer);
+    for (const origin of [preferred, preferred === ORIGIN ? WWW : ORIGIN]) {
+      await this.limiter.wait(caller);
+      try {
+        const body = await withRequestTimeout(this.timeoutMs, caller, async (signal) => {
+          const options = { method: "GET", signal, timeoutMs: this.timeoutMs, headers: {
+            Accept: "text/html,application/javascript;q=0.9,*/*;q=0.5",
+            Referer: origin + ref.pathname,
+          } };
+          const response = await this.fetcher(origin + endpoint.pathname + endpoint.search, options);
+          if (response.status < 200 || response.status >= 300) throw new Error(`MangaBZ HTTP ${response.status}，请稍后重试或在原站确认访问状态`);
+          const body = await response.text();
+          if (body.length > 4_000_000) throw new Error("MangaBZ 响应过大，已停止解析");
+          if (/<(?:title|h1)[^>]*>[^<]*(?:Just a moment|Access Denied|Forbidden|人机验证|人機驗證|验证码|驗證碼)/iu.test(body) || /class\s*=\s*["'][^"']*captcha-container/iu.test(body)) {
+            throw new Error("MangaBZ 要求人机验证或限制访问，请在原站处理后重试；应用不会绕过验证");
+          }
+          return body;
+        });
+        this.preferredOrigin = origin;
+        return body;
+      } catch (cause) {
+        throwIfAborted(caller);
+        if (origin !== preferred || !connectionFailed(cause)) throw cause;
       }
-      return body;
-    });
+    }
+    throw new Error("MangaBZ 两个站点入口均无法连接");
   }
 }
 

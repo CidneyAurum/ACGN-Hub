@@ -4,6 +4,31 @@ use std::time::Duration;
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 ACGN-Hub/0.3";
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
+const APP_AGENT: &str = concat!(
+    "ACGN-Hub/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/CidneyAurum/ACGN-Hub)"
+);
+
+/// Use the actual native client identity on the catalogue, cover and page hosts.
+/// In particular MangaDex routes browser traffic to an HTML verification page.
+pub fn manga_request(
+    url: &reqwest::Url,
+    request: reqwest::RequestBuilder,
+) -> reqwest::RequestBuilder {
+    let host = url.host_str().unwrap_or_default();
+    if url.scheme() == "https"
+        && (matches!(host, "mangadex.org" | "mangadex.network" | "mangabz.com")
+            || host.ends_with(".mangadex.org")
+            || host.ends_with(".mangadex.network")
+            || host.ends_with(".mangabz.com"))
+    {
+        request.header(reqwest::header::USER_AGENT, APP_AGENT)
+    } else {
+        request
+    }
+}
+
 pub fn public_url(url: &reqwest::Url) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -97,6 +122,26 @@ fn transport_error_code(timeout: bool, connect: bool, read: bool, causes: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_manga_identity_is_scoped_to_the_source_and_its_image_hosts() {
+        let client = reqwest::Client::new();
+        for host in [
+            "api.mangadex.org", "uploads.mangadex.org", "node.mangadex.network",
+            "mangabz.com", "www.mangabz.com", "image.mangabz.com",
+        ] {
+            let url = reqwest::Url::parse(&format!("https://{host}/")).unwrap();
+            let req = manga_request(&url, client.get(url.clone())).build().unwrap();
+            assert_eq!(req.headers()[reqwest::header::USER_AGENT], APP_AGENT);
+        }
+        assert!(APP_AGENT.contains(env!("CARGO_PKG_VERSION")));
+        assert!(!APP_AGENT.contains("Mozilla"));
+        for host in ["notmangadex.org", "mangabz.com.example.org", "api.bgm.tv", "komiic.com"] {
+            let url = reqwest::Url::parse(&format!("https://{host}/")).unwrap();
+            let req = manga_request(&url, client.get(url.clone())).build().unwrap();
+            assert!(!req.headers().contains_key(reqwest::header::USER_AGENT));
+        }
+    }
+
     #[test]
     fn network_causes_classify_nested_dns_tls_and_timeout_before_generic_connect() {
         assert_eq!(transport_error_code(false, true, false, "error sending request dns error: failed to lookup address information"), "NETWORK_DNS");

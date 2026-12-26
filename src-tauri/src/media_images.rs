@@ -116,8 +116,7 @@ async fn fetch_image(
         }
     }
     let client = network::client()?;
-    let response = client
-        .get(url)
+    let response = network::manga_request(&url, client.get(url.clone()))
         .header(
             reqwest::header::ACCEPT,
             "image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.5",

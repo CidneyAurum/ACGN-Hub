@@ -272,3 +272,69 @@ describe("MangaBZ online page lookup", () => {
     expect(JSON.stringify(chapter)).not.toContain("key=");
   });
 });
+
+describe("MangaBZ catalogue connection recovery", () => {
+  it.each(["DNS", "CONNECT", "TLS", "TIMEOUT", "READ"])("uses the official www origin after a %s failure without changing the work identity", async (reason) => {
+    const requests: URL[] = [];
+    const source = new MangabzSourceProvider(undefined, { minIntervalMs: 0, fetcher: async (url, init) => {
+      const parsed = new URL(url);
+      requests.push(parsed);
+      if (parsed.hostname === "mangabz.com") throw "[NETWORK_" + reason + "] network interruption";
+      expect(parsed.origin).toBe("https://www.mangabz.com");
+      const ref = new Headers(init?.headers).get("Referer");
+      expect(ref).toBe(parsed.pathname.endsWith(".ashx") ? "https://www.mangabz.com/m117618/" : "https://www.mangabz.com/");
+      if (parsed.pathname === "/search") return response(searchHtml);
+      if (parsed.pathname === "/7020bz/") return response(detailHtml);
+      if (parsed.pathname === "/m117618/") return response(chapterHtml);
+      return response(packedBatch(1));
+    } });
+    const works = await source.search({ keyword: "葬送的芙莉蓮", aliases: [], mediaType: "manga" });
+    expect(works[0]).toMatchObject({ sourceId: "mangabz:https://mangabz.com", sourceItemId: "7020" });
+    expect(requests[1].search).toBe(requests[0].search);
+    const [chapter] = await source.listResources(works[0].sourceItemId);
+    expect(chapter.targetUrl).toBe("https://mangabz.com/m117618/");
+    const reader = await source.openMangaChapter(chapter.id);
+    expect(await reader.pageUrl(1)).toContain("https://image.mangabz.com/8/7020/117618/1_page.jpg?");
+    expect(reader.referer).toBe("https://www.mangabz.com/m117618/");
+    expect(requests.map((r) => r.hostname)).toEqual(["mangabz.com", ...Array(4).fill("www.mangabz.com")]);
+  });
+
+  it("honors a selected www address and recovers the same page via the other official origin", async () => {
+    const visits: string[] = [];
+    const source = new MangabzSourceProvider("https://www.mangabz.com/", { minIntervalMs: 0, fetcher: async (url, init) => {
+      visits.push(url);
+      if (!url.includes("chapterimage")) return response(chapterHtml);
+      if (url.startsWith("https://www.")) throw new TypeError("Failed to fetch");
+      expect(new Headers(init?.headers).get("Referer")).toBe("https://mangabz.com/m117618/");
+      return response(packedBatch(4));
+    } });
+    source.restoreResource(savedResource(source));
+    const chapter = await source.openMangaChapter("saved");
+    await expect(chapter.pageUrl(4)).resolves.toContain("/4_page.jpg");
+    expect(chapter.referer).toBe("https://mangabz.com/m117618/");
+    expect(visits).toEqual(["https://www.mangabz.com/m117618/",
+      "https://www.mangabz.com/m117618/chapterimage.ashx?cid=117618&page=4",
+      "https://mangabz.com/m117618/chapterimage.ashx?cid=117618&page=4"]);
+  });
+
+  it.each([403, 429, 503])("stops on HTTP %i instead of switching domains", async (status) => {
+    const fetcher = vi.fn<TextFetcher>().mockResolvedValue(response("not available", status));
+    const source = new MangabzSourceProvider(undefined, { fetcher, minIntervalMs: 0 });
+    await expect(source.listResources("7020")).rejects.toThrow(String(status));
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it("does not retry a cancelled connection or mistake HTML errors for an empty catalogue", async () => {
+    const controller = new AbortController();
+    const fetcher = vi.fn<TextFetcher>().mockImplementation(async () => {
+      controller.abort();
+      throw new TypeError("Failed to fetch");
+    });
+    const source = new MangabzSourceProvider(undefined, { fetcher, minIntervalMs: 0 });
+    await expect(source.listResources("7020", controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetcher).toHaveBeenCalledOnce();
+    fetcher.mockResolvedValue(response("<html>Temporarily unavailable</html>"));
+    await expect(source.search({ keyword: "Kubo", aliases: [], mediaType: "manga" })).rejects.toThrow("搜索列表");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+});

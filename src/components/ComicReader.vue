@@ -11,6 +11,7 @@ import { useComicReader } from "@/stores/comic-reader";
 import { comicConfig, type ComicBook, type PageImage } from "@/infrastructure/manga/comic-pages";
 import { comicError } from "@/infrastructure/manga/comic-catalogue";
 import AppIcon from "./AppIcon.vue";
+import ComicStrip from "./ComicStrip.vue";
 import ComicNotes from "./ComicNotes.vue";
 import ComicCompare from "./ComicCompare.vue";
 
@@ -29,6 +30,9 @@ const store = useComicReader();
 const sources = useSourceConfigStore();
 const modal = ref<HTMLDialogElement>();
 const stage = ref<HTMLElement>();
+const strip = ref<InstanceType<typeof ComicStrip>>();
+const chapterGeneration = ref(0);
+const continuous = computed(() => store.state.readingMode !== "single");
 const book = shallowRef(props.initial);
 const current = shallowRef(props.chapter);
 const descriptor = shallowRef<MangaReaderChapter>();
@@ -53,9 +57,40 @@ let touch: { x: number; y: number } | undefined;
 const focus = ref(false);
 const options = ref(false);
 const previewPage = ref<number>();
-const displayPage = computed(() => previewPage.value ?? page.value);
+// An unloaded (or broken) placeholder may be under the reading line. Show
+// its number in the controls, but never attach progress or notes to it.
+const stripPage = ref<number>();
+const currentNumber = computed(() => stripPage.value ?? page.value);
+const displayPage = computed(() => previewPage.value ?? currentNumber.value);
+const readable = computed(() => !busy.value && !!image.value && currentNumber.value === page.value);
 const pagePercent = computed(() => pageCount.value > 1 ? (displayPage.value - 1) / (pageCount.value - 1) * 100 : 0);
-const lastPage = computed(() => page.value >= pageCount.value && index.value === sequence.value.length - 1);
+const lastPage = computed(() => currentNumber.value >= pageCount.value && index.value === sequence.value.length - 1);
+
+watch(continuous, () => {
+  stripPage.value = undefined;
+  previewPage.value = undefined;
+  stage.value?.scrollTo(0, 0);
+});
+function setMode(mode: "continuous" | "single") {
+  if (busy.value) return;
+  store.save({ readingMode: mode });
+  options.value = false;
+  stage.value?.focus({ preventScroll: true });
+}
+function onStripView(number: number, loaded?: PageImage) {
+  stripPage.value = number;
+  if (!loaded || loaded === image.value) return;
+  // The strip owns neighbouring images and transfers the visible one back to this reader.
+  image.value = loaded;
+  page.value = number;
+  store.remember(position.value);
+}
+function goToPage(number: number) {
+  if (strip.value) {
+    dismissError();
+    strip.value.goTo(number);
+  } else if (number !== page.value) void open(book.value, current.value, number);
+}
 
 function toggleFocus() {
   options.value = false;
@@ -83,13 +118,13 @@ function notify(messageText: string) {
 function jump(event: Event) {
   const field = event.target as HTMLInputElement;
   const number = field.valueAsNumber;
-  field.value = String(page.value);
+  field.value = String(currentNumber.value);
   previewPage.value = undefined;
   if (!Number.isInteger(number) || number < 1 || number > pageCount.value) {
     notify("请输入 1 到 " + pageCount.value + " 之间的整数页码");
     return;
   }
-  if (number !== page.value) void open(book.value, current.value, number);
+  goToPage(number);
 }
 function toggleFavorite() {
   store.setFavorite(book.value.work, !favorite.value);
@@ -114,7 +149,7 @@ function configValid(target: ComicBook) {
   catch { return false; }
 }
 watch(() => configValid(book.value), (valid) => {
-  if (!valid) { controller.abort(); image.value?.release(); image.value = undefined; descriptor.value = undefined;
+  if (!valid) { controller.abort(); stripPage.value = undefined; image.value?.release(); image.value = undefined; descriptor.value = undefined;
     busy.value = false; retry.value = undefined; compare.value = false; error.value = "漫画来源配置已更改，请重新选择。"; }
 });
 
@@ -141,6 +176,8 @@ async function open(target: ComicBook, chapter: ResourceItem, requested: number,
     }
     const previous = book.value.work;
     image.value?.release();
+    chapterGeneration.value++;
+    stripPage.value = undefined;
     book.value = target; current.value = chapter; descriptor.value = pages; page.value = start; image.value = loaded;
     stage.value?.scrollTo(0, 0);
     if (start !== requested) notify("此版本只有 " + pages.pageCount + " 页，已调整到第 " + start + " 页。");
@@ -159,9 +196,9 @@ function select(event: Event) {
 }
 function change(delta: number) {
   if (busy.value || notes.value || compare.value || !image.value) return;
-  const next = page.value + delta;
+  const next = currentNumber.value + delta;
   if (next > pageCount.value && delta > 0) return adjacent(1);
-  if (next >= 1 && next <= pageCount.value) void open(book.value, current.value, next);
+  if (next >= 1 && next <= pageCount.value) goToPage(next);
 }
 function adjacent(delta: number) {
   const item = sequence.value[index.value + delta];
@@ -174,13 +211,26 @@ function keydown(event: KeyboardEvent) {
     return;
   }
   if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (strip.value && !busy.value && stage.value) {
+    if (event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      goToPage(event.key === "Home" ? 1 : pageCount.value);
+      return;
+    }
+    if (["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(event.key)) {
+      event.preventDefault();
+      const delta = event.key.startsWith("Page") ? stage.value.clientHeight * .85 : 70;
+      stage.value.scrollBy(0, event.key.endsWith("Up") ? -delta : delta);
+      return;
+    }
+  }
   if (["ArrowRight","ArrowLeft","PageDown","PageUp"].includes(event.key)) {
     event.preventDefault();
     change(event.key.startsWith("Arrow") ? (event.key === "ArrowRight" !== reverse.value ? 1 : -1) : event.key === "PageDown" ? 1 : -1);
   }
 }
 function swipe(event: TouchEvent) {
-  if (touch === undefined) return;
+  if (continuous.value || touch === undefined || event.touches.length || event.changedTouches.length !== 1) return;
   const dx = event.changedTouches[0].clientX - touch.x;
   const dy = event.changedTouches[0].clientY - touch.y;
   if (Math.abs(dx) > 64 && Math.abs(dx) > Math.abs(dy) * 1.4) change(dx < 0 !== reverse.value ? 1 : -1);
@@ -207,19 +257,28 @@ onBeforeUnmount(() => { clearTimeout(messageTimer); controller.abort(); image.va
         <small>{{ book.work.source }} · {{ chapterLabel(current) }}</small>
       </div>
       <nav aria-label="漫画工具" @click="options = false">
+        <button class="reader-mode" :disabled="busy" :aria-label="continuous ? '切换到单页翻页' : '切换到连续滚动'"
+          :title="continuous ? '切换到单页翻页' : '切换到连续滚动'" @click="setMode(continuous ? 'single' : 'continuous')">
+          <AppIcon :name="continuous ? 'list' : 'manga'" :size="17" />
+          <span>{{ continuous ? "连续滚动" : "单页翻页" }}</span>
+        </button>
         <button :aria-pressed="favorite" :title="favorite ? '取消收藏' : '收藏此版'" :aria-label="favorite ? '已收藏' : '收藏此版'" @click="toggleFavorite">
           <AppIcon name="bookmark" :size="18" /><span>{{ favorite ? "已收藏" : "收藏此版" }}</span>
         </button>
-        <button title="画质对比 / 换源" aria-label="画质对比 / 换源" :disabled="busy" @click="compare = true"><AppIcon name="split" :size="19" /><span>画质对比 / 换源</span></button>
-        <button :disabled="busy || !image" title="私人笔记" aria-label="私人笔记" @click="notes = true"><AppIcon name="note" :size="18" /><span>私人笔记</span></button>
+        <button title="画质对比 / 换源" aria-label="画质对比 / 换源" :disabled="busy || (!!image && !readable)" @click="compare = true"><AppIcon name="split" :size="19" /><span>画质对比 / 换源</span></button>
+        <button :disabled="!readable" title="私人笔记" aria-label="私人笔记" @click="notes = true"><AppIcon name="note" :size="18" /><span>私人笔记</span></button>
         <button v-if="!download || !isInitial" class="reader-download" aria-label="详情与下载" title="详情与下载" @click="details(book)"><AppIcon name="download" :size="18" /><span>详情与下载</span></button>
         <button v-else class="reader-download" aria-label="下载本话" title="下载本话" :disabled="busy" @click="download(current); modal?.close()"><AppIcon name="download" :size="18" /><span>下载本话</span></button>
       </nav>
     </header>
-    <main ref="stage" class="comic-canvas" tabindex="-1" :aria-busy="busy" aria-label="漫画画面" @click="tap"
+    <main ref="stage" class="comic-canvas" :class="{ scrolling: continuous }" tabindex="-1" :aria-busy="busy" aria-label="漫画画面" @click="tap"
       @touchstart.passive="touch = $event.touches.length === 1 ? { x: $event.touches[0].clientX, y: $event.touches[0].clientY } : undefined"
       @touchend.passive="swipe" @touchcancel="touch = undefined">
-      <img v-if="image" :style="{ filter: store.filter }" :class="{ wide: fitWidth }" :src="image.url" :alt="chapterLabel(current) + ' 第 ' + page + ' 页'" draggable="false" />
+      <ComicStrip v-if="continuous && image && descriptor" :key="chapterGeneration" ref="strip"
+        :work="book.work" :chapter="descriptor" :label="chapterLabel(current)" :start="page" :initial="image"
+        :filter="store.filter" :paused="busy || compare || notes" :has-next="!!sequence[index + 1]"
+        @view="onStripView" @retry="open(book, current, $event, true)" @next="adjacent(1)" />
+      <img v-else-if="image" :style="{ filter: store.filter }" :class="{ wide: fitWidth }" :src="image.url" :alt="chapterLabel(current) + ' 第 ' + page + ' 页'" draggable="false" />
       <div v-if="busy" class="read-status" role="status" @click.stop>
         正在读取漫画… <button @click="cancelLoading">取消加载</button>
       </div>
@@ -232,7 +291,7 @@ onBeforeUnmount(() => { clearTimeout(messageTimer); controller.abort(); image.va
       <div v-else-if="store.error || message" class="read-status read-hint" role="status" @click.stop>{{ store.error || message }}</div>
     </main>
     <button v-if="focus" class="exit-focus" title="显示工具栏" aria-label="显示工具栏" @click="toggleFocus">
-      <AppIcon name="focus" :size="16" />{{ page }} / {{ pageCount }}
+      <AppIcon name="focus" :size="16" />{{ currentNumber }} / {{ pageCount }}
     </button>
     <footer v-show="!focus" class="reader-bottom">
       <div class="chapter-switch">
@@ -243,15 +302,15 @@ onBeforeUnmount(() => { clearTimeout(messageTimer); controller.abort(); image.va
         <button aria-label="下一章" title="下一章" :disabled="busy || index >= sequence.length - 1" @click="adjacent(1)"><AppIcon name="right" :size="17" /></button>
       </div>
       <div class="paging">
-        <button :disabled="busy || page <= 1" title="上一页" aria-label="上一页" @click="change(-1)">
+        <button :disabled="busy || currentNumber <= 1" title="上一页" aria-label="上一页" @click="change(-1)">
           <AppIcon name="left" :size="18" /><span>上一页</span>
         </button>
         <div class="page-number">
           <input aria-label="在线页码" :value="displayPage" min="1" :max="pageCount || 1" type="number" inputmode="numeric" :disabled="busy || !pageCount" @change="jump" @keydown.enter="($event.target as HTMLInputElement).blur()" />
           <span>/ {{ pageCount || '…' }}</span>
         </div>
-        <button :disabled="busy || !image || lastPage" :aria-label="image && page === pageCount && !lastPage ? '接读下一章' : '下一页'" @click="change(1)">
-          <span>{{ image && page === pageCount && !lastPage ? "接读下一章" : "下一页" }}</span><AppIcon name="right" :size="18" />
+        <button :disabled="busy || !image || lastPage" :aria-label="image && currentNumber === pageCount && !lastPage ? '接读下一章' : '下一页'" @click="change(1)">
+          <span>{{ image && currentNumber === pageCount && !lastPage ? "接读下一章" : "下一页" }}</span><AppIcon name="right" :size="18" />
         </button>
       </div>
       <div class="reader-settings">
@@ -262,9 +321,13 @@ onBeforeUnmount(() => { clearTimeout(messageTimer); controller.abort(); image.va
         <button title="隐藏工具栏" aria-label="隐藏工具栏" @click="toggleFocus"><AppIcon name="focus" :size="19" /></button>
         <section v-if="options" aria-label="漫画阅读设置" class="preferences">
           <strong>阅读设置</strong>
-          <label>画面大小<select v-model="fitWidth"><option :value="false">适合高度</option><option :value="true">适合宽度</option></select></label>
+          <div class="mode-choice" role="group" aria-label="阅读模式">
+            <button :disabled="busy" :aria-pressed="continuous" @click="setMode('continuous')">连续滚动</button>
+            <button :disabled="busy" :aria-pressed="!continuous" @click="setMode('single')">单页翻页</button>
+          </div>
+          <label v-if="!continuous">画面大小<select v-model="fitWidth"><option :value="false">适合高度</option><option :value="true">适合宽度</option></select></label>
           <label>翻页方向<select v-model="reverse"><option :value="false">从左到右</option><option :value="true">从右到左</option></select></label>
-          <small>点击画面两侧翻页，点击中间隐藏或显示工具栏。</small>
+          <small>{{ continuous ? "滚动鼠标或上下滑动，连续阅读本章。" : "点击画面两侧或左右滑动翻页。" }}点击中间隐藏或显示工具栏。</small>
         </section>
       </div>
       <input type="range" class="page-progress" aria-label="漫画阅读进度" :aria-valuetext="'第 ' + displayPage + ' 页'"
@@ -293,6 +356,12 @@ onBeforeUnmount(() => { clearTimeout(messageTimer); controller.abort(); image.va
 .reader-top button[aria-pressed=true] svg { fill:currentColor }
 .reader-top .reader-back { width:38px; height:38px; border-radius:12px; background:var(--surface-raised); color:var(--accent-deep) }
 .comic-canvas { background:#17171e; overflow:auto; flex:1; min-height:0; display:flex; flex-direction:column; align-items:center; overscroll-behavior:contain; outline:none; user-select:none; cursor:pointer; touch-action:pan-y pinch-zoom }
+.comic-canvas.scrolling { overflow-anchor:none; scrollbar-gutter:stable both-edges; cursor:auto; scrollbar-color:#79768a #17171e }
+.reader-top button.reader-mode { color:var(--accent-deep); background:var(--surface-raised) }
+.mode-choice { display:flex; border-radius:10px; background:var(--surface-raised); padding:3px }
+.mode-choice button { flex:1; min-height:36px; font-size:13px }
+.mode-choice button[aria-pressed=true] { background:var(--surface); color:var(--accent-deep); box-shadow:var(--shadow-card); font-weight:700 }
+@media (max-width:620px) { .reader-top .reader-mode { display:none } }
 .comic-canvas img { display:block; width:100%; height:100%; object-fit:contain; flex:none }
 .comic-canvas img.wide { width:min(100%,1280px); height:auto; margin-block:auto }
 .read-status,.exit-focus { position:fixed; color:white; background:#25252eeb; border:1px solid #ffffff25; border-radius:12px; font-size:14px }
