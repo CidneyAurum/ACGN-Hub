@@ -4,6 +4,7 @@ import { RouterLink, useRoute, useRouter } from "vue-router";
 import AnimeStreamPlayer from "@/components/AnimeStreamPlayer.vue";
 import AppIcon from "@/components/AppIcon.vue";
 import AnimeWatchMore from "@/components/AnimeWatchMore.vue";
+import { defaultEpisode, isScheduled, lastEpisodePrefix, lastPlayedEpisode, positionPrefix } from "@/shared/anime-resume";
 import { animeSubjectId, type AnimeEpisode } from "@/domain/anime-episodes";
 import { unassignedAnimeEpisode, type AnimeOnlineCatalogueLine, type AnimeOnlineSource, type AnimeOnlineSourceInput } from "@/domain/anime-online";
 import { reachesAnimeWatchThreshold } from "@/domain/anime-playback";
@@ -107,12 +108,6 @@ function setEpisode(episode?: AnimeEpisode): void {
   episodePage.value = episode ? Math.floor(episodes.value.indexOf(episode) / pageSize) : 0;
 }
 
-function isScheduled(episode: AnimeEpisode): boolean {
-  const date = new Date();
-  const today = [date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0")].join("-");
-  return !!episode.airDate && episode.airDate > today;
-}
-
 function restoreEpisode(): void {
   if (route.query.episode === unassignedAnimeEpisode) {
     setEpisode();
@@ -124,14 +119,8 @@ function restoreEpisode(): void {
     setEpisode(explicit ?? previous);
     return;
   }
-  const remembered = work.value && lastPlayedEpisode(work.value.id);
-  const resumeEpisode = episodes.value.find((entry) => entry.id === remembered);
-  if (resumeEpisode || remembered === unassignedAnimeEpisode) {
-    setEpisode(resumeEpisode);
-    return;
-  }
-  const aired = episodes.value.filter((entry) => !isScheduled(entry));
-  setEpisode(aired.find((entry) => !watched(entry)) ?? aired[0]);
+  const remembered = work.value && lastPlayedEpisode(work.value.id, online);
+  setEpisode(defaultEpisode(episodes.value, remembered, watched));
 }
 
 async function loadWork(): Promise<void> {
@@ -352,8 +341,6 @@ watch([() => work.value?.id, episodeKey], () => {
   void findLines();
 });
 
-const positionPrefix = "acgn-hub.anime-online-position.v1:";
-const lastEpisodePrefix = "acgn-hub.anime-online-last-episode.v1:";
 let latestPosition: { source: AnimeOnlineSource; seconds: number; remember: boolean } | undefined;
 let savedAt = 0;
 const resume = ref(0);
@@ -361,14 +348,6 @@ const marking = ref(false);
 const trackingError = ref("");
 let trackingMutation = 0;
 let autoAttempted = false;
-
-function lastPlayedEpisode(mediaId: string): string | undefined {
-  try {
-    const episodeId = window.localStorage.getItem(lastEpisodePrefix + mediaId);
-    const selected = episodeId && online.selectedFor(mediaId, episodeId);
-    if (selected && Number(window.localStorage.getItem(positionPrefix + selected.id)) > 1) return selected.episodeId;
-  } catch { /* Start from the tracking list when storage is unavailable. */ }
-}
 
 function flushPosition(): void {
   if (!latestPosition) return;

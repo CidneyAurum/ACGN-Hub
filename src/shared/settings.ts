@@ -32,7 +32,7 @@ interface RuntimeDefaults { incomingDirectory: string; libraryDirectory: string;
 export const APP_SETTINGS_KEY = "acgn-hub.settings.v1";
 export const SETTINGS_CHANGED_EVENT = "acgn-hub:settings-changed";
 const DEFAULT_SETTINGS: AppSettings = {
-  theme: "system",
+  theme: "dark",
   downloadEngine: "aria2",
   btDownloadEngine: "aria2",
   aria2Endpoint: "http://127.0.0.1:16800/jsonrpc",
@@ -62,7 +62,7 @@ function savedValues(): Record<string, unknown> {
 export function loadSettings(): AppSettings {
   const saved = savedValues();
   const settings = { ...DEFAULT_SETTINGS };
-  settings.theme = readAppTheme(saved.theme);
+  if (Object.keys(saved).length) settings.theme = readAppTheme(saved.theme);
   for (const key of ["aria2Endpoint", "qbittorrentEndpoint", "downloadDirectory", "incomingDirectory", "libraryDirectory", "obsidianEbookDirectory", "backupDirectory"] as const) {
     if (typeof saved[key] === "string") settings[key] = saved[key].trim();
   }

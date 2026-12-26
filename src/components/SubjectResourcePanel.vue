@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import type { ResourceItem } from "@/domain/resource";
 import type { MediaType } from "@/domain/media";
 import type { SourceConfig } from "@/domain/source";
 import { duplicateBookResourceLabels } from "@/domain/book-download-selection";
 import { emptyGalgameResourceFilters, type GalgameResourceFilters } from "@/domain/galgame-resource";
 import { isAndroidRuntime } from "@/shared/runtime";
+import AppIcon from "./AppIcon.vue";
 import BookDownloadPreview from "@/components/BookDownloadPreview.vue";
 const android = isAndroidRuntime();
 interface SourceOption { config: SourceConfig; providerId: string; description: string }
@@ -18,6 +19,8 @@ const props = defineProps<{
   updateScope?: boolean; focusedResourceId?: string;
   playableResourceIds?: ReadonlyMap<string, unknown>;
   openingOnline?: string;
+  resumeResourceId?: string;
+  directoryItems?: ResourceItem[];
   bookRetryIds?: string[];
   mediaId: string;
   mediaType?: MediaType;
@@ -44,11 +47,25 @@ function clearFilters(): void {
 const enabledOptions = computed(() => props.options.filter((option) => option.config.enabled));
 const disabledOptions = computed(() => props.options.filter((option) => !option.config.enabled));
 const resultPage = ref(1);
+const directoryTop = ref<HTMLElement>();
+const sourceTop = ref<HTMLElement>();
+function showSection(section?: HTMLElement): void {
+  section?.focus({ preventScroll: true });
+  section?.scrollIntoView({ block: "start" });
+}
+function setPage(page: number): void {
+  resultPage.value = page;
+  void nextTick(() => showSection(directoryTop.value));
+}
+function refreshSource(): void {
+  emit("search");
+  if (hasEntries.value) void nextTick(() => showSection(directoryTop.value));
+}
 const selectedWork = computed({ get: () => props.work ?? "all", set: (value: string) => emit("update:work", value) });
 const pageSize = 40;
 const workOptions = computed(() => {
   const workMap = new Map<string, { key: string; label: string; count: number }>();
-  for (const item of props.resources) {
+  for (const item of props.directoryItems ?? props.resources) {
     const key = `${item.sourceId}:${item.sourceItemId}`;
     const edition = props.mediaType !== "visual_novel" && typeof item.metadata.editionLabel === "string" ? item.metadata.editionLabel : "";
     const title = props.groupTitles[item.id] || String(item.metadata.seriesTitle || item.title);
@@ -62,10 +79,38 @@ function androidUnsupported(resource: ResourceItem): boolean {
   return isAndroidRuntime() && (resource.protocol !== "http" || ["public_video", "jmcomic_cbz"].includes(String(resource.metadata.downloadMode)));
 }
 const downloadableResources = computed(() => selectedResources.value.filter((resource) => resource.metadata.downloadMode !== "external_link" && !androidUnsupported(resource)));
+const bookKind = computed(() => !props.updateScope && (props.mediaType === "novel" || props.mediaType === "manga") ? props.mediaType : undefined);
+const hasEntries = computed(() => !!bookKind.value && !!props.totalCount);
+const displayError = computed(() => props.error.replace(/signal timed out/gi, "请求超时，请稍后重试或切换来源"));
+const directoryTitle = computed(() => {
+  if (props.updateScope) return "关注更新的资源";
+  if (bookKind.value) return bookKind.value === "manga" ? "章节目录" : "卷册目录";
+  return props.exact ? "这部作品的资源" : "查找资源";
+});
+const directoryNote = computed(() => {
+  if (props.updateScope) return "正在查看这条更新所绑定的来源。";
+  if (props.mediaType === "visual_novel") return "中文 Windows 本体优先。文件直链使用内置下载器，官网、商店和分享页在浏览器打开。";
+  if (bookKind.value === "manga") return props.exact ? "已锁定当前来源，可直接选话阅读或下载。" : "先核对译本和语言，再选话阅读或下载。";
+  if (bookKind.value === "novel") return "下载后可离线阅读。插图数量与收录范围以各卷标注为准。";
+  return props.exact ? "已选择来源中的准确作品。" : "选择来源检索，先核对作品、季数与语言，再加入下载。";
+});
+const searchHint = computed(() => {
+  if (props.mediaType === "visual_novel") return "搜索版本、网盘… 空格可组合多个词";
+  if (bookKind.value === "manga") return "输入话数或标题，如 12.5";
+  if (bookKind.value === "novel") return "搜索卷名、格式或语言";
+  return "筛选集数、字幕、清晰度";
+});
 const previewsBooks = computed(() => props.mediaType === "novel" || props.mediaType === "manga");
 const bookLabels = computed(() => duplicateBookResourceLabels(previewsBooks.value ? selectedResources.value : [], props.sourceNames));
+// The group heading already names the series. Keep it accessible in the
+// full resource name while showing the chapter or volume only once.
+function titleParts(item: ResourceItem, series: string): [string, string] {
+  const title = bookLabels.value.get(item.id) ?? item.title;
+  const prefix = series + " · ";
+  return title.startsWith(prefix) && title.length > prefix.length ? [prefix, title.slice(prefix.length)] : ["", title];
+}
 const pageCount = computed(() => Math.max(1, Math.ceil(selectedResources.value.length / pageSize)));
-watch(() => [props.source, props.filter, props.protocol, props.resources.length, props.galgameFilters, props.focusedResourceId], () => { resultPage.value = 1; });
+watch(() => [props.source, props.filter, props.protocol, props.resources, props.galgameFilters, props.focusedResourceId], () => { resultPage.value = 1; });
 watch(selectedWork, () => { resultPage.value = 1; });
 watch(workOptions, () => { if (!workOptions.value.some((item) => item.key === selectedWork.value)) selectedWork.value = "all"; });
 const groups = computed(() => {
@@ -130,52 +175,94 @@ function archiveEntries(resource: ResourceItem): string[] {
 </script>
 
 <template>
-  <section id="subject-resources" class="subject-resources-panel" :class="{ 'anime-resources': mediaType === 'anime' }" aria-label="作品资源" :data-total="resources.length">
+  <section id="subject-resources" class="subject-resources-panel" :class="{ 'anime-resources': mediaType === 'anime', 'book-directory': bookKind, populated: hasEntries }" :data-book="bookKind" aria-label="作品资源" :data-total="resources.length">
     <header>
-      <div><h2 id="subject-resources-title" tabindex="-1">{{ updateScope ? '关注更新的资源' : exact ? '这部作品的资源' : '查找资源' }}</h2>
-        <p>{{ updateScope ? '正在查看这条更新所绑定的来源。' : mediaType === 'visual_novel' ? '中文 Windows 本体优先。文件直链使用内置下载器；官网、商店和分享页在浏览器打开。' : exact ? '已选择来源中的准确作品，下面只读取它的章节或文件。' : '选择来源检索，先核对作品、季数与语言，再加入下载。' }}</p>
+      <div>
+        <h2 ref="directoryTop" id="subject-resources-title" tabindex="-1">{{ directoryTitle }}</h2>
+        <p v-if="!hasEntries">{{ directoryNote }}</p>
       </div>
       <div class="resource-header-actions">
         <slot v-if="updateScope" name="update-scope" />
+        <button v-else-if="hasEntries" class="directory-jump" type="button" @click="showSection(sourceTop)">
+          <AppIcon name="sliders" :size="16" />来源与检索
+        </button>
         <RouterLink v-else :to="{ path: '/resources', query: { type: mediaType, q: keyword.trim() || undefined } }">{{ exact && mediaType === 'visual_novel' ? '跨来源寻找这个作品 ↗' : '直接在来源中选作品 ↗' }}</RouterLink>
         <slot name="back" />
       </div>
     </header>
+    <div v-if="error || notice || loading" class="directory-status">
+      <p v-if="error" class="resource-panel-error" role="alert">{{ displayError }}</p>
+      <p v-if="notice" class="resource-panel-note" role="status">{{ notice }}</p>
+      <div v-if="loading" class="resource-search-progress" role="status">
+        <span></span>
+        <div><strong>正在读取来源…</strong><small>你可以先浏览已加载的内容。</small></div>
+      </div>
+    </div>
     <p v-if="exact && mediaType === 'visual_novel'" class="resource-exact-note">准确来源作品 · {{ options[0]?.config.name || '当前来源' }}<span>其他来源需重新确认作品和版本。</span></p>
     <button v-if="updateScope" class="resource-update-retry" :disabled="loading || batchAdding || !!adding" type="button" @click="$emit('search')">重新读取绑定来源</button>
-    <template v-else>
+    <div v-else class="source-setup">
+      <header v-if="hasEntries" class="source-setup-heading">
+        <h3 ref="sourceTop" tabindex="-1">来源与检索</h3>
+        <button type="button" class="directory-jump" @click="showSection(directoryTop)">返回目录 <AppIcon name="arrow" :size="16" /></button>
+      </header>
       <slot name="confirmed-sources" />
-      <form v-if="enabledOptions.length" class="resource-search-bar" @submit.prevent="$emit('search')"><input :value="keyword" :disabled="loading || exact" aria-label="资源检索词" placeholder="作品名、原名或别名" @input="$emit('update:keyword', ($event.target as HTMLInputElement).value)" /><select :value="source" :disabled="loading || exact" aria-label="资源来源" @change="$emit('update:source', ($event.target as HTMLSelectElement).value)"><option value="all">全部已启用来源</option><option v-for="option in enabledOptions" :key="option.config.id" :value="option.providerId">{{ option.config.name }}</option></select><button :disabled="loading" type="submit">{{ loading ? '检索中…' : queried ? '重新检索' : '搜索资源' }}</button></form>
-      <div v-if="disabledOptions.length && (!enabledOptions.length || !resources.length)" class="source-suggestions"><h3>{{ enabledOptions.length ? '也可以试试这些来源' : '选择一个来源开始' }}</h3><p>点击会启用所选来源并查询当前作品。</p><div class="source-suggestion-grid"><article v-for="option in disabledOptions" :key="option.config.id"><div><strong>{{ option.config.name }}</strong><small>{{ option.description }}</small></div><button :disabled="loading" type="button" @click="$emit('enable', option.config)">启用并搜索 →</button></article></div></div>
+      <form v-if="enabledOptions.length" class="resource-search-bar" @submit.prevent="refreshSource"><input :value="keyword" :disabled="loading || exact" aria-label="资源检索词" placeholder="作品名、原名或别名" @input="$emit('update:keyword', ($event.target as HTMLInputElement).value)" /><select :value="source" :disabled="loading || exact" aria-label="资源来源" @change="$emit('update:source', ($event.target as HTMLSelectElement).value)"><option value="all">全部已启用来源</option><option v-for="option in enabledOptions" :key="option.config.id" :value="option.providerId">{{ option.config.name }}</option></select><button :disabled="loading" type="submit">{{ loading ? '检索中…' : queried ? '重新检索' : '搜索资源' }}</button></form>
+      <div v-if="disabledOptions.length && (!enabledOptions.length || !totalCount)" class="source-suggestions"><h3>{{ enabledOptions.length ? '也可以试试这些来源' : '选择一个来源开始' }}</h3><p>点击会启用所选来源并查询当前作品。</p><div class="source-suggestion-grid"><article v-for="option in disabledOptions" :key="option.config.id"><div><strong>{{ option.config.name }}</strong><small>{{ option.description }}</small></div><button :disabled="loading" type="button" @click="$emit('enable', option.config)">启用并搜索 →</button></article></div></div>
       <p v-if="!options.length" class="resource-panel-note">暂没有适用于当前类型的来源配置。可以使用手动链接，或到 <RouterLink to="/sources">来源管理</RouterLink> 添加自己的 RSS。</p>
-    </template>
-    <p v-if="error" class="resource-panel-error" role="alert">{{ error }}</p><p v-if="notice" class="resource-panel-note" role="status">{{ notice }}</p>
-    <div v-if="loading" class="resource-search-progress" role="status"><span></span><div><strong>正在读取来源…</strong><small>检索与章节列表按来源返回，网络较慢时可以保留本页等待。</small></div></div>
-    <div v-if="mediaType === 'visual_novel' && (queried || resources.length || totalCount)" class="galgame-resource-filters" aria-label="Galgame 资源条件">
-      <div class="galgame-filter-switches"><button type="button" :aria-pressed="effectiveGalgameFilters.chinese" @click="updateGalgameFilter('chinese', !effectiveGalgameFilters.chinese)">中文</button><button type="button" :aria-pressed="effectiveGalgameFilters.windows" @click="updateGalgameFilter('windows', !effectiveGalgameFilters.windows)">Windows</button><button type="button" :aria-pressed="effectiveGalgameFilters.game" @click="updateGalgameFilter('game', !effectiveGalgameFilters.game)">游戏本体</button><button type="button" :aria-pressed="!!effectiveGalgameFilters.excludeMachine" @click="updateGalgameFilter('excludeMachine', !effectiveGalgameFilters.excludeMachine)">排除机翻</button></div>
-      <label><span>获取方式</span><select :value="effectiveGalgameFilters.acquisition" aria-label="Galgame 获取方式" @change="updateGalgameFilter('acquisition', ($event.target as HTMLSelectElement).value as GalgameResourceFilters['acquisition'])"><option value="all">全部获取方式</option><option value="direct">文件直链</option><option value="external">站外页面</option></select></label>
-      <small>按来源标明的语言、平台和版本筛选；未注明翻译方式的资源仍会保留。</small>
+      <RouterLink v-if="hasEntries" class="other-sources" :to="{ path: '/resources', query: { type: mediaType, q: keyword.trim() || undefined } }">
+        直接在来源中选作品 ↗
+      </RouterLink>
     </div>
-    <div v-if="resources.length || filter || protocol !== 'all' || hasGalgameFilters" class="resource-result-tools"><input :value="filter" type="search" aria-label="筛选资源" :placeholder="mediaType === 'visual_novel' ? '搜索版本、网盘… 空格可组合多个词' : '筛选章节、字幕、清晰度…'" @input="$emit('update:filter', ($event.target as HTMLInputElement).value)" /><select :value="protocol" aria-label="资源协议" @change="$emit('update:protocol', ($event.target as HTMLSelectElement).value)"><option value="all">全部格式</option><option value="http">HTTP / 章节 / 来源入口</option><option value="magnet">Magnet</option><option value="torrent">Torrent</option></select><button v-if="filter || protocol !== 'all' || hasGalgameFilters" class="resource-clear-filters" type="button" @click="clearFilters">清除筛选</button><label v-if="downloadableResources.length"><input type="checkbox" :checked="allSelected" @change="$emit('toggleAll')" />全选</label><BookDownloadPreview v-if="previewsBooks && downloadableResources.length" :media-id="mediaId" :resources="downloadableResources" :selected="selected" :retry-ids="bookRetryIds" :source-names="sourceNames" :busy="!!adding || batchAdding || loading" @submit="$emit('confirm-book-download', $event)" /><button v-else-if="downloadableResources.length" :disabled="!!adding || batchAdding || !selectedCount" type="button" @click="$emit('batch')">{{ batchAdding ? '正在添加…' : `下载所选 ${selectedCount || ''}` }}</button></div>
-    <label v-if="workOptions.length > 1" class="resource-edition-choice"><span>作品 / 改编版本</span><select v-model="selectedWork" :disabled="batchAdding || !!adding" aria-label="作品改编版本"><option value="all">查看全部 {{ workOptions.length }} 个版本 / 作品</option><option v-for="work in workOptions" :key="work.key" :value="work.key">{{ work.label }} · {{ work.count }} 条资源</option></select></label>
-    <div v-if="resources.length" class="resource-pagination"><span>共 {{ selectedResources.length }} 条<template v-if="totalCount !== undefined && totalCount > resources.length"> · 已筛选，总计 {{ totalCount }} 条</template><template v-if="pageCount > 1"> · 第 {{ resultPage }} / {{ pageCount }} 页</template></span><div v-if="pageCount > 1"><button :disabled="resultPage <= 1" @click="resultPage--">上一页</button><button :disabled="resultPage >= pageCount" @click="resultPage++">下一页</button></div></div>
-    <section v-for="group in groups" :key="group.key" class="resource-title-group">
-      <div class="resource-group-heading"><h3>{{ group.title }}</h3><span>{{ group.sourceName }}</span></div>
-      <p v-for="warning in group.warnings" :key="warning" class="resource-match-warning">{{ warning }}</p>
-      <article v-for="resource in group.resources" :key="resource.id" class="subject-resource-item" :class="{ 'subject-resource-item--update-target': resource.id === focusedResourceId }">
-        <label v-if="resource.metadata.downloadMode !== 'external_link' && !androidUnsupported(resource)"><input type="checkbox" :checked="selected.includes(resource.id)" :aria-label="'选择 ' + (bookLabels.get(resource.id) ?? resource.title)" @change="$emit('toggle', resource.id)" /></label>
-        <div>
-          <strong>{{ bookLabels.get(resource.id) ?? resource.title }}</strong><span v-if="resource.id === focusedResourceId" class="resource-update-label">本次更新</span>
-          <div class="resource-meta-chips"><span v-for="chip in resourceChips(resource)" :key="chip">{{ chip }}</span></div>
-          <details v-if="sourceFiles(resource).length" class="resource-source-files"><summary>原站文件与校验信息</summary><p>以下为来源记录，不代表已校验本地下载文件。</p><ul><li v-for="(file, index) in sourceFiles(resource)" :key="index"><span>{{ file.name }}</span><code v-if="file.sha256">SHA-256 {{ file.sha256 }}</code><small v-else>来源未提供 SHA-256</small></li></ul><small v-if="Number(resource.metadata.fileCount) > 100">仅展开前 100 项；完整文件目录请查看原站。</small></details>
-          <details v-if="archiveEntries(resource).length" class="resource-source-files"><summary>查看压缩包内目录</summary><p>以下为原站提供的包内文件列表，可用来核对平台和版本；不是独立下载项。</p><ul><li v-for="(entry, index) in archiveEntries(resource)" :key="index"><span>{{ entry }}</span></li></ul><small v-if="resource.metadata.archiveListTruncated">仅显示部分目录，完整列表请查看原站。</small></details>
+    <div class="directory-list">
+      <div v-if="mediaType === 'visual_novel' && (queried || resources.length || totalCount)" class="galgame-resource-filters" aria-label="Galgame 资源条件">
+        <div class="galgame-filter-switches"><button type="button" :aria-pressed="effectiveGalgameFilters.chinese" @click="updateGalgameFilter('chinese', !effectiveGalgameFilters.chinese)">中文</button><button type="button" :aria-pressed="effectiveGalgameFilters.windows" @click="updateGalgameFilter('windows', !effectiveGalgameFilters.windows)">Windows</button><button type="button" :aria-pressed="effectiveGalgameFilters.game" @click="updateGalgameFilter('game', !effectiveGalgameFilters.game)">游戏本体</button><button type="button" :aria-pressed="!!effectiveGalgameFilters.excludeMachine" @click="updateGalgameFilter('excludeMachine', !effectiveGalgameFilters.excludeMachine)">排除机翻</button></div>
+        <label><span>获取方式</span><select :value="effectiveGalgameFilters.acquisition" aria-label="Galgame 获取方式" @change="updateGalgameFilter('acquisition', ($event.target as HTMLSelectElement).value as GalgameResourceFilters['acquisition'])"><option value="all">全部获取方式</option><option value="direct">文件直链</option><option value="external">站外页面</option></select></label>
+        <small>按来源标明的语言、平台和版本筛选；未注明翻译方式的资源仍会保留。</small>
+      </div>
+      <div class="directory-toolbar">
+        <slot name="directory" />
+        <div v-if="hasEntries || resources.length || filter || protocol !== 'all' || hasGalgameFilters" class="resource-result-tools"><input :value="filter" type="search" aria-label="筛选资源" :placeholder="searchHint" @input="$emit('update:filter', ($event.target as HTMLInputElement).value)" /><select v-if="!bookKind || protocol !== 'all' || resources.some(item => item.protocol !== 'http')" :value="protocol" aria-label="资源协议" @change="$emit('update:protocol', ($event.target as HTMLSelectElement).value)"><option value="all">全部格式</option><option value="http">HTTP / 章节 / 来源入口</option><option value="magnet">Magnet</option><option value="torrent">Torrent</option></select><button v-if="filter || protocol !== 'all' || hasGalgameFilters" class="resource-clear-filters" type="button" @click="clearFilters">清除筛选</button><label v-if="downloadableResources.length"><input type="checkbox" :checked="allSelected" @change="$emit('toggleAll')" />全选</label><BookDownloadPreview v-if="previewsBooks && downloadableResources.length" :media-id="mediaId" :resources="downloadableResources" :selected="selected" :retry-ids="bookRetryIds" :source-names="sourceNames" :busy="!!adding || batchAdding || loading" @submit="$emit('confirm-book-download', $event)" /><button v-else-if="downloadableResources.length" :disabled="!!adding || batchAdding || !selectedCount" type="button" @click="$emit('batch')">{{ batchAdding ? '正在添加…' : `下载所选 ${selectedCount || ''}` }}</button></div>
+      </div>
+      <label v-if="workOptions.length > 1" class="resource-edition-choice"><span>{{ bookKind === 'manga' ? '作品与译本' : bookKind === 'novel' ? '作品与版本' : '作品 / 改编版本' }}</span><select v-model="selectedWork" :disabled="batchAdding || !!adding" aria-label="作品改编版本"><option value="all">查看全部 {{ workOptions.length }} 个版本 / 作品</option><option v-for="work in workOptions" :key="work.key" :value="work.key">{{ work.label }} · {{ work.count }} 条资源</option></select></label>
+      <div v-if="selectedResources.length" class="resource-pagination">
+        <span>共 {{ selectedResources.length }} 条<template v-if="totalCount !== undefined && totalCount > resources.length"> · {{ bookKind ? '总计' : '已筛选，总计' }} {{ totalCount }} 条</template><template v-if="pageCount > 1"> · 第 {{ resultPage }} / {{ pageCount }} 页</template></span><div v-if="pageCount > 1"><button :disabled="resultPage <= 1" @click="setPage(resultPage - 1)">上一页</button><button :disabled="resultPage >= pageCount" @click="setPage(resultPage + 1)">下一页</button></div></div>
+      <section v-for="group in groups" :key="group.key" class="resource-title-group">
+        <div class="resource-group-heading"><h3>{{ group.title }}</h3><span>{{ group.sourceName }}</span></div>
+        <p v-for="warning in group.warnings" :key="warning" class="resource-match-warning">{{ warning }}</p>
+        <div class="resource-entries">
+          <article v-for="resource in group.resources" :key="resource.id" class="subject-resource-item" :class="{ 'subject-resource-item--update-target': resource.id === focusedResourceId, 'reading-here': resource.id === resumeResourceId }">
+            <label v-if="resource.metadata.downloadMode !== 'external_link' && !androidUnsupported(resource)"><input type="checkbox" :checked="selected.includes(resource.id)" :aria-label="'选择 ' + (bookLabels.get(resource.id) ?? resource.title)" @change="$emit('toggle', resource.id)" /></label>
+            <div class="entry-main">
+              <div v-if="bookKind" class="unit-title">
+                <AppIcon v-if="bookKind === 'novel'" name="manga" :size="17" />
+                <strong :title="bookLabels.get(resource.id) ?? resource.title"><span class="visually-hidden">{{ titleParts(resource, group.title)[0] }}</span>{{ titleParts(resource, group.title)[1] }}</strong>
+                <small v-if="resource.id === resumeResourceId">上次读到</small>
+              </div>
+              <strong v-else>{{ resource.title }}</strong><span v-if="resource.id === focusedResourceId" class="resource-update-label">本次更新</span>
+              <div class="resource-meta-chips"><span v-for="chip in resourceChips(resource)" :key="chip">{{ chip }}</span></div>
+              <details v-if="sourceFiles(resource).length" class="resource-source-files"><summary>原站文件与校验信息</summary><p>以下为来源记录，不代表已校验本地下载文件。</p><ul><li v-for="(file, index) in sourceFiles(resource)" :key="index"><span>{{ file.name }}</span><code v-if="file.sha256">SHA-256 {{ file.sha256 }}</code><small v-else>来源未提供 SHA-256</small></li></ul><small v-if="Number(resource.metadata.fileCount) > 100">仅展开前 100 项；完整文件目录请查看原站。</small></details>
+              <details v-if="archiveEntries(resource).length" class="resource-source-files"><summary>查看压缩包内目录</summary><p>以下为原站提供的包内文件列表，可用来核对平台和版本；不是独立下载项。</p><ul><li v-for="(entry, index) in archiveEntries(resource)" :key="index"><span>{{ entry }}</span></li></ul><small v-if="resource.metadata.archiveListTruncated">仅显示部分目录，完整列表请查看原站。</small></details>
+            </div>
+            <button v-if="mediaType === 'manga' && resource.metadata.downloadMode === 'manga_cbz'" type="button" class="resource-play-button" @click="$emit('read', resource)">在线阅读</button>
+            <button v-if="playableResourceIds?.has(resource.id)" class="resource-play-button" type="button" :disabled="!!openingOnline" @click="$emit('play', resource)">{{ openingOnline === resource.id ? '正在打开…' : '在线播放' }}</button>
+            <button class="download-unit" :disabled="!!adding || batchAdding || androidUnsupported(resource)"
+              :aria-label="bookLabels.has(resource.id) ? (adding === resource.id ? '处理中…' : actionLabel(resource)) + ' ' + bookLabels.get(resource.id) : undefined"
+              :title="actionLabel(resource) + ' · ' + resource.title" type="button" @click="$emit('add', resource)">
+              <span class="download-label">{{ adding === resource.id ? '处理中…' : actionLabel(resource) }}</span>
+              <span v-if="resource.metadata.downloadMode === 'external_link'" aria-hidden="true"> ↗</span>
+              <AppIcon v-else-if="!androidUnsupported(resource)" :name="adding === resource.id ? 'clock' : 'download'" :size="16" />
+            </button>
+          </article>
         </div>
-        <button v-if="mediaType === 'manga' && resource.metadata.downloadMode === 'manga_cbz'" type="button" class="resource-play-button" @click="$emit('read', resource)">在线阅读</button>
-        <button v-if="playableResourceIds?.has(resource.id)" class="resource-play-button" type="button" :disabled="!!openingOnline" @click="$emit('play', resource)">{{ openingOnline === resource.id ? '正在打开…' : '在线播放' }}</button>
-        <button :disabled="!!adding || batchAdding || androidUnsupported(resource)" :aria-label="bookLabels.has(resource.id) ? (adding === resource.id ? '处理中…' : actionLabel(resource)) + ' ' + bookLabels.get(resource.id) : undefined" type="button" @click="$emit('add', resource)">{{ adding === resource.id ? '处理中…' : actionLabel(resource) }} <span>{{ resource.metadata.downloadMode === 'external_link' ? '↗' : '↓' }}</span></button>
-      </article>
-    </section>
-    <div v-if="(queried || totalCount) && !loading && !resources.length && !error" class="resource-no-match"><strong>{{ filter || protocol !== 'all' || hasGalgameFilters ? '没有符合这些条件的资源' : '这次没有找到匹配资源' }}</strong><p v-if="!updateScope">{{ filter || protocol !== 'all' || hasGalgameFilters ? '试试减少条件；未标明语言或平台的条目不会被认定为中文 Windows 版本。' : '可以缩短检索词或换个来源。先从来源里选择准确作品，再查看对应章节、文件或发行入口。' }}</p><RouterLink v-if="!updateScope" :to="{ path: '/resources', query: { type: mediaType, q: keyword } }">去来源中选择作品 →</RouterLink></div>
+      </section>
+      <div v-if="pageCount > 1 && bookKind" class="directory-next">
+        <button type="button" @click="showSection(directoryTop)">回到目录</button>
+        <button type="button" :disabled="resultPage <= 1" @click="setPage(resultPage - 1)">上一页目录</button>
+        <span>{{ resultPage }} / {{ pageCount }}</span>
+        <button type="button" :disabled="resultPage >= pageCount" @click="setPage(resultPage + 1)">下一页目录</button>
+      </div>
+      <div v-if="(queried || totalCount) && !loading && !selectedResources.length && !error" class="resource-no-match"><strong>{{ hasEntries || filter || protocol !== 'all' || hasGalgameFilters ? '没有符合这些条件的资源' : '这次没有找到匹配资源' }}</strong><p v-if="bookKind && hasEntries">调整目录筛选，或选择其他版本。</p><p v-else-if="!updateScope">{{ filter || protocol !== 'all' || hasGalgameFilters ? '试试减少条件；未标明语言或平台的条目不会被认定为中文 Windows 版本。' : '可以缩短检索词或换个来源。先从来源里选择准确作品，再查看对应章节、文件或发行入口。' }}</p><RouterLink v-if="!updateScope && !hasEntries" :to="{ path: '/resources', query: { type: mediaType, q: keyword } }">去来源中选择作品 →</RouterLink></div>
+    </div>
     <details v-if="!updateScope" class="resource-manual-entry"><summary>我有资源链接，手动添加</summary><p>{{ android ? '安卓端支持 HTTP/HTTPS 文件直链，应用会关联当前作品；磁力和种子请使用电脑版。' : '支持 HTTP 文件、Magnet 和 .torrent 链接，应用会关联当前作品。' }}</p><form @submit.prevent="$emit('manual')"><input :value="manualUrl" aria-label="手动资源链接" placeholder="粘贴资源链接" required @input="$emit('update:manualUrl', ($event.target as HTMLInputElement).value)" /><input :value="manualTitle" aria-label="手动资源名称" placeholder="资源名称（可选）" @input="$emit('update:manualTitle', ($event.target as HTMLInputElement).value)" /><button :disabled="manualAdding || !manualUrl.trim()" type="submit">{{ manualAdding ? '添加中…' : '加入下载' }}</button></form></details>
   </section>
 </template>
@@ -346,7 +433,7 @@ function archiveEntries(resource: ResourceItem): string[] {
   font-weight: 650;
   white-space: nowrap;
 }
-.subject-resource-item > button span { margin-left: 13px; }
+.subject-resource-item .download-unit { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .subject-resource-item > .resource-play-button { background: var(--accent-soft); }
 .subject-resource-item--update-target { border-radius: 8px; background: var(--surface-raised); box-shadow: inset 3px 0 var(--accent); }
 .resource-update-label { display: inline-block; margin-top: 4px; padding: 2px 6px; border-radius: 4px; background: var(--accent-soft); color: var(--accent-deep); font-size: 10px; }
@@ -388,7 +475,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   .resource-group-heading { flex-wrap: wrap; gap: 4px; }
   .subject-resource-item { gap: 9px; }
   .subject-resource-item > button { padding: 8px; }
-  .subject-resource-item > button span { margin-left: 5px; }
+
 }
 @media (max-width: 380px) {
   .source-suggestion-grid article { display: grid; gap: 7px; }
@@ -396,12 +483,142 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   .subject-resource-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px; }
   .subject-resource-item > label { grid-column: 1 / -1; grid-row: 2; }
   .subject-resource-item > button { max-width: 8.5em; white-space: normal; }
-  .subject-resource-item > button span { margin-left: 2px; }
+
   .subject-resource-item:has(.resource-play-button) > div { grid-column: 1 / -1; }
   .subject-resource-item:has(.resource-play-button) > label { grid-row: auto; }
   .subject-resource-item:has(.resource-play-button) > button { justify-self: start; }
 }
 @media (prefers-reduced-motion: reduce) {
   .resource-search-progress > span { animation: none; }
+}
+/* Reading and download actions live in the same directory and use one filtered selection. */
+.book-directory { padding: 0; background: transparent; border: 0; border-radius: 0; margin: 18px 0 24px; }
+.book-directory > header { align-items: center; }
+.book-directory .resource-header-actions a { text-decoration: none; }
+.book-directory.populated {
+  display: grid; grid-template-columns: minmax(0, 1fr) clamp(255px, 22vw, 345px);
+  grid-template-rows: auto auto 1fr;
+  gap: 0 clamp(15px, 2vw, 32px); align-items: start;
+}
+.book-directory.populated > header { grid-column: 1; grid-row: 1; flex-direction: row; gap: 8px; margin: 0; }
+.populated .source-setup {
+  grid-column: 2; grid-row: 1 / span 3; padding: 17px;
+  border: 1px solid var(--border); background: var(--surface); border-radius: 12px;
+}
+.source-setup, .directory-list, .resource-entries { min-width: 0; }
+.source-setup-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.source-setup-heading h3 { font-size: 16px; color: var(--text-strong); scroll-margin-top: 82px; }
+.directory-jump, .other-sources {
+  display: inline-flex; align-items: center; gap: 7px; border: none; padding: 5px 0; background: none;
+  text-decoration: none; color: var(--accent-deep); font-size: 13px; min-height: 40px;
+}
+.directory-jump { display: none; }
+.other-sources { margin-top: 7px; }
+.populated .resource-search-bar { grid-template-columns: 1fr; gap: 9px; }
+.populated .resource-search-bar > * { min-width: 0; width: 100%; }
+.populated .source-suggestion-grid { grid-template-columns: 1fr; }
+.populated .source-suggestion-grid article { display: grid; }
+.populated .resource-manual-entry { grid-column: 1 / -1; grid-row: 4; margin-top: 12px; }
+.populated .directory-list { grid-column: 1; grid-row: 3; }
+.populated .directory-status { grid-column: 1; grid-row: 2; }
+.directory-status { min-width: 0; margin-block: 0 12px; }
+.directory-status > p { margin: 5px 0 0; }
+.directory-status .resource-search-progress { padding: 10px 0; }
+.directory-status .resource-search-progress small { display: block; margin-top: 3px; }
+.populated .directory-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; margin-top: 9px; }
+.populated .directory-toolbar :slotted(.directory-options) { margin: 0; }
+.populated .directory-toolbar .resource-result-tools { flex: 1 1 370px; margin: 0; }
+.populated .resource-result-tools > input { min-width: 120px; }
+@media (max-width: 1070px) {
+  .book-directory.populated { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+  .book-directory.populated .source-setup { grid-column: 1; grid-row: 4; }
+  .populated .resource-manual-entry { grid-row: 5; }
+  .book-directory.populated .resource-header-actions { width: auto; gap: 12px; }
+  .directory-jump { display: inline-flex; }
+  .populated .resource-search-bar { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+  .populated .resource-search-bar input { grid-column: auto; }
+}
+@media (max-width: 700px) {
+  .populated .resource-search-bar { grid-template-columns: minmax(0, 1fr) auto; }
+  .populated .resource-search-bar input { grid-column: 1 / -1; }
+  .populated .directory-toolbar { gap: 8px; }
+  .populated .resource-header-actions :slotted(.subject-return-top) { display: none; }
+  .populated .directory-toolbar :slotted(.directory-options) { width: 100%; }
+}
+.book-directory .resource-result-tools { margin-top: 10px; border: 0; padding-bottom: 0; }
+.book-directory .resource-edition-choice { display: flex; align-items: center; gap: 14px; font-size: 13px; margin-top: 12px; }
+.book-directory .resource-edition-choice > span { flex: none; }
+.book-directory .resource-edition-choice select { min-width: 0; font-size: 13px; }
+.book-directory .resource-pagination { font-size: 13px; margin-top: 12px; flex-wrap: wrap; }
+.directory-next { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; font-size: 13px; color: var(--text-muted); margin: 12px 0; }
+.directory-next button { background: var(--surface-raised); color: var(--text); border: 0; border-radius: 8px; padding: 8px; min-height: 44px; font-size: 13px; }
+.directory-next button:hover:not(:disabled) { background: var(--accent-soft); color: var(--accent-deep); }
+.book-directory .resource-pagination button { font-size: 13px; min-height: 36px; }
+.book-directory .resource-title-group { margin: 10px 0 22px; }
+.book-directory .resource-group-heading { margin-bottom: 12px; gap: 8px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.book-directory .resource-group-heading h3 { font-size: 16px; }
+.book-directory .resource-group-heading > span { white-space: normal; }
+.book-directory .resource-entries { display: grid; gap: 10px; }
+.book-directory .subject-resource-item {
+  padding: 13px; background: var(--surface); border: 1px solid var(--border); border-radius: 11px;
+  gap: 10px; align-items: center; min-width: 0;
+}
+.book-directory .subject-resource-item:has(> label input:checked) { background: var(--accent-soft); border-color: var(--accent); }
+.book-directory .subject-resource-item.reading-here { border-color: var(--work-accent); }
+.book-directory .subject-resource-item > label { min-height: 38px; min-width: 26px; display: grid; place-items: center; cursor: pointer; }
+.book-directory .subject-resource-item input { width: 16px; height: 16px; margin: 0; }
+.book-directory .subject-resource-item > button { min-height: 38px; font-size: 13px; font-weight: 600; padding: 6px 10px; border: none; }
+
+.book-directory .subject-resource-item > button:enabled:hover { background: var(--accent-strong); color: var(--accent-contrast); }
+.unit-title { display: flex; align-items: center; gap: 7px; font-weight: 650; font-size: 15px; color: var(--text-strong); }
+.unit-title svg { flex: none; color: var(--accent-deep); }
+.unit-title small { flex: none; font-size: 11px; font-weight: 500; color: var(--accent-deep); }
+.book-directory .unit-title strong { font: inherit; color: inherit; }
+.book-directory .resource-meta-chips { margin-top: 6px; gap: 4px; }
+.book-directory .resource-meta-chips span { font-size: 12px; border-radius: 5px; }
+[data-book="manga"] .resource-entries { grid-template-columns: repeat(auto-fill, minmax(min(202px, 100%), 1fr)); }
+[data-book="manga"] .subject-resource-item {
+  display: grid; grid-template-columns: minmax(0, 1fr) 44px; align-content: space-between; gap: 10px 6px; position: relative;
+}
+[data-book="manga"] .subject-resource-item > label { position: absolute; top: 3px; right: 4px; min-width: 38px; }
+[data-book="manga"] .entry-main { grid-column: 1 / -1; }
+[data-book="manga"] .unit-title { padding-right: 25px; flex-wrap: wrap; }
+[data-book="manga"] .subject-resource-item button { justify-self: stretch; max-width: none; }
+[data-book="manga"] .entry-main + .download-unit { grid-column: 1 / -1; }
+[data-book="manga"] .resource-play-button + .download-unit { border: 1px solid var(--border-strong); }
+[data-book="manga"] .resource-play-button + .download-unit .download-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+[data-book="novel"] .resource-entries { grid-template-columns: repeat(auto-fit, minmax(min(410px, 100%), 1fr)); }
+[data-book="novel"] .subject-resource-item { border-left: 3px solid var(--work-accent); }
+[data-book="novel"] .download-unit { background: var(--accent-soft); }
+@media (max-width: 700px) {
+  .book-directory .resource-search-bar { gap: 7px; }
+  .book-directory .resource-header-actions { width: 100%; justify-content: space-between; }
+  .book-directory:not(.populated) > header { align-items: stretch; }
+  .book-directory .resource-result-tools { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 7px; }
+  .book-directory .resource-result-tools > input { min-width: 0; }
+  .book-directory .resource-result-tools > .resource-clear-filters { grid-row: 2; }
+  .book-directory .resource-result-tools input[type="search"] { padding-inline: 9px; }
+  .book-directory .resource-pagination { gap: 4px 9px; }
+  .book-directory .resource-pagination > div { margin-left: auto; }
+  .book-directory .resource-result-tools > select { width: 100%; grid-column: 1 / -1; }
+  .book-directory .resource-result-tools > label { margin: 0; min-height: 40px; font-size: 12px; }
+  .book-directory .subject-resource-item > button, .book-directory .resource-pagination button { min-height: 44px; }
+  .book-directory .subject-resource-item { padding: 11px; }
+  .book-directory .resource-pagination > span { font-size: 12px; }
+  .book-directory .resource-edition-choice { display: grid; gap: 6px; }
+  .book-directory .resource-edition-choice select { max-width: 100%; text-overflow: ellipsis; }
+  .book-directory .resource-group-heading h3 { font-size: 15px; }
+  [data-book="manga"] .resource-entries { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  [data-book="manga"] .subject-resource-item { padding: 10px; grid-template-columns: minmax(0, 1fr) 44px; align-items: stretch; gap: 8px 5px; }
+  [data-book="manga"] .subject-resource-item button { width: 100%; padding-inline: 2px; }
+  [data-book="manga"] .subject-resource-item:has(.resource-play-button) > button { justify-self: stretch; }
+  [data-book="manga"] .subject-resource-item > label { grid-area: auto; }
+  [data-book="manga"] .subject-resource-item > label { top: 0; right: 0; min-height: 42px; }
+  [data-book="manga"] .unit-title { font-size: 14px; padding-right: 23px; }
+  [data-book="manga"] .resource-meta-chips span { font-size: 11px; padding: 3px 5px; }
+  [data-book="novel"] .subject-resource-item { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 6px; }
+  [data-book="novel"] .subject-resource-item > label { grid-area: auto; }
+  [data-book="novel"] .entry-main:only-child, [data-book="novel"] .entry-main:first-child { grid-column: 1 / -1; }
+  [data-book="novel"] .subject-resource-item > button { grid-column: 1 / -1; max-width: none; }
 }
 </style>

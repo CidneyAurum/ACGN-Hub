@@ -83,7 +83,7 @@ function fileLabel(file: BookEditionFile): string {
 
 <template>
   <details class="card book-editions" @toggle="opened = ($event.currentTarget as HTMLDetailsElement).open">
-    <summary>缺卷与版本<span v-if="groups.length">{{ groups.length }} 个版本</span></summary>
+    <summary>{{ kind === "novel" ? "缺卷与版本" : "缺话与版本" }}<span v-if="groups.length">{{ groups.length }} 个版本</span></summary>
     <template v-if="opened">
       <div class="edition-controls">
         <label v-if="groups.length">查看版本
@@ -133,10 +133,19 @@ function fileLabel(file: BookEditionFile): string {
 
 <style scoped>
 .book-editions{margin:0 0 1.25rem;padding:1rem 1.25rem;color:var(--text,#42364e)}
-.book-editions>summary{cursor:pointer;font-weight:650}.book-editions>summary span{margin-inline-start:.7rem;color:var(--muted,#756582);font-size:.8rem;font-weight:400}
+.book-editions>summary{cursor:pointer;font-weight:650}.book-editions>summary span{margin-inline-start:.7rem;color:var(--text-muted);font-size:.8rem;font-weight:400}
 .edition-controls,.edition-unit-actions,.edition-pagination,.edition-confirm{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .7rem}.edition-controls{margin-top:1rem}.edition-controls>label:first-child{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center;min-width:0}.edition-controls select{max-width:100%;min-width:0}.missing-toggle{white-space:nowrap}
-.edition-units{list-style:none;margin:1rem 0 0;padding:0}.edition-unit{padding:.65rem 0;border-top:1px solid var(--border,#eae3ef);display:grid;grid-template-columns:minmax(7rem,1fr) minmax(0,3fr);gap:.5rem 1rem}.edition-unit-title{display:grid;align-content:start;gap:.2rem}.edition-unit small{color:var(--muted,#756582)}.edition-unit-actions a{color:var(--accent,#674b83);text-underline-offset:3px}.edition-unit-actions summary{cursor:pointer;font-size:.85rem}.edition-alternatives{display:flex;flex-wrap:wrap;gap:.35rem;margin-top:.5rem}.edition-alternatives button{overflow-wrap:anywhere;text-align:left}
-.edition-confirm{grid-column:1/-1;background:var(--surface-soft,#f8f3fb);border-radius:.5rem;padding:.65rem .8rem}.edition-confirm p{flex-basis:100%;margin:0}.edition-pagination{justify-content:center;margin-top:.75rem}
-.edition-feedback{color:var(--muted,#756582);margin:.65rem 0 0}
+.edition-units{list-style:none;margin:1rem 0 0;padding:0}.edition-unit{padding:.65rem 0;border-top:1px solid var(--border,#eae3ef);display:grid;grid-template-columns:minmax(7rem,1fr) minmax(0,3fr);gap:.5rem 1rem}.edition-unit-title{display:grid;align-content:start;gap:.2rem}.edition-unit small{color:var(--text-muted)}.edition-unit-actions a{color:var(--accent,#674b83);text-underline-offset:3px}.edition-unit-actions summary{cursor:pointer;font-size:.85rem}.edition-alternatives{display:flex;flex-wrap:wrap;gap:.35rem;margin-top:.5rem}.edition-alternatives button{overflow-wrap:anywhere;text-align:left}
+.edition-confirm{grid-column:1/-1;background:var(--accent-soft);border-radius:.5rem;padding:.65rem .8rem}.edition-confirm p{flex-basis:100%;margin:0}.edition-pagination{justify-content:center;margin-top:.75rem}
+.edition-feedback{color:var(--text-muted);margin:.65rem 0 0}
 @media(max-width:640px){.edition-unit{grid-template-columns:1fr}.edition-controls select{width:100%}}
+.edition-controls, .edition-unit, .edition-unit-actions { min-width: 0; overflow-wrap: anywhere; }
+.edition-controls > label:first-child { flex: 1 1 240px; }
+.edition-controls .missing-toggle { display: flex; align-items: center; gap: 7px; min-height: 42px; }
+.missing-toggle input { width: 16px; height: 16px; }
+.edition-unit-actions > button, .edition-alternatives > button { white-space: normal; min-width: 0; max-width: 100%; }
+@media (max-width: 700px) {
+  .book-editions > summary { font-size: 14px; }
+  .edition-unit-actions :is(summary,a) { display: inline-flex; align-items: center; min-height: 40px; }
+}
 </style>

@@ -422,14 +422,10 @@ function rebuildLocalRecords(): void {
 </script>
 
 <template>
-  <section class="page-heading">
-    <div>
-      <p class="eyebrow">所有下载，都在这里</p>
-      <h2>下载中心</h2>
-      <p class="muted">{{ android ? '查看漫画 CBZ、小说 TXT 和 HTTP/HTTPS 文件下载进度。' : '查看视频 MP4、漫画 CBZ、小说 TXT，以及直链、磁力和种子的下载进度。' }}</p>
-    </div>
+  <header class="download-heading">
+    <h2>下载中心</h2>
     <RouterLink class="ghost-button" to="/settings">引擎与保存位置</RouterLink>
-  </section>
+  </header>
   <section v-if="completedSeries.length" class="download-series-library" aria-label="按作品观看">
     <div class="card-heading"><div><h3>按作品观看</h3><p class="muted">已完成的话、集和卷放在一起，进入后可按顺序接续。</p></div></div>
     <div class="download-series-grid"><article v-for="group in completedSeries" :key="group.items[0].route.path + group.items[0].path" class="download-series-card">
@@ -448,13 +444,23 @@ function rebuildLocalRecords(): void {
     <RouterLink class="small-link" to="/organizer">前往自动整理核对</RouterLink>
   </section>
 
-  <div class="summary-grid download-summary"><button type="button" class="summary-card" @click="taskFilter = 'all'"><span>全部下载</span><strong>{{ taskCount }}</strong><small>本机任务记录</small></button><button type="button" class="summary-card" @click="taskFilter = 'active'"><span>正在进行</span><strong>{{ activeCount }}</strong><small>准备、下载、合并与暂停</small></button><button type="button" class="summary-card" @click="taskFilter = 'completed'"><span>已完成</span><strong>{{ completedCount }}</strong><small>可打开成品文件</small></button><button type="button" class="summary-card" @click="taskFilter = 'failed'"><span>需要处理</span><strong>{{ failedCount }}</strong><small>查看错误后重试</small></button></div>
+  <div class="summary-grid download-summary" role="group" aria-label="下载状态">
+    <button v-for="entry in [
+      { key: 'all', label: '全部下载', count: taskCount },
+      { key: 'active', label: '正在进行', count: activeCount },
+      { key: 'completed', label: '已完成', count: completedCount },
+      { key: 'failed', label: '需要处理', count: failedCount },
+    ]" :key="entry.key" class="summary-card" type="button" :aria-pressed="taskFilter === entry.key"
+      :aria-label="entry.label + ' ' + entry.count" @click="taskFilter = entry.key">
+      <span>{{ entry.label }}</span><strong>{{ entry.count }}</strong>
+    </button>
+  </div>
 
   <section class="card add-card">
     <div class="card-heading">
       <div>
         <h3>添加下载任务</h3>
-        <p class="muted">{{ android ? '粘贴 HTTP/HTTPS 文件直链，使用安卓原生前台下载。' : '粘贴 HTTP/HTTPS 文件链接、Magnet 或 .torrent 链接，应用自动选择下载引擎。' }}</p>
+        <p class="muted">{{ android ? '支持 HTTP 和 HTTPS 文件直链。' : '支持 HTTP、HTTPS、磁力和 .torrent 链接。' }}</p>
       </div>
     </div>
     <form class="download-form" @submit.prevent="submit">
@@ -602,7 +608,23 @@ function rebuildLocalRecords(): void {
 </template>
 
 <style scoped>
-.task-phase-detail{margin:8px 0 0;line-height:1.7}.state-pill.status-warning{color:#af586c;background:#fff0f3}.task-download-details{font-size:11px;color:#9c86ad;margin-top:9px}.task-download-details summary{cursor:pointer}.task-download-details code{display:block;overflow-wrap:anywhere;margin-top:7px;font-size:10px}.task-actions>a{text-decoration:none;display:inline-flex;align-items:center}.completed-name-editor{padding:14px;margin-top:12px;border:1px solid #e7dbee;border-radius:9px;background:#fff}.completed-name-editor label{display:grid;gap:7px;font-size:11px;color:#806a91}.completed-name-editor input,.completed-name-editor select{width:100%;box-sizing:border-box;font-size:12px}.completed-name-editor .task-actions{justify-content:flex-start;margin-top:10px}.naming-history p{font-size:10px;overflow-wrap:anywhere}
-.completed-output-choice{display:grid;gap:4px;max-width:270px;font-size:11px;color:#806a91}.completed-output-choice select{min-width:0;max-width:100%;font-size:12px}
-.download-series-library{margin:0 0 26px}.download-series-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px}.download-series-card{padding:20px;border:1px solid #e9dff0;border-radius:13px;background:linear-gradient(140deg,#fff,#f8f4fc)}.download-series-card>span{font-size:10px;color:#ab92be}.download-series-card h4{font-size:16px;line-height:1.6;color:#715583;margin:8px 0;overflow-wrap:anywhere}.download-series-card p{font-size:11px;color:#b09bbd;margin:0 0 15px}.download-series-card>a{display:inline-flex;text-decoration:none}.download-series-card details{font-size:11px;color:#9b81af;margin-top:14px}.download-series-card summary{cursor:pointer}.download-series-card details a{display:block;padding:8px 0;color:#85639b;text-decoration:none;border-bottom:1px solid #eee5f3;overflow-wrap:anywhere}
+.download-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 9px; margin: 0 0 20px; }
+.download-heading h2 { color: var(--text-strong); font-size: clamp(23px, 2vw, 29px); }
+.download-summary { gap: 10px; margin: 0 0 18px; }
+.download-summary .summary-card {
+  display: flex; align-items: center; justify-content: space-between; gap: 9px; padding: 14px 18px;
+  border: 1px solid var(--border); border-radius: 10px; box-shadow: none;
+}
+.summary-card > strong { font-size: 24px; font-variant-numeric: tabular-nums; }
+.summary-card span { color: inherit; font-size: 14px; font-weight: 550; }
+.summary-card[aria-pressed=true] { border-color: var(--accent); color: var(--accent-deep); background: var(--accent-soft); }
+@media (max-width: 700px) {
+  .download-heading .ghost-button { padding: 7px 10px; }
+  .download-heading { margin-bottom: 14px; }
+  .download-summary .summary-card strong { font-size: 20px; }
+  .download-summary .summary-card span { font-size: 13px; }
+}
+.task-phase-detail{margin:8px 0 0;line-height:1.7}.state-pill.status-warning{color:var(--red);background:var(--error-bg)}.task-download-details{font-size:13px;color:var(--text-muted);margin-top:9px}.task-download-details summary{cursor:pointer}.task-download-details code{display:block;overflow-wrap:anywhere;margin-top:7px;font-size:12px}.task-actions>a{text-decoration:none;display:inline-flex;align-items:center}.completed-name-editor{padding:14px;margin-top:12px;border:1px solid var(--border);border-radius:9px;background:var(--surface)}.completed-name-editor label{display:grid;gap:7px;font-size:13px;color:var(--text-muted)}.completed-name-editor input,.completed-name-editor select{width:100%;box-sizing:border-box;font-size:12px}.completed-name-editor .task-actions{justify-content:flex-start;margin-top:10px}.naming-history p{font-size:12px;overflow-wrap:anywhere}
+.completed-output-choice{display:grid;gap:4px;max-width:270px;font-size:13px;color:var(--text-muted)}.completed-output-choice select{min-width:0;max-width:100%;font-size:12px}
+.download-series-library{margin:0 0 26px}.download-series-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px}.download-series-card{padding:20px;border:1px solid var(--border);border-radius:13px;background:linear-gradient(140deg,var(--surface),var(--surface-2))}.download-series-card>span{font-size:12px;color:var(--text-muted)}.download-series-card h4{font-size:16px;line-height:1.6;color:var(--text-strong);margin:8px 0;overflow-wrap:anywhere}.download-series-card p{font-size:13px;color:var(--text-muted);margin:0 0 15px}.download-series-card>a{display:inline-flex;text-decoration:none}.download-series-card details{font-size:13px;color:var(--text-muted);margin-top:14px}.download-series-card summary{cursor:pointer}.download-series-card details a{display:block;padding:8px 0;color:var(--accent-deep);text-decoration:none;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
 </style>

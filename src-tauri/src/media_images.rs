@@ -218,7 +218,20 @@ pub fn respond_image_protocol(
                 .header("Content-Type", "text/plain")
                 .body(b"Image unavailable".to_vec()),
         };
-        if let Ok(response) = response {
+        if let Ok(mut response) = response {
+            // An ordinary <img> may already have cached this URL before a
+            // detail view asks for an anonymous, canvas-readable version.
+            use tauri::http::{header, HeaderValue};
+            response
+                .headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Origin"));
+            if let Some(origin) = request.headers().get(header::ORIGIN) {
+                if network::is_app_origin(origin) {
+                    response
+                        .headers_mut()
+                        .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+                }
+            }
             responder.respond(response);
         }
     });

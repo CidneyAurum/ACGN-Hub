@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { loadMediaImage, normalizeImageUrl } from "@/infrastructure/media/image-loader";
-const props = withDefaults(defineProps<{ src?: string; alt?: string; loading?: "eager" | "lazy" }>(), { alt: "作品封面", loading: "lazy" });
+const props = withDefaults(defineProps<{ src?: string; alt?: string; loading?: "eager" | "lazy"; sample?: boolean; decorative?: boolean }>(), { alt: "作品封面", loading: "lazy" });
+const emit = defineEmits<{ ready: [image: HTMLImageElement] }>();
+const anonymous = ref(false);
 const imageUrl = ref("");
 const state = ref<"loading" | "loaded" | "error" | "empty">("loading");
 const container = ref<HTMLElement>();
@@ -24,6 +26,7 @@ async function prepare(refresh = false): Promise<void> {
   const current = ++generation;
   attempt.value = current;
   imageUrl.value = ""; direct = false;
+  anonymous.value = !!props.sample;
   const raw = props.src;
   if (!raw) { state.value = "empty"; return; }
   state.value = "loading";
@@ -36,6 +39,8 @@ function currentImage(event: Event): boolean {
 }
 function fail(event: Event): void {
   if (!currentImage(event)) return;
+  // Some remote hosts allow displaying covers but do not permit canvas sampling.
+  if (anonymous.value) { anonymous.value = false; return; }
   if (!direct && props.src) {
     direct = true;
     const fallback = normalizeImageUrl(props.src);
@@ -44,7 +49,12 @@ function fail(event: Event): void {
   state.value = "error";
   if (timeout) clearTimeout(timeout);
 }
-function loaded(event: Event): void { if (currentImage(event)) { state.value = "loaded"; if (timeout) clearTimeout(timeout); } }
+function loaded(event: Event): void {
+  if (!currentImage(event) || !image.value) return;
+  state.value = "loaded";
+  if (timeout) clearTimeout(timeout);
+  emit("ready", image.value);
+}
 function schedule(): void {
   if (!props.src || disposed) return;
   if (props.loading === "eager") { void prepare(); return; }
@@ -70,9 +80,9 @@ onBeforeUnmount(() => { disposed = true; generation += 1; stopWaiting(); });
 </script>
 <template>
   <span ref="container" class="media-poster" :class="'poster-' + state">
-    <img v-if="imageUrl" :key="attempt + ':' + imageUrl" ref="image" :data-poster-attempt="attempt" :src="imageUrl" :alt="alt" :loading="loading" referrerpolicy="no-referrer" @load="loaded" @error="fail" />
-    <span v-if="state === 'loading'" class="poster-shimmer" aria-label="封面加载中"></span>
-    <span v-else-if="state === 'error' || state === 'empty'" class="poster-fallback"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="5" y="3" width="22" height="26" rx="4" /><path d="m10 22 5-6 4 4 3-3M21 10h.01" /></svg><span>{{ state === 'empty' ? '暂无封面' : '封面暂不可用' }}</span><button v-if="state === 'error'" type="button" @click.stop.prevent="prepare(true)">重新加载</button></span>
+    <img v-if="imageUrl" :key="attempt + ':' + anonymous + ':' + imageUrl" :crossorigin="anonymous ? 'anonymous' : undefined" ref="image" :data-poster-attempt="attempt" :src="imageUrl" :alt="alt" :loading="loading" referrerpolicy="no-referrer" @load="loaded" @error="fail" />
+    <span v-if="!decorative && state === 'loading'" class="poster-shimmer" aria-label="封面加载中"></span>
+    <span v-else-if="!decorative && (state === 'error' || state === 'empty')" class="poster-fallback"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="5" y="3" width="22" height="26" rx="4" /><path d="m10 22 5-6 4 4 3-3M21 10h.01" /></svg><span>{{ state === 'empty' ? '暂无封面' : '封面暂不可用' }}</span><button v-if="state === 'error'" type="button" @click.stop.prevent="prepare(true)">重新加载</button></span>
   </span>
 </template>
 <style scoped>

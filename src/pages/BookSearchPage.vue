@@ -199,11 +199,11 @@ async function searchBook(book: SearchableBook, term: string, selectedScope: Sco
 .search-form label { display:grid; gap:5px; font-size:.88rem; }
 .search-term { flex:1 1 240px; }
 .search-form input,.search-form select { height:2.45rem; border:1px solid var(--border,#e3d8ec); border-radius:7px; background:var(--surface,#fff); padding:0 .7rem; color:inherit; font:inherit; }
-.search-status { color:var(--muted,#72637b); }
+.search-status { color:var(--text-muted); }
 .search-results { display:grid; gap:8px; list-style:none; padding:0; margin:0; }
 .search-results li,.search-detached { padding:12px 15px; }
 .search-results p,.search-detached p { white-space:pre-wrap; overflow-wrap:anywhere; }
-.hit-kind { display:inline-block; margin-right:8px; font-size:.75rem; color:var(--muted,#72637b); }
+.hit-kind { display:inline-block; margin-right:8px; font-size:.75rem; color:var(--text-muted); }
 .search-detached ul { padding-inline-start:1.25em; }
 .search-detached li + li { margin-top:.75rem; }
 </style>

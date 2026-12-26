@@ -13,7 +13,7 @@ export function useComicDetails() {
   const library = useMediaLibraryStore(), session = useSearchSessionStore();
   let disposed = false;
   onBeforeUnmount(() => { disposed = true; });
-  return async (book: ComicBook, current: () => boolean, keyword?: string) => {
+  return async (book: ComicBook, current: () => boolean, keyword?: string, coverUrl?: string) => {
     const { work, chapters } = book;
     const config = comicConfig(sources.enabledConfigs, work);
     const provider = chapters[0].sourceId;
@@ -23,8 +23,10 @@ export function useComicDetails() {
       if (disposed || !current()) return;
       const latest = comicConfig(configs, work);
       if (latest.connectionRevision !== config.connectionRevision) throw new Error("漫画来源已变更，请重新选择。");
+      const id = exactSourceMediaId(config, work.itemId, identity);
+      const cover = coverUrl || library.items.find((item) => item.id === id)?.coverUrl;
       return library.saveSourceSelection({
-        id: exactSourceMediaId(config, work.itemId, identity), type: "manga", title: work.title, aliases: [work.title], externalIds: [],
+        id, ...(cover ? { coverUrl: cover } : {}), type: "manga", title: work.title, aliases: [work.title], externalIds: [],
         metadata: { sourceConfigId: config.id, sourceItemId: work.itemId, sourceEndpointRevision: work.revision, sourceDisplayName: identity,
           sourceProviderId: provider, sourceType: config.type, sourceTitle: work.title, sourceQuery: keyword || work.title },
       });

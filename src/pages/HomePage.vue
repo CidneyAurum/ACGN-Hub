@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
+import DiscoverSpotlight from "@/components/DiscoverSpotlight.vue";
 import MediaCard from "@/components/MediaCard.vue";
 import { useMediaTitlesStore } from "@/stores/media-titles";
 import MediaPoster from "@/components/MediaPoster.vue";
@@ -57,25 +58,29 @@ let clockTimer: ReturnType<typeof setInterval> | undefined;
 let lastSeasonRequestAt = 0;
 let lastCalendarRequestAt = 0;
 let disposed = false;
-const picked = ref(0);
 type DiscoveryMode = "anime" | "manga" | "novel" | "visual_novel";
 const mode = computed<DiscoveryMode>(() => route.query.type === "manga" || route.query.type === "novel" || route.query.type === "visual_novel" ? route.query.type : "anime");
 const bookSort = computed(() => route.query.bookSort === "score" || route.query.bookSort === "recent" ? route.query.bookSort : "heat");
 const galSort = computed(() => route.query.galSort === "recent" ? "recent" : "rating");
 const weekdays = ["一", "二", "三", "四", "五", "六", "日"];
 const allMedia = computed(() => [...new Map([...(calendar.value?.days.flatMap((value) => value.items) ?? []), ...seasonItems.value].map((item) => [item.id, item])).values()]);
-const spotlight = computed(() => seasonItems.value.slice(0, 5));
 const mediaTitles = useMediaTitlesStore();
-const featured = computed(() => spotlight.value[picked.value % Math.max(1, spotlight.value.length)]);
+
 const dailyMedia = computed(() => calendar.value?.days.find((value) => value.id === day.value)?.items ?? []);
-const animeContent = ref<HTMLElement>();
+// Calendar data can still be available when the season endpoint is slow.
+// Never substitute a live lineup for a deliberately selected past quarter.
+const livePicks = computed(() => followCurrentSeason.value
+  ? (calendar.value?.days.find((value) => value.id === today.value)?.items ?? [])
+    .filter((item) => item.coverUrl).sort((a, b) => (getMediaRating(b) ?? 0) - (getMediaRating(a) ?? 0))
+  : []);
+const showingLive = computed(() => !seasonItems.value.length && !!livePicks.value.length && !seasonLoading.value);
+const schedule = ref<HTMLElement>();
 const following = computed(() => library.items.flatMap((media) => {
   if (media.type !== "anime") return [];
   const progress = readTracking(media);
   return progress.status === "watching" ? [{ media, progress, hasEpisodeDirectory: Boolean(animeSubjectId(media)) }] : [];
-}).slice(0, 4));
+}).sort((a, b) => (b.progress.updatedAt ?? "").localeCompare(a.progress.updatedAt ?? "")).slice(0, 3));
 const savedByType = computed(() => library.items.filter((item) => item.type === mode.value));
-const typeNames = { anime: "动画", manga: "漫画", novel: "轻小说", visual_novel: "Galgame" };
 onMounted(() => {
   void library.initialize().catch((cause: unknown) => { saveError.value = cause instanceof Error ? cause.message : "书架暂时未能加载，请稍后重试。"; });
   if (mode.value === "anime") { void load(); void loadSeason(); }
@@ -119,10 +124,6 @@ function syncClock(): void {
   } else if (mode.value === "anime" && !seasonLoading.value && Date.now() - lastSeasonRequestAt >= 30 * 60_000) void loadSeason(true);
   if (mode.value === "anime" && !loading.value && Date.now() - lastCalendarRequestAt >= 30 * 60_000) void load(true);
 }
-function chooseMode(next: DiscoveryMode): void {
-  if (next === mode.value) return;
-  void router.push({ query: { ...route.query, type: next === "anime" ? undefined : next } }).catch(() => undefined);
-}
 function chooseBookSort(sort: "heat" | "score" | "recent"): void {
   void router.push({ query: { ...route.query, bookSort: sort === "heat" ? undefined : sort } }).catch(() => undefined);
 }
@@ -147,7 +148,7 @@ async function loadSeason(refresh = false, append = false): Promise<void> {
   const season = { ...selectedSeason.value };
   const page = append ? (seasonResult.value?.page ?? 0) + 1 : 1;
   if (!append && (!seasonResult.value || seasonKey(seasonResult.value.season) !== seasonKey(season))) {
-    seasonItems.value = []; seasonResult.value = undefined; picked.value = 0;
+    seasonItems.value = []; seasonResult.value = undefined;
   }
   seasonLoading.value = true; seasonError.value = ""; lastSeasonRequestAt = Date.now();
   try {
@@ -185,128 +186,42 @@ function score(media: Media): string | undefined {
   const rating = getMediaRating(media);
   return rating !== undefined && rating > 0 ? rating.toFixed(1) : undefined;
 }
-function summary(media: Media): string { return media.description?.replace(/\s+/g, " ").trim() ?? ""; }
 function mediaLocation(media: Media): string { return "/media/" + encodeURIComponent(media.id); }
 function watchLocation(media: Media): string { return "/watch/" + encodeURIComponent(media.id); }
-function goToAnimeSection(id: string): void {
-  const heading = animeContent.value?.querySelector<HTMLElement>(id);
-  heading?.focus({ preventScroll: true });
-  heading?.scrollIntoView({ block: "start" });
+function showSchedule(): void {
+  schedule.value?.focus({ preventScroll: true });
+  schedule.value?.scrollIntoView({ block: "start" });
 }
 function remember(media: Media): void { session.remember([{ media, score: 100, reason: "exact" }]); }
 </script>
 
 <template>
   <div class="discovery-page" :class="{ 'anime-discovery': mode === 'anime' }">
-    <header class="discover-heading">
-      <div>
-        <p v-if="mode !== 'anime'">DISCOVER YOUR NEXT STORY</p>
-        <h1>发现好故事<span v-if="mode !== 'anime'">✧</span></h1>
-      </div>
-      <nav class="discover-kind-switch" aria-label="发现作品分类">
-        <button v-for="(label, key) in typeNames" :key="key" type="button" :class="{ active: mode === key }"
-          :aria-pressed="mode === key" @click="chooseMode(key)">{{ label }}</button>
-      </nav>
-    </header>
+    <h1 class="visually-hidden">发现好故事</h1>
     <p v-if="saveError" class="error-message" role="alert">{{ saveError }}</p>
-    <ContinueReading v-if="mode !== 'anime'" />
-
-    <div v-if="mode === 'anime'" ref="animeContent" class="anime-workspace">
-      <nav class="anime-section-nav" aria-label="动画首页分区">
-        <button type="button" @click="goToAnimeSection('#anime-spotlight-title')">推荐</button>
-        <button type="button" @click="goToAnimeSection('#anime-schedule-title')">放送表</button>
-        <button v-if="following.length" type="button" @click="goToAnimeSection('#anime-following-title')">继续追番</button>
-        <button type="button" @click="goToAnimeSection('#anime-season-title')">季度索引</button>
-      </nav>
-
-      <div class="anime-dashboard-grid">
-        <section v-if="featured" class="anime-spotlight" aria-label="热门番剧">
-          <div v-if="featured.coverUrl" class="spotlight-backdrop" aria-hidden="true">
-            <MediaPoster :src="featured.coverUrl" alt="" loading="eager" />
-          </div>
-          <div class="spotlight-layout">
-            <div class="spotlight-copy">
-              <p class="spotlight-topic">{{ seasonLabel }} · 推荐番剧</p>
-              <h2 id="anime-spotlight-title" tabindex="-1">{{ mediaTitles.displayTitle(featured) }}</h2>
-              <p v-if="featured.originalTitle && featured.originalTitle !== mediaTitles.displayTitle(featured)" class="spotlight-original">
-                {{ featured.originalTitle }}
-              </p>
-              <p v-if="featured.releaseYear || score(featured)" class="spotlight-meta">
-                <strong v-if="score(featured)">★ {{ score(featured) }}</strong>
-                <span v-if="featured.releaseYear">{{ featured.releaseYear }}</span>
-              </p>
-              <p v-if="summary(featured)" class="spotlight-description">{{ summary(featured) }}</p>
-            </div>
-            <RouterLink class="spotlight-poster" :to="mediaLocation(featured)" :aria-label="'查看' + mediaTitles.displayTitle(featured)"
-              @click="remember(featured)">
-              <MediaPoster :src="featured.coverUrl" :alt="mediaTitles.displayTitle(featured) + '封面'" loading="eager" />
-            </RouterLink>
-            <div class="spotlight-actions">
-              <RouterLink v-if="animeSubjectId(featured)" class="anime-action anime-action-primary" :to="watchLocation(featured)" @click="remember(featured)">
-                <span class="anime-play-icon" aria-hidden="true"></span> 在线观看
-              </RouterLink>
-              <RouterLink class="anime-action" :to="mediaLocation(featured)" @click="remember(featured)">作品详情</RouterLink>
-              <button type="button" class="anime-action spotlight-wish" :disabled="saving.has(featured.id)" :aria-pressed="library.isSaved(featured.id)"
-                @click="toggleSaved(featured)">{{ saving.has(featured.id) ? '保存中…' : library.isSaved(featured.id) ? '已想看' : '加入想看' }}</button>
-            </div>
-          </div>
-          <div v-if="spotlight.length > 1" class="spotlight-select" aria-label="切换推荐番剧">
-            <button v-for="(item, index) in spotlight" :key="item.id" type="button"
-              :aria-label="'切换到' + mediaTitles.displayTitle(item)" :aria-pressed="picked === index" @click="picked = index">
-              <span aria-hidden="true"></span>
-            </button>
-          </div>
-        </section>
-        <section v-else-if="seasonLoading" class="anime-spotlight anime-feed-state" role="status">
-          <p id="anime-spotlight-title" tabindex="-1">正在载入季度新番…</p>
-        </section>
-        <section v-else class="anime-spotlight anime-feed-state" aria-labelledby="anime-spotlight-title">
-          <AppIcon name="warning" :size="24" />
-          <h2 id="anime-spotlight-title" tabindex="-1">{{ seasonError ? '季度新番暂时未能加载' : '这个季度暂时没有收录作品' }}</h2>
-          <p v-if="seasonError">{{ seasonError }}</p>
-          <div class="spotlight-actions">
-            <button type="button" class="anime-action" @click="loadSeason(true)">重新加载</button>
-            <RouterLink class="anime-action" to="/search">搜索作品</RouterLink>
-          </div>
-        </section>
-
-        <section class="anime-schedule" id="schedule" aria-labelledby="anime-schedule-title">
-          <header class="anime-section-heading">
-            <h2 id="anime-schedule-title" tabindex="-1">每周放送</h2>
-            <button type="button" class="anime-text-action" :disabled="loading" @click="load(true)">
-              <AppIcon name="refresh" :size="16" /> {{ loading ? '刷新中' : '刷新' }}
-            </button>
-          </header>
-          <div class="schedule-days" aria-label="选择放送日">
-            <button v-for="(label, index) in weekdays" :key="label" type="button" :aria-pressed="day === index + 1"
-              :aria-current="today === index + 1 ? 'date' : undefined" @click="day = index + 1">周{{ label }}</button>
-          </div>
-          <p class="anime-schedule-caption">{{ today === day ? '今日放送' : '周' + weekdays[day - 1] + '放送' }}<template v-if="calendar && !error"> · {{ dailyMedia.length }} 部</template></p>
-          <p v-if="calendar?.cached" class="discovery-cache-note" role="status">正在显示 {{ new Date(calendar.updatedAt).toLocaleDateString() }} 缓存的放送表。</p>
-          <div v-if="loading && !calendar" class="anime-schedule-list" aria-label="正在加载放送列表">
-            <div v-for="number in 3" :key="number" class="anime-schedule-skeleton"></div>
-          </div>
-          <ul v-else-if="dailyMedia.length" class="anime-schedule-list">
-            <li v-for="media in dailyMedia.slice(0, 12)" :key="media.id">
-              <RouterLink class="anime-airing" :to="mediaLocation(media)" @click="remember(media)">
-                <MediaPoster :src="media.coverUrl" alt="" />
-                <span class="anime-airing-copy">
-                  <strong>{{ mediaTitles.displayTitle(media) }}</strong>
-                  <small v-if="score(media)">★ {{ score(media) }}</small>
-                  <small v-else-if="media.releaseYear">{{ media.releaseYear }}</small>
-                </span>
-                <AppIcon name="arrow" :size="15" />
-              </RouterLink>
-            </li>
-          </ul>
-          <p v-else class="anime-schedule-empty">{{ error || '这一天暂无放送计划。' }}</p>
-        </section>
-      </div>
+    <div v-if="mode === 'anime'" class="anime-workspace">
+      <DiscoverSpotlight v-if="seasonItems.length || livePicks.length"
+        :items="seasonItems.length ? seasonItems : livePicks" :saving="saving" :is-saved="library.isSaved"
+        :label="seasonItems.length ? '热门番剧' : '今日放送推荐'"
+        :topic="seasonItems.length ? (followCurrentSeason ? '本季推荐' : seasonLabel) : '今日放送'"
+        @toggle-save="toggleSaved" />
+      <section v-else-if="seasonLoading" class="anime-feed-state" role="status">
+        <p id="anime-spotlight-title" tabindex="-1">正在载入季度新番…</p>
+      </section>
+      <section v-else class="anime-feed-state" aria-labelledby="anime-spotlight-title">
+        <AppIcon name="warning" :size="24" />
+        <h2 id="anime-spotlight-title" tabindex="-1">{{ seasonError ? '季度新番暂时未能加载' : '这个季度暂时没有收录作品' }}</h2>
+        <p v-if="seasonError">{{ seasonError }}</p>
+        <div class="spotlight-actions">
+          <button type="button" class="anime-action" @click="loadSeason(true)">重新加载</button>
+          <RouterLink class="anime-action" to="/search">搜索作品</RouterLink>
+        </div>
+      </section>
 
       <section v-if="following.length" class="continue-section" aria-labelledby="anime-following-title">
         <header class="anime-section-heading">
-          <h2 id="anime-following-title" tabindex="-1">继续追番</h2>
-          <RouterLink class="anime-text-action" to="/library?status=watching">全部在看 <AppIcon name="arrow" :size="15" /></RouterLink>
+          <h2 id="anime-following-title" tabindex="-1">继续观看</h2>
+          <RouterLink class="anime-text-action" to="/library?status=watching">查看全部 <AppIcon name="right" :size="15" /></RouterLink>
         </header>
         <div class="continue-row">
           <article v-for="{ media, progress, hasEpisodeDirectory } in following" :key="media.id" class="continue-card">
@@ -314,17 +229,16 @@ function remember(media: Media): void { session.remember([{ media, score: 100, r
               :aria-label="(hasEpisodeDirectory ? '继续看 ' : '查看 ') + mediaTitles.displayTitle(media)" @click="remember(media)">
               <MediaPoster :src="media.coverUrl" alt="" />
               <span class="continue-preview-caption">
-                <strong>{{ mediaTitles.displayTitle(media) }}</strong>
-                <span v-if="hasEpisodeDirectory" class="continue-play"><span class="anime-play-icon" aria-hidden="true"></span></span>
+                <span v-if="hasEpisodeDirectory" class="continue-play"><AppIcon name="play" :size="16" /></span>
+                <span>已看 {{ progress.episode }}<template v-if="progress.total"> / {{ progress.total }}</template> 集</span>
               </span>
+              <progress v-if="progress.total" :value="progress.episode" :max="progress.total" :aria-label="mediaTitles.displayTitle(media) + '观看进度'"></progress>
             </RouterLink>
-            <progress v-if="progress.total" :value="progress.episode" :max="progress.total" :aria-label="mediaTitles.displayTitle(media) + '观看进度'"></progress>
             <div class="continue-card-detail">
-              <p>已看 {{ progress.episode }}<template v-if="progress.total"> / {{ progress.total }}</template> 集</p>
-              <RouterLink class="anime-text-action" :to="{ path: mediaLocation(media), hash: hasEpisodeDirectory ? '#subject-episodes' : '' }">
-                {{ hasEpisodeDirectory ? '查看剧集' : '作品详情' }}
-              </RouterLink>
-              <button type="button" class="continue-step" :aria-label="mediaTitles.displayTitle(media) + '进度加一集'" @click="nextEpisode(media)">＋1 集</button>
+              <RouterLink :to="{ path: mediaLocation(media), hash: hasEpisodeDirectory ? '#subject-episodes' : '' }"
+                :title="mediaTitles.displayTitle(media)" @click="remember(media)">{{ mediaTitles.displayTitle(media) }}</RouterLink>
+              <button type="button" class="continue-step" :aria-label="mediaTitles.displayTitle(media) + '进度加一集'"
+                title="进度加一集" @click="nextEpisode(media)"><AppIcon name="plus" :size="15" />1</button>
             </div>
           </article>
         </div>
@@ -334,57 +248,70 @@ function remember(media: Media): void { session.remember([{ media, score: 100, r
 
       <section class="season-catalog" aria-label="季度新番">
         <header class="anime-section-heading season-heading">
-          <div>
-            <h2 id="anime-season-title" tabindex="-1">季度新番</h2>
-            <p>{{ seasonLabel }}<template v-if="seasonResult"> · {{ seasonItems.length }} / {{ seasonResult.total }} 部</template></p>
-          </div>
+          <h2 id="anime-season-title">{{ showingLive ? '今日放送' : followCurrentSeason ? '本季新番' : '季度新番' }}</h2>
           <div class="season-controls" aria-label="季度新番设置">
+            <button class="anime-text-action" type="button" @click="showSchedule"><AppIcon name="calendar" :size="16" />放送表</button>
             <select aria-label="番剧季度" :value="seasonKey(selectedSeason)" @change="chooseSeason">
               <option v-for="season in seasonOptions" :key="seasonKey(season)" :value="seasonKey(season)">{{ getAnimeSeasonLabel(season) }}</option>
             </select>
             <button v-if="!followCurrentSeason" class="anime-action" type="button" @click="returnToCurrentSeason">回到本季</button>
-            <button class="anime-action" type="button" :disabled="seasonLoading" @click="loadSeason(true)">{{ seasonLoading ? '更新中…' : '刷新季度' }}</button>
+            <button class="anime-text-action" type="button" :disabled="seasonLoading" title="刷新季度" aria-label="刷新季度" @click="loadSeason(true)"><AppIcon name="refresh" :size="17" /></button>
           </div>
         </header>
-        <p v-if="seasonResult?.cached" class="discovery-cache-note" role="status"><template v-if="seasonResult.stale">网络暂不可用，正在显示 {{ seasonLabel }}的已保存目录。</template>更新于 {{ new Date(seasonResult.updatedAt).toLocaleString() }}。</p>
-        <p v-if="seasonError && featured" class="error-message" role="alert">{{ seasonError }}</p>
-        <div v-if="seasonLoading && !seasonItems.length" class="poster-wall" aria-label="正在加载新番列表">
+        <p v-if="seasonResult?.stale" class="discovery-cache-note" role="status">网络暂不可用，正在显示 {{ seasonLabel }}的已保存目录。更新于 {{ new Date(seasonResult.updatedAt).toLocaleString() }}。</p>
+        <p v-if="showingLive" class="discovery-cache-note" role="status">
+          {{ seasonError || '本季暂无收录' }}，暂时展示今日放送。
+          <button type="button" class="anime-text-action" @click="loadSeason(true)">重试</button>
+        </p>
+        <p v-else-if="seasonError && seasonItems.length" class="error-message" role="alert">{{ seasonError }}</p>
+        <div v-if="seasonLoading && !seasonItems.length" class="poster-wall poster-grid" aria-label="正在加载新番列表">
           <div v-for="number in 6" :key="number" class="poster-skeleton"></div>
         </div>
-        <div v-else-if="seasonItems.length" class="poster-wall">
-          <MediaCard v-for="media in seasonItems" :key="media.id" :media="media" :saved="library.isSaved(media.id)" @toggle-save="toggleSaved" />
+        <div v-else-if="seasonItems.length || showingLive" class="poster-wall poster-grid">
+          <MediaCard compact v-for="media in showingLive ? livePicks.slice(0, 12) : seasonItems" :key="media.id" :media="media" :saved="library.isSaved(media.id)" @toggle-save="toggleSaved" />
         </div>
         <div v-if="seasonResult?.hasMore" class="season-more">
           <button class="anime-action" type="button" :disabled="seasonLoading" @click="loadSeason(false, true)">{{ seasonLoading ? '正在加载…' : '加载更多新番' }}</button>
         </div>
       </section>
+
+      <section class="anime-schedule" id="schedule" aria-labelledby="anime-schedule-title">
+        <header class="anime-section-heading">
+          <h2 id="anime-schedule-title" ref="schedule" tabindex="-1">每周放送</h2>
+          <button type="button" class="anime-text-action" :disabled="loading" @click="load(true)">
+            <AppIcon name="refresh" :size="16" /> {{ loading ? '刷新中' : '刷新' }}
+          </button>
+        </header>
+        <div class="schedule-days" aria-label="选择放送日">
+          <button v-for="(label, index) in weekdays" :key="label" type="button" :aria-pressed="day === index + 1"
+            :aria-current="today === index + 1 ? 'date' : undefined" @click="day = index + 1">周{{ label }}</button>
+        </div>
+        <p class="anime-schedule-caption">{{ today === day ? '今日放送' : '周' + weekdays[day - 1] + '放送' }}<template v-if="calendar && !error"> · {{ dailyMedia.length }} 部</template></p>
+        <p v-if="calendar?.cached" class="discovery-cache-note" role="status">正在显示 {{ new Date(calendar.updatedAt).toLocaleDateString() }} 缓存的放送表。</p>
+        <div v-if="loading && !calendar" class="anime-schedule-list" aria-label="正在加载放送列表">
+          <div v-for="number in 3" :key="number" class="anime-schedule-skeleton"></div>
+        </div>
+        <ul v-else-if="dailyMedia.length" class="anime-schedule-list">
+          <li v-for="media in dailyMedia.slice(0, 12)" :key="media.id">
+            <RouterLink class="anime-airing" :to="mediaLocation(media)" @click="remember(media)">
+              <MediaPoster :src="media.coverUrl" alt="" />
+              <span class="anime-airing-copy">
+                <strong>{{ mediaTitles.displayTitle(media) }}</strong>
+                <small v-if="score(media)">★ {{ score(media) }}</small>
+                <small v-else-if="media.releaseYear">{{ media.releaseYear }}</small>
+              </span>
+              <AppIcon name="arrow" :size="15" />
+            </RouterLink>
+          </li>
+        </ul>
+        <p v-else class="anime-schedule-empty">{{ error || '这一天暂无放送计划。' }}</p>
+      </section>
     </div>
-    <BookDiscovery v-else-if="mode === 'manga' || mode === 'novel'" :type="mode" :sort="bookSort" :saved="savedByType" :saving="saving" :is-saved="library.isSaved" @toggle-save="toggleSaved" @change-sort="chooseBookSort" />
+    <BookDiscovery v-else-if="mode === 'manga' || mode === 'novel'" :type="mode" :sort="bookSort" :saved="savedByType" :saving="saving" :is-saved="library.isSaved" @toggle-save="toggleSaved" @change-sort="chooseBookSort">
+      <ContinueReading />
+    </BookDiscovery>
     <GalgameDiscovery v-else :sort="galSort" :saved="savedByType" :saving="saving" :is-saved="library.isSaved" @toggle-save="toggleSaved" @change-sort="chooseGalSort"><template #resources><GalgameResourceGuide /></template></GalgameDiscovery>
+    <ContinueReading v-if="mode === 'visual_novel'" />
   </div>
 </template>
-<style scoped>
-.discovery-page { max-width: 1280px; margin: 0 auto; }
-.discover-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 24px; gap: 15px; }
-.discover-heading p { font-size: 9px; letter-spacing: 1.8px; color: var(--text-muted); margin: 0 0 8px; font-weight: 600; }
-.discover-heading h1 { font-size: 27px; font-weight: 700; letter-spacing: -1px; color: var(--text-strong); margin: 0; }
-.discover-heading h1 > span { font-size: 24px; color: var(--accent-deep); margin-left: 10px; font-weight: 400; }
-.discover-kind-switch { display: flex; gap: 4px; border-radius: 10px; background: var(--surface-raised); padding: 4px; }
-.discover-kind-switch button {
-  border: 0; border-radius: 7px; background: transparent; color: var(--text-muted);
-  font-size: 13px; min-height: 38px; padding: 9px 16px; cursor: pointer;
-}
-.discover-kind-switch button.active { background: var(--surface); color: var(--accent-deep); box-shadow: 0 2px 5px #44315d0c; font-weight: 650; }
-.discover-kind-switch button:focus-visible { outline: 2px solid var(--accent-deep); outline-offset: 3px; }
-@media (max-width: 800px) {
-  .discover-heading h1 { font-size: 23px; }
-  .discover-kind-switch button { font-size: 12px; padding: 8px 11px; }
-}
-@media (max-width: 600px) {
-  .discover-heading { align-items: flex-start; flex-direction: column; gap: 14px; }
-  .discover-heading p { font-size: 8px; }
-  .discover-kind-switch { width: 100%; justify-content: space-around; }
-  .discover-kind-switch button { padding: 8px 10px; }
-}
-</style>
 <style scoped src="./anime-discovery.css"></style>

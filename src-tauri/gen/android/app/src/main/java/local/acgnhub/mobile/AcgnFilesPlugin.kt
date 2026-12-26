@@ -25,6 +25,12 @@ import java.util.Locale
 
 @Keep
 @InvokeArg
+class SystemBarThemeArgs {
+    var dark: Boolean = true
+}
+
+@Keep
+@InvokeArg
 class ShareFileArgs {
     lateinit var path: String
 }
@@ -149,6 +155,15 @@ class AcgnFilesPlugin(private val activity: Activity) : Plugin(activity) {
                 choosing.set(false)
             }
         }.start()
+    }
+
+    @Command
+    fun setSystemBarTheme(invoke: Invoke) {
+        val dark = invoke.parseArgs(SystemBarThemeArgs::class.java).dark
+        activity.runOnUiThread {
+            (activity as MainActivity).applySystemBarTheme(dark)
+            invoke.resolve()
+        }
     }
 
     @Command

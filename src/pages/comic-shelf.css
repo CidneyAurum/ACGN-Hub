@@ -8,7 +8,7 @@
   --wash:#fcefe9;
   --spine:#7655a6;
 }
-[data-theme=dark] .comic-hub { --tint:#1c3848; --wash:#292b47; --spine:var(--accent-deep) }
+[data-theme=dark] .comic-hub { --tint:#302646; --wash:#252437; --spine:var(--accent-deep) }
 h1,h2,h3,p { margin:0 }
 h1,h2,h3,b,strong { color:var(--text-strong) }
 h1 { font-size:clamp(25px,2.25vw,32px); line-height:1.35; letter-spacing:.01em }

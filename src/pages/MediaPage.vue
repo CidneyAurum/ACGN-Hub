@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ComicReader from "@/components/ComicReader.vue";
+import { useComicReader } from "@/stores/comic-reader";
 import { comicKey, comicWork } from "@/domain/comic-reader";
 import type { ComicBook } from "@/infrastructure/manga/comic-pages";
 import { computed, shallowRef, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
@@ -21,6 +22,10 @@ import { useConfirmedSourceWorksStore } from "@/stores/confirmed-source-works";
 import { displayNameCatalogueProviderId, sourceDisplayNameForMedia } from "@/domain/source-display-name";
 import { sourceEndpointRevision } from "@/domain/exact-source-work";
 import { bookDownloadOutput } from "@/domain/book-download-output";
+import { useWorkReading, workBookLink, readingPosition } from "@/application/work-reading";
+import { matchesBookResource, newBookFilters, chapterLabel } from "@/domain/book-directory";
+import WorkBooks from "@/components/WorkBooks.vue";
+import BookDirectoryFilters from "@/components/BookDirectoryFilters.vue";
 import { buildBookEditionGroups } from "@/domain/book-edition-matrix";
 import { resourceBookEdition } from "@/domain/book-reading-edition";
 import { collectRecentReading } from "@/domain/recent-reading";
@@ -52,6 +57,7 @@ import { sourceDescription } from "@/infrastructure/sources/source-availability"
 import { DEFAULT_RESOURCE_SOURCE_CONFIGS } from "@/infrastructure/sources/default-sources";
 import { discoverResources, getResourceWarnings, loadSourceItemResources, type SourceCandidate } from "@/application/resource-discovery";
 import { getSourceCapability, getSourcePriority, sourcePlatformUnavailableReason, sourceSupportsType } from "@/infrastructure/sources/source-catalog";
+import RelatedMedia from "@/components/RelatedMedia.vue";
 import SubjectHero from "@/components/SubjectHero.vue";
 import SubjectResourcePanel from "@/components/SubjectResourcePanel.vue";
 import AppIcon from "@/components/AppIcon.vue";
@@ -102,6 +108,8 @@ const providers = {
 const media = ref<Media>();
 const displayMedia = computed(() => media.value ? mediaTitles.apply(media.value) : undefined);
 const watchPath = computed(() => media.value?.type === "anime" && media.value.id === route.params.id ? "/watch/" + encodeURIComponent(media.value.id) : "");
+const coverColors = ref<Record<string, string>>({});
+const resumeNumber = ref<number>();
 const hasAnimeEpisodes = computed(() => !!media.value && media.value.id === route.params.id && !!animeSubjectId(media.value));
 const animeVideos = computed(() => {
   const work = media.value;
@@ -220,7 +228,7 @@ const onlineComic = shallowRef<{ book: ComicBook; chapter: ResourceItem }>();
 watch(() => route.params.id, () => { onlineComic.value = undefined; });
 function readComic(chapter: ResourceItem) {
   const config = resourceSourceConfigs.get(chapter.id) ?? findSourceConfig(chapter.sourceId);
-  if (!config || !currentSource(config, resourceSourceVersions.get(chapter.id)) || !resources.value.includes(chapter)) {
+  if (!config || !currentSource(config, resourceSourceVersions.get(chapter.id)) || !activeVersionResources.value.includes(chapter)) {
     resourceError.value = "漫画来源已停用或更改，请刷新目录。";
     return;
   }
@@ -248,8 +256,10 @@ const sourceSearchKeyword = ref("");
 watch(() => displayMedia.value?.title, (title, previous) => {
   if (title && sourceSearchKeyword.value === previous) sourceSearchKeyword.value = title;
 });
+const bookFilters = ref(newBookFilters());
 const resourceProtocol = ref<"all" | ResourceItem["protocol"]>("all");
 const resourceSourceFilter = ref("");
+watch(resourceSourceFilter, () => { bookFilters.value = newBookFilters(); });
 const resourceWorkFilter = ref("all");
 const selectedResourceIds = ref<string[]>([]);
 const bookRetryIds = ref<string[]>([]);
@@ -396,18 +406,25 @@ watch(bindingIds, (next, previous) => {
   const changed = new Set([...new Set([...next.keys(), ...previous.keys()])].filter((id) => next.get(id) !== previous.get(id)));
   invalidateResourceSources(changed, "来源绑定已更改，请重新搜索。");
 }, { flush: "sync" });
-const visibleResources = computed(() => {
+const bookKind = computed(() => media.value?.type === "novel" || media.value?.type === "manga" ? media.value.type : undefined);
+const scopedResources = computed(() => {
   const isGalgame = media.value?.type === "visual_novel";
   return resources.value.filter((resource) => {
     if (!resourceIncluded(resource)) return false;
     if (resourceSourceFilter.value && resourceSourceFilter.value !== "all" && resource.sourceId !== resourceSourceFilter.value && resource.sourceId !== "manual") return false;
     if (resourceProtocol.value !== "all" && resource.protocol !== resourceProtocol.value) return false;
     if (isGalgame && !matchesGalgameResource(resource, galgameFilters.value)) return false;
-    return resourceMatchesKeywords(resource, resourceQuery.value);
+    return true;
   }).sort((left, right) => {
     const focusedFirst = Number(right.id === focusedResourceId.value) - Number(left.id === focusedResourceId.value);
     return focusedFirst || (isGalgame ? compareGalgameResources(left, right) : resourceLanguageScore(right) - resourceLanguageScore(left));
   });
+});
+const visibleResources = computed(() => {
+  const kind = bookKind.value;
+  if (!kind || updateScope.value) return scopedResources.value.filter((item) => resourceMatchesKeywords(item, resourceQuery.value));
+  const filtered = scopedResources.value.filter((item) => matchesBookResource(item, kind, bookFilters.value, resourceQuery.value));
+  return bookFilters.value.reverse ? filtered.reverse() : filtered;
 });
 const playableResources = computed(() => {
   const found = new Map<string, NonNullable<ReturnType<typeof animeOnlineCandidateFromResource>>>();
@@ -419,7 +436,6 @@ const playableResources = computed(() => {
   }
   return found;
 });
-const bookKind = computed(() => media.value?.type === "novel" || media.value?.type === "manga" ? media.value.type : undefined);
 const bookEditions = computed(() => !media.value || !bookKind.value ? [] : buildBookEditionGroups({
   mediaId: media.value.id, kind: bookKind.value,
   resources: resources.value.filter(resourceIncluded).map((resource) => ({ resource, sourceName: sourceNamesView.value[resource.id] ?? resource.sourceId,
@@ -427,6 +443,7 @@ const bookEditions = computed(() => !media.value || !bookKind.value ? [] : build
   localTasks: localDownloadStore.tasks, engineTasks: downloadStore.tasks,
   ownedLocalOutput: localDownloadStore.ownedOutputPath, configuredRoots: bookConfiguredRoots(),
 }));
+const { offline, current: currentBook } = useWorkReading(bookEditions, bookReadingHistory);
 const availableReviewCandidates = computed(() => {
   const ignored = new Set(media.value ? mediaTitles.ignoredSourceCandidates(media.value).map(({ key }) => key) : []);
   return reviewCandidates.value.filter(({ key }) => !ignored.has(key));
@@ -438,7 +455,10 @@ function bookConfiguredRoots(): string[] {
 }
 
 function bookReadingHistory() {
-  return collectRecentReading({ storage: localStorage, localTasks: localDownloadStore.tasks, engineTasks: downloadStore.tasks,
+  const id = media.value?.id;
+  return collectRecentReading({ storage: localStorage,
+    localTasks: localDownloadStore.tasks.filter((task) => task.reading?.mediaId === id),
+    engineTasks: downloadStore.tasks.filter((task) => task.mediaId === id),
     ownedLocalOutput: localDownloadStore.ownedOutputPath, configuredRoots: bookConfiguredRoots() });
 }
 
@@ -486,6 +506,35 @@ async function changeIgnoredCandidate(candidate: RejectedSourceCandidate, ignore
   } finally { if (isCurrent()) reviewingSource.value = false; }
 }
 const activeVersionResources = computed(() => visibleResources.value.filter((resource) => resourceWorkFilter.value === "all" || `${resource.sourceId}:${resource.sourceItemId}` === resourceWorkFilter.value));
+const comicReader = useComicReader();
+const comicChoice = computed(() => {
+  if (bookKind.value !== "manga" || updateScope.value || resourceLoading.value) return;
+  const byId = new Map(activeVersionResources.value.filter((entry) =>
+    entry.metadata.downloadMode === "manga_cbz" && resourceSourceConfigs.has(entry.id)
+  ).map((entry) => [entry.id, entry]));
+  for (const record of comicReader.state.history) {
+    const item = byId.get(record.resourceId);
+    const config = item && resourceSourceConfigs.get(item.id);
+    if (item && config && comicKey(record.work) === comicKey(comicWork(config, item.sourceItemId, record.work.title))) {
+      return { item, page: record.page };
+    }
+  }
+  // Leave ambiguous adaptations for the user to choose in the directory.
+  if (!exactSource.value && resourceWorkFilter.value === "all") {
+    const works = new Set([...byId.values()].map((item) => JSON.stringify([item.sourceId, item.sourceItemId])));
+    if (works.size !== 1) return;
+  }
+  const first = [...byId.values()].find((item) => !resourceWarnings.value[item.id]?.length);
+  if (first) return { item: first, page: undefined };
+});
+const bookPrimary = computed(() => {
+  if (!currentBook.value || updateScope.value) return;
+  const filtered = bookFilters.value;
+  if (resources.value.length && (resourceWorkFilter.value !== "all" || resourceQuery.value.trim() ||
+    filtered.language || filtered.category || filtered.illustrated || (!exactSource.value && resourceSourceFilter.value !== "all"))) return;
+  if (comicChoice.value?.page && !currentBook.value.progress) return;
+  return currentBook.value;
+});
 const allVisibleSelected = computed(() =>
   activeVersionResources.value.some((resource) => resource.metadata.downloadMode !== "external_link") && activeVersionResources.value.filter((resource) => resource.metadata.downloadMode !== "external_link").every((resource) => selectedResourceIds.value.includes(resource.id)),
 );
@@ -496,6 +545,8 @@ onUnmounted(() => { loadGeneration += 1; resourceSearchGeneration += 1; });
 async function load(): Promise<void> {
   const id = String(route.params.id ?? "");
   const generation = ++loadGeneration;
+  coverColors.value = {};
+  resumeNumber.value = undefined;
   exactSourceInvalidated.value = false;
   resourceSearchGeneration += 1;
   media.value = undefined;
@@ -514,6 +565,7 @@ async function load(): Promise<void> {
   manualResourceUrl.value = "";
   manualResourceTitle.value = "";
   resourceQuery.value = "";
+  bookFilters.value = newBookFilters();
   galgameFilters.value = emptyGalgameResourceFilters();
   resourceProtocol.value = "all";
   selectedResourceIds.value = [];
@@ -1427,34 +1479,53 @@ function isAbsoluteWindowsPath(value: string): boolean {
 </script>
 
 <template>
-  <div ref="detailPage" class="subject-detail-page" :class="{ 'anime-detail-page': watchPath }">
-    <nav class="subject-breadcrumb" aria-label="返回搜索"><RouterLink :to="searchReturnLocation">← {{ exactSource ? '返回资源搜索' : '返回作品搜索' }}</RouterLink></nav>
+  <div ref="detailPage" class="subject-detail-page" :data-kind="media?.type" :style="coverColors" :class="{ 'anime-detail-page': watchPath }">
+    <Teleport to="#subject-back">
+      <nav class="subject-breadcrumb" aria-label="返回搜索">
+        <button v-if="!exactSource && router.options.history.state.back" type="button" aria-label="返回上一页" title="返回上一页" @click="router.back()">
+          <AppIcon name="back" :size="22" />
+        </button>
+        <RouterLink v-else :to="searchReturnLocation" :aria-label="exactSource ? '← 返回资源搜索' : '← 返回作品搜索'"
+          :title="exactSource ? '返回资源搜索' : '返回作品搜索'"><AppIcon name="back" :size="22" /></RouterLink>
+      </nav>
+    </Teleport>
     <div v-if="loading && !media" class="subject-loading-shell" role="status"><div></div><section><i></i><i></i><i></i><p>正在打开作品资料…</p></section></div>
     <section v-if="error && !media" class="subject-load-failed" role="alert"><h1>这次没能打开作品</h1><p>{{ error }}</p><div><button type="button" @click="load">重新加载</button><RouterLink to="/resources">从来源查找作品 →</RouterLink></div></section>
     <template v-if="media && displayMedia">
-      <SubjectHero :media="displayMedia" :details="details" :saved="saved" :tracking="tracking" :busy="saving" @save="toggleSaved" @resources="openResources(true)" @status="setTrackingStatus" @advance="advanceTracking">
+      <SubjectHero :key="media.id" @colors="coverColors = $event" :media="displayMedia"
+        :has-reading="!!bookPrimary || !!comicChoice" :has-directory="!!resources.length" :details="details" :saved="saved" :tracking="tracking" :busy="saving" @save="toggleSaved" @resources="openResources(true)" @status="setTrackingStatus" @advance="advanceTracking">
         <template #watch>
-          <RouterLink v-if="media.type === 'manga'" class="subject-watch-link" to="/comics">漫画阅读记录</RouterLink>
+          <RouterLink v-if="bookPrimary" class="subject-watch-link" :to="workBookLink(bookPrimary.book, bookPrimary.progress)">
+            <AppIcon name="manga" :size="18" />{{ bookPrimary.progress ? '继续阅读' : '离线阅读' }}
+          </RouterLink>
+          <button v-else-if="comicChoice" type="button" class="subject-watch-link" @click="readComic(comicChoice.item)">
+            <AppIcon name="manga" :size="18" />{{ comicChoice.page ? '继续阅读' : '开始阅读' }}
+          </button>
           <RouterLink v-if="watchPath" class="subject-watch-link" :to="watchPath" @click="rememberBindingTarget">
-            <AppIcon name="play" :size="17" /> 在线观看
+            <AppIcon name="play" :size="17" />{{ resumeNumber ? '继续观看 第 ' + String(resumeNumber).padStart(2, '0') + ' 集' : '在线观看' }}
           </RouterLink>
         </template>
+        <template #reading>
+          <span v-if="bookPrimary">{{ bookPrimary.book.title }} · {{ bookPrimary.progress ? readingPosition(bookPrimary.progress) : bookPrimary.book.edition }}</span>
+          <span v-else-if="comicChoice">{{ chapterLabel(comicChoice.item) }}<template v-if="comicChoice.page"> · 第 {{ comicChoice.page }} 页</template> · {{ sourceNamesView[comicChoice.item.id] }}</span>
+        </template>
         <template #primary>
-          <RouterLink v-if="completedLocalTaskId && localDownloadStore.ownedOutputPath(completedLocalTaskId)" class="subject-offline-link"
+          <RouterLink v-if="completedLocalTaskId && completedLocalTaskId !== bookPrimary?.book.file.id && localDownloadStore.ownedOutputPath(completedLocalTaskId)" class="subject-offline-link"
             :to="'/viewer/local/' + encodeURIComponent(completedLocalTaskId)">{{ media.type === 'anime' ? '播放本地文件' : '立即阅读' }}</RouterLink>
         </template>
         <template #actions>
+          <nav class="subject-sections" aria-label="作品分区">
+            <button type="button" @click="focusDetailSection('#subject-overview-title')">简介</button>
+            <button v-if="hasAnimeEpisodes" type="button" @click="focusDetailSection('#subject-episodes-title')">剧集</button>
+            <button v-if="bookKind && !updateScope" type="button" @click="openEditionSection">卷章与版本</button>
+            <RouterLink v-if="media.type === 'manga'" to="/comics">漫画书架</RouterLink>
+          </nav>
           <div class="subject-extra-actions">
-            <button class="subject-title-button" type="button" :aria-expanded="editingTitle" :disabled="titleSaving" @click="editingTitle ? editingTitle = false : editTitle()">选择显示名称</button>
+            <button class="subject-title-button" type="button" title="选择显示名称" aria-label="选择显示名称" :aria-expanded="editingTitle" :disabled="titleSaving" @click="editingTitle ? editingTitle = false : editTitle()"><AppIcon name="note" :size="16" /><span>选择显示名称</span></button>
             <RouterLink v-if="workUpdatesLocation" class="subject-updates-link" :to="workUpdatesLocation">查看本作品追更</RouterLink>
           </div>
         </template>
       </SubjectHero>
-      <nav class="subject-sections" aria-label="作品分区">
-        <button type="button" @click="focusDetailSection('#subject-overview-title')">简介</button>
-        <button v-if="hasAnimeEpisodes" type="button" @click="focusDetailSection('#subject-episodes-title')">剧集</button>
-        <button v-if="bookKind && !updateScope" type="button" @click="openEditionSection">卷章与版本</button>
-      </nav>
       <form v-if="editingTitle" class="card display-title-form" aria-label="选择显示名称" :aria-busy="titleSaving" @submit.prevent="writeDisplayTitle(false)">
         <p v-if="titleBasis" class="title-evidence">当前依据：{{ titleBasisLabels[titleBasis.kind] }}<template v-if="titleBasis.sources.length">（{{ titleBasis.sources.join('、') }}）</template></p>
         <label for="preferred-work-title">偏好的名称</label>
@@ -1478,16 +1549,34 @@ function isAbsoluteWindowsPath(value: string): boolean {
       <p v-if="saveError || library.error || media.metadata.sourceSaveError" class="subject-inline-error" role="alert">{{ saveError || library.error || media.metadata.sourceSaveError }}；这不会影响当前作品的资料浏览。</p>
       <p v-if="metadataNotice" class="subject-inline-note">{{ metadataNotice }}</p>
       <AnimeEpisodePanel v-if="hasAnimeEpisodes" :key="media.id" :media="media" :total="details?.episodes" :local-videos="animeVideos"
-        :watch-path="watchPath" @watch="rememberBindingTarget" @resources="openResources(true)">
+        :watch-path="watchPath" @resume="resumeNumber = $event" @watch="rememberBindingTarget" @resources="openResources(true)">
         <template #back><button type="button" class="subject-return-top" aria-label="从剧集返回作品页首" @click="focusDetailSection('#subject-title')">返回作品页首</button></template>
       </AnimeEpisodePanel>
-      <div v-if="bookKind && !updateScope" id="subject-editions">
-        <BookEditionPanel :key="media.id" :groups="bookEditions" :kind="bookKind" :busy="resourceLoading || !!addingResourceId || batchAdding"
-          :readings="bookReadingHistory" :feedback="bookDownloadFeedback" @search="searchBookEditions" @download="downloadEditionVolume" />
-      </div>
-      <SubjectResourcePanel :media-id="media.id" :media-type="media.type" v-if="resourcePanelOpen || resources.length" v-model:source="resourceSourceFilter" v-model:work="resourceWorkFilter" v-model:keyword="sourceSearchKeyword" v-model:filter="resourceQuery" v-model:protocol="resourceProtocol" v-model:galgame-filters="galgameFilters" v-model:manual-url="manualResourceUrl" v-model:manual-title="manualResourceTitle" :options="resourceSourceOptions" :resources="visibleResources" :total-count="resources.length" :selected="selectedResourceIds" :book-retry-ids="bookRetryIds.length ? bookRetryIds : undefined" :loading="resourceLoading" :queried="resourceSearchRequested" :error="resourceError" :notice="resourceNotice" :adding="addingResourceId" :batch-adding="batchAdding" :source-names="sourceNamesView" :group-titles="resourceGroupTitles" :warnings="resourceWarnings" :manual-adding="manualAdding" :exact="!!exactSource" :update-scope="!!updateScope" :focused-resource-id="focusedResourceId"
+      <RelatedMedia v-if="watchPath && !exactSource" :media="media" />
+      <WorkBooks v-if="bookKind && !updateScope && currentBook" :books="offline" :kind="bookKind" :current="currentBook.book"
+        :progress="currentBook.progress" @editions="openEditionSection" />
+      <section v-if="bookKind && !exactSource && !updateScope && !resourcePanelOpen && !resources.length" class="book-start">
+        <div>
+          <h2>{{ bookKind === 'manga' ? '章节目录' : '卷册目录' }}</h2>
+          <p>{{ bookKind === 'manga' ? '选择来源后，可按话数和语言找章节。' : '从已启用的来源查找卷册，按格式和插图筛选。' }}</p>
+        </div>
+        <form @submit.prevent="openResources(true)">
+          <select v-if="resourceSourceOptions.some(({ config }) => config.enabled)" v-model="resourceSourceFilter"
+            :aria-label="bookKind === 'manga' ? '章节来源' : '卷册来源'">
+            <option value="all">所有已启用来源</option>
+            <option v-for="option in resourceSourceOptions.filter(({ config }) => config.enabled)" :key="option.config.id"
+              :value="option.providerId">{{ option.config.name }}</option>
+          </select>
+          <button type="submit" class="ghost-button">{{ resourceSourceOptions.some(({ config }) => config.enabled) ? '加载目录' : '选择来源' }} <AppIcon name="right" :size="15" /></button>
+        </form>
+      </section>
+      <SubjectResourcePanel :key="media.id" :media-id="media.id" :resume-resource-id="comicChoice?.page ? comicChoice.item.id : undefined" :media-type="media.type" v-if="resourcePanelOpen || resources.length" v-model:source="resourceSourceFilter" v-model:work="resourceWorkFilter" v-model:keyword="sourceSearchKeyword" v-model:filter="resourceQuery" v-model:protocol="resourceProtocol" v-model:galgame-filters="galgameFilters" v-model:manual-url="manualResourceUrl" v-model:manual-title="manualResourceTitle" :options="resourceSourceOptions" :directory-items="bookKind && !updateScope ? scopedResources : undefined" :resources="visibleResources" :total-count="resources.length" :selected="selectedResourceIds" :book-retry-ids="bookRetryIds.length ? bookRetryIds : undefined" :loading="resourceLoading" :queried="resourceSearchRequested" :error="resourceError" :notice="resourceNotice" :adding="addingResourceId" :batch-adding="batchAdding" :source-names="sourceNamesView" :group-titles="resourceGroupTitles" :warnings="resourceWarnings" :manual-adding="manualAdding" :exact="!!exactSource" :update-scope="!!updateScope" :focused-resource-id="focusedResourceId"
         @read="readComic" :playable-resource-ids="playableResources" :opening-online="openingOnline" @play="playResource"
         @search="requestResourceSearch" @enable="enableSourceAndSearch" @add="addResource" @batch="addSelectedResources" @confirm-book-download="addSelectedResources" @toggle="toggleResource" @toggle-all="toggleAllVisible" @manual="addManualResource">
+        <template #directory>
+          <BookDirectoryFilters v-if="bookKind && !updateScope && (scopedResources.length || bookFilters.category || bookFilters.language || bookFilters.illustrated || bookFilters.reverse)"
+            :kind="bookKind" :entries="scopedResources" :filters="bookFilters" @change="bookFilters = $event" />
+        </template>
         <template #update-scope><RouterLink :to="allResourcesLocation">查看全部资源</RouterLink></template>
         <template #back><button type="button" class="subject-return-top" @click="focusDetailSection('#subject-title')">返回作品页首</button></template>
         <template #confirmed-sources>
@@ -1519,6 +1608,10 @@ function isAbsoluteWindowsPath(value: string): boolean {
           </details>
         </template>
       </SubjectResourcePanel>
+      <div v-if="bookKind && !updateScope" id="subject-editions">
+        <BookEditionPanel :key="media.id" :groups="bookEditions" :kind="bookKind" :busy="resourceLoading || !!addingResourceId || batchAdding"
+          :readings="bookReadingHistory" :feedback="bookDownloadFeedback" @search="searchBookEditions" @download="downloadEditionVolume" />
+      </div>
       <ComicReader v-if="onlineComic" :initial="onlineComic.book" :chapter="onlineComic.chapter" :download="addResource" @close="onlineComic = undefined" />
       <div class="subject-information-grid">
         <section class="subject-story" aria-labelledby="subject-overview-title">
@@ -1549,27 +1642,34 @@ function isAbsoluteWindowsPath(value: string): boolean {
 .title-corrections ul,.subject-source-review ul{list-style:none;display:grid;gap:.35rem;padding:0;margin:.55rem 0}
 .title-corrections li,.subject-source-review li{display:flex;align-items:center;flex-wrap:wrap;gap:.5rem .75rem}
 .subject-source-review small{color:var(--text-muted)}
-.subject-extra-actions{display:flex;align-items:center;flex-wrap:wrap;gap:4px 16px}
-.subject-title-button,.subject-updates-link{padding:4px 0;border:0;background:none;color:var(--accent-deep);text-decoration:underline;text-underline-offset:3px;font:inherit;font-size:12px;cursor:pointer}
+.subject-extra-actions, .subject-sections { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
+.subject-title-button, .subject-updates-link, .subject-sections button, .subject-sections a {
+  padding: 4px 0; border: 0; background: none; color: var(--text); text-decoration: none;
+  font-size: 13px; min-height: 34px; cursor: pointer;
+}
+.subject-title-button { display: inline-flex; gap: 5px; align-items: center; }
+@media (max-width: 700px) {
+  .subject-title-button { justify-content: center; min-width: 36px; }
+  .subject-title-button span { display: none; }
+}
+.subject-title-button:hover, .subject-updates-link:hover, .subject-sections button:hover { color: var(--accent-deep); text-decoration: underline; }
 .display-title-form{margin-bottom:24px;display:grid;gap:10px}
 .display-title-form input{max-width:35rem;width:100%}
 .display-title-form .form-footer{display:flex;flex-wrap:wrap;gap:8px;justify-content:start}
 .display-title-form [aria-pressed="true"]{border-color:var(--accent-deep);background:var(--accent-soft);color:var(--accent-deep);font-weight:600}
-.subject-detail-page { max-width: 1400px; margin: 0 auto; color: var(--text); }
-.subject-breadcrumb { margin-bottom: 11px; }
-.subject-breadcrumb > a {
-  display: inline-flex; align-items: center; min-height: 32px;
-  color: var(--accent-deep); text-decoration: none; font-size: 13px;
+.subject-detail-page { min-width: 0; color: var(--text); --work-accent: var(--cover-dark, var(--accent-strong)); }
+:global([data-theme="dark"] .subject-detail-page) { --work-accent: var(--cover-light, var(--accent-strong)); }
+.subject-breadcrumb > :is(a,button) {
+  display: grid; place-items: center; width: 42px; height: 42px; padding: 0; border-radius: 50%;
+  color: var(--text-strong); background: rgba(var(--surface-rgb), .82); border: none;
 }
-.subject-breadcrumb > a:hover { text-decoration: underline; }
-.subject-sections { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 15px; }
-.subject-sections > button, .subject-return-top, .subject-offline-link {
+.subject-breadcrumb > :is(a,button):hover { color: var(--accent-deep); background: var(--surface-hover); }
+.subject-return-top, .subject-offline-link {
   display: inline-flex; align-items: center; justify-content: center;
   padding: 5px 10px; min-height: 38px; border: 1px solid var(--border-strong); border-radius: 8px;
   background: var(--surface); color: var(--accent-deep); font-size: 13px; white-space: nowrap; text-decoration: none; cursor: pointer;
 }
-.subject-sections > button { background: var(--surface-raised); }
-.subject-return-top:hover,.subject-sections > button:hover,.subject-offline-link:hover { background: var(--surface-hover); }
+.subject-return-top:hover,.subject-offline-link:hover { background: var(--surface-hover); }
 .subject-offline-link { min-height: 42px; border-color: var(--success-border); background: var(--success-bg); color: var(--green); font-weight: 700; }
 .subject-detail-page :is(#preferred-work-title,#subject-overview-title) { scroll-margin-top: 84px; }
 #subject-editions :deep(summary) { scroll-margin-top: 84px; }
@@ -1611,24 +1711,41 @@ function isAbsoluteWindowsPath(value: string): boolean {
 .subject-load-failed h1,.subject-load-failed a { color: var(--accent-deep); }
 .subject-load-failed > div { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 10px; }
 .subject-load-failed button { padding: 7px 11px; min-height: 38px; border: 0; border-radius: 8px; background: var(--accent-strong); color: var(--accent-contrast); }
-.anime-detail-page {
-  min-width: 0;
-  padding: clamp(9px, 2.2vw, 26px);
-  border-radius: 16px;
-  background: var(--bg);
+.subject-watch-link {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 44px;
+  padding: 7px 20px; border-radius: 9px; background: var(--work-accent); color: var(--accent-contrast);
+  font-size: 15px; font-weight: 700; text-decoration: none; border: none;
 }
-.subject-watch-link { display: inline-flex; align-items: center; gap: 7px; min-height: 44px; padding: 7px 15px; border-radius: 8px; background: var(--accent-strong); color: var(--accent-contrast); font-size: 14px; font-weight: 750; text-decoration: none; }
-.subject-watch-link svg { fill: currentColor; }
+.subject-watch-link svg { flex: none; }
+.anime-detail-page .subject-watch-link svg { fill: currentColor; }
 .subject-watch-link:hover, .subject-load-failed button:hover { background: var(--accent-hover); }
-.anime-detail-page .subject-sections { border-bottom: 1px solid var(--border); padding-bottom: 8px; }
-.anime-detail-page :is(.subject-title-button, .subject-updates-link) { min-height: 30px; }
+.book-start { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin: 18px 0; }
+.book-start h2 { font-size: 20px; color: var(--text-strong); }
+.book-start p { margin-top: 6px; font-size: 13px; line-height: 1.65; color: var(--text-muted); }
+.book-start form { display: flex; gap: 8px; align-items: center; min-width: 0; max-width: 100%; }
+.book-start select { flex: 1; min-width: 0; font-size: 14px; max-width: 275px; }
+.book-start .ghost-button { flex: none; }
+.book-start + #subject-editions { margin-top: 0; }
+#subject-editions { margin-top: 15px; }
+@media (max-width: 700px) {
+  .book-start form { width: 100%; }
+  .book-start h2 { font-size: 18px; }
+  .book-start select { min-height: 44px; padding-inline: 8px; }
+}
 .subject-detail-page :is(button, a, [tabindex='-1']):focus-visible { outline: 2px solid var(--accent-deep); outline-offset: 2px; }
 @media (max-width: 750px) {
   .subject-information-grid { grid-template-columns: minmax(0,1fr); }
 }
 @media (max-width: 700px), (max-width:1000px) and (max-height:500px) {
   :global(body:has(.subject-detail-page)) { min-width: 0; }
-  .subject-sections > button,.subject-return-top,.subject-offline-link { min-height: 44px; }
+  .subject-return-top, .subject-offline-link { min-height: 44px; }
+  .subject-watch-link { padding: 6px 8px; gap: 4px; font-size: 13px; flex: 1.7 0 auto; }
+  .subject-title-button, .subject-updates-link, .subject-sections button { font-size: 12px; min-height: 40px; }
+  .subject-extra-actions, .subject-sections { gap: 0 10px; }
   .subject-loading-shell { grid-template-columns: minmax(60px,85px) minmax(0,1fr); padding: 13px; }
+}
+@media (max-width: 365px) {
+  .subject-watch-link { padding-inline: 5px; font-size: 12px; gap: 2px; }
+  .subject-watch-link svg { width: 14px; }
 }
 </style>

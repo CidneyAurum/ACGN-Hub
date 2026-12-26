@@ -1708,6 +1708,7 @@ pub fn run() {
             mobile_http::mobile_http_pause,
             mobile_http::mobile_http_resume,
             mobile_http::mobile_http_cancel,
+            mobile_files::set_system_bar_theme,
             mobile_files::share_downloaded_file,
             mobile_comics::comic_document,
             portable_profile::get_portable_profile,

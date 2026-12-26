@@ -107,6 +107,22 @@ fn validated_share_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
+pub async fn set_system_bar_theme(app: tauri::AppHandle, dark: bool) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let _: serde_json::Value = app
+            .state::<AndroidFiles>()
+            .0
+            .run_mobile_plugin_async("setSystemBarTheme", serde_json::json!({ "dark": dark }))
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (app, dark);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn share_downloaded_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {

@@ -2,11 +2,9 @@
 
 A library for anime, manga, light novels and visual novels on Windows and Android. Discover works, compare sources, manage downloads and read your offline collection in one place.
 
-**[Windows x64 · 0.5.9](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.9)** · **[Android · 0.5.10](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.10)** · [中文](README.md)
+**[Windows x64 · 0.5.11](https://github.com/CidneyAurum/ACGN-Hub/releases/download/v0.5.11/ACGN-Hub-0.5.11-windows-x64-portable.zip)** · **[Android · 0.5.11](https://github.com/CidneyAurum/ACGN-Hub/releases/download/v0.5.11/ACGN-Hub-0.5.11-android-64bit.apk)** · [中文](README.md)
 
-**Windows 0.5.9 fixes file creation through directory junctions and improves manga navigation.** Open More Tools → Manga Reader. Reading now respects chapter filters. Use “找中文” to find existing Chinese editions, preview a first chapter when numbering differs, or choose a valid starting page for a shorter edition. [Windows 0.5.9 user guide (Chinese)](docs/releases/v0.5.9-usage.md)
-
-**Android 0.5.10 includes the manga and file handling fixes from Windows 0.5.9.** Open More → Manga Reader to read the filtered chapter, find other Chinese editions, preview chapter one or choose a valid page in a shorter edition. Supports vertical scrolling, offline reading and CBZ / ZIP import. [Android 0.5.10 release](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.10)
+**0.5.11 redesigns discovery and work details on both platforms.** Resume an episode, filter manga by chapter or collected volume, and find illustrated EPUBs in the novel directory. Toggle light and dark mode in the top bar. [Release and upgrade guide in Chinese](docs/releases/v0.5.11-usage.md)
 
 ## Features
 
@@ -17,27 +15,19 @@ A library for anime, manga, light novels and visual novels on Windows and Androi
 - Read downloaded CBZ comics in continuous, single-page or fullscreen mode. TXT and unencrypted EPUB offer chapters, typography, paper themes and saved progress; EPUB preserves text and illustration order. Continue to the next downloaded unit of the same work.
 - On Windows, keep settings, records, readers and default files in a portable `Data` folder. Registered internal paths follow a moved profile. Android uses private application storage; the platforms keep separate profiles.
 
-The interface uses real cover art and a warm television mark. No generated AI characters are included.
-
 ## Screenshots
 
-Real v0.3.9 desktop captures using an isolated profile and public metadata. Later versions retain this visual style. These images do not represent Android device verification.
+These 0.5.11 captures use public metadata and isolated test profiles on Windows and an Android 15 emulator.
 
-| Seasonal anime | Manga |
-| --- | --- |
-| ![Anime discovery](docs/screenshots/01-anime.png) | ![Manga discovery](docs/screenshots/02-manga.png) |
-| Light novels | Visual novels |
-| ![Novel discovery](docs/screenshots/03-novel.png) | ![Visual novel discovery](docs/screenshots/04-galgame.png) |
+![Windows discovery, continue watching and seasonal releases](docs/screenshots/v0511-home.png)
 
-Real final v0.5.0 APK captures from an independent **Android API 35 emulator**, using public metadata and an isolated profile.
-
-| Android novel shelf | Android built-in reader |
-| --- | --- |
-| <img src="docs/screenshots/05-android-novel-shelf.png" alt="Android novel shelf" width="280"> | <img src="docs/screenshots/06-android-reader.png" alt="Android novel reader" width="280"> |
+| Episodes | Manga chapters | Novel volumes |
+| --- | --- | --- |
+| <img src="docs/screenshots/v0511-android-anime.png" alt="Resume an episode" width="258"> | <img src="docs/screenshots/v0511-android-manga.png" alt="Chapter filters" width="258"> | <img src="docs/screenshots/v0511-android-novel.png" alt="Illustrations and formats" width="258"> |
 
 ## Start on Windows
 
-Download the **Windows x64 portable ZIP**, extract it completely to a writable folder, and run `START-PORTABLE.cmd`. The adjacent EXE uses the same `Data` folder when the `ACGN-HUB-PORTABLE` marker is present. To upgrade, close the old app, back up `Data`, and copy the entire folder into the new portable directory. [Windows 0.5.9 download](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.9)
+Download the **Windows x64 portable ZIP**, extract it completely to a writable folder, and run `START-PORTABLE.cmd`. The adjacent EXE uses the same `Data` folder when the `ACGN-HUB-PORTABLE` marker is present. To upgrade, close the old app, back up `Data`, and copy the entire folder into the new portable directory. [Windows 0.5.11 download](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.11)
 
 Microsoft Edge WebView2 Runtime is required. Normal use does not require Node.js, Rust or a separate aria2 installation. An NSIS installer is also provided. Windows builds target x64.
 
@@ -131,9 +121,7 @@ The script prints the paths to the APK, `native-debug-symbols.zip` and `compact-
 
 ## Verification and credits
 
-Windows 0.5.9 passed 224 native tests with five ignored, using the default Windows temporary directory. Tests included junctions, protection against overwrites and CBZ packaging. The portable upgrade restored a 0.5.8 reading position. [Verification record](VERIFICATION.md)
-
-An Android API 35 x86_64 emulator covered data preservation on upgrade, illustrated EPUB reading, and downloads for Android 0.5.3. [Android 0.5.3 verification scope (Chinese)](docs/releases/v0.5.3-usage.md#验证结果与范围)
+The 0.5.11 checks cover Windows x64 and an Android 15 x86_64 emulator. ARM64 hardware was not tested.
 
 See the [verification record](VERIFICATION.md), [0.5.0 guide](docs/releases/v0.5.0-usage.md), [released 0.4.0 guide](docs/releases/v0.4.0-usage.md), [archived README](HISTORY.md) and [third-party notices](THIRD_PARTY_NOTICES.md). The archive preserves historical wording and original path references.
 

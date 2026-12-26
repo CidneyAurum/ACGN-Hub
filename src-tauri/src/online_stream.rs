@@ -678,19 +678,6 @@ fn with_origin(mut reply: Response<Vec<u8>>, origin: Option<HeaderValue>) -> Res
     reply
 }
 
-fn allowed_origin(value: &HeaderValue) -> bool {
-    value.to_str().is_ok_and(|origin| {
-        matches!(
-            origin,
-            "http://tauri.localhost"
-                | "https://tauri.localhost"
-                | "tauri://localhost"
-                | "http://127.0.0.1:1420"
-                | "http://localhost:1420"
-        )
-    })
-}
-
 async fn serve(
     session: &OnlineSession,
     session_id: &str,
@@ -845,7 +832,7 @@ async fn serve(
 async fn protocol_response(request: Request<Vec<u8>>) -> Response<Vec<u8>> {
     let origin = request.headers().get(header::ORIGIN).cloned();
     let head = request.method() == Method::HEAD;
-    if origin.as_ref().is_some_and(|value| !allowed_origin(value)) {
+    if origin.as_ref().is_some_and(|value| !crate::network::is_app_origin(value)) {
         return error_response((StatusCode::FORBIDDEN, "播放来源无效"), head);
     }
     let result = protocol_resource(&request, head)

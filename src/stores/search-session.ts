@@ -64,6 +64,28 @@ export const useSearchSessionStore = defineStore("search-session", () => {
     return { media: item.media, score: item.score, reason: item.reason };
   }
 
+  function relatedTo(current: SearchCandidate["media"]): SearchCandidate["media"][] {
+    // Stay within the recently browsed catalog. Opening a work must not trigger
+    // extra searches or expose private source records in recommendations.
+    const tags = (media: SearchCandidate["media"]) => {
+      const raw = media.metadata.raw as { tags?: unknown } | undefined;
+      const values = media.metadata.tags ?? raw?.tags;
+      if (!Array.isArray(values)) return [];
+      return values.flatMap((value) => {
+        const tag = typeof value === "string" ? value : value?.name;
+        return typeof tag === "string" && tag ? [tag] : [];
+      });
+    };
+    const own = new Set(tags(current));
+    const rank = (media: SearchCandidate["media"]) =>
+      tags(media).filter((name) => own.has(name)).length * 2 + Number(!!current.releaseYear && current.releaseYear === media.releaseYear);
+    return Object.values(entries.value).filter(({ media, storedAt }) =>
+      isFresh(storedAt) && media.id !== current.id && media.type === current.type &&
+      media.id.startsWith("bangumi:") && media.coverUrl && !(media.metadata.raw as { nsfw?: boolean } | undefined)?.nsfw)
+      .map(({ media }) => ({ media, rank: rank(media) }))
+      .sort((a, b) => b.rank - a.rank).slice(0, 6).map(({ media }) => media);
+  }
+
   function initialize(): void {
     if (typeof window === "undefined") return;
     try {
@@ -108,7 +130,7 @@ export const useSearchSessionStore = defineStore("search-session", () => {
     return Object.fromEntries(unique);
   }
 
-  return { remember, rememberSearch, restoreSearch, clearSearch, find };
+  return { remember, rememberSearch, restoreSearch, clearSearch, find, relatedTo };
 });
 
 function isMediaType(value: unknown): value is MediaType {

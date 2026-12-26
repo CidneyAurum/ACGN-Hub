@@ -41,4 +41,13 @@ test("both Adachi manga editions stay distinct and the longer edition exposes ch
   await edition.selectOption("copymanga:https://mapi.hotmangasg.com:andayudaocun");
   await expect(page.locator(".resource-group-heading")).toContainText("まに版");
   await expect(page.locator(".subject-resource-item")).toHaveCount(18);
+  const find = page.getByRole("searchbox", { name: "筛选资源" });
+  await find.fill("60");
+  await expect(page.locator(".subject-resource-item")).toHaveCount(0);
+  await expect(edition).toHaveValue("copymanga:https://mapi.hotmangasg.com:andayudaocun");
+  await expect(page.locator(".resource-no-match")).toBeVisible();
+  await edition.selectOption("copymanga:https://mapi.hotmangasg.com:andayudaocunnew");
+  await expect(find).toHaveValue("60");
+  await expect(page.locator(".subject-resource-item")).toHaveCount(1);
+  await expect(page.locator(".resource-group-heading")).toContainText("柚原もけ版");
 });

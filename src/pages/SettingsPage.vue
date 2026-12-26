@@ -321,6 +321,7 @@ function restoreSaved(): void {
         <div class="appearance-options">
           <label v-for="choice in themeChoices" :key="choice.value">
             <input v-model="themeDraft" type="radio" name="app-theme" :value="choice.value" />
+            <span class="theme-sample" :class="choice.value" aria-hidden="true"><i></i><i></i><i></i></span>
             <span>{{ choice.label }}</span>
           </label>
         </div>
@@ -492,8 +493,33 @@ function restoreSaved(): void {
 .settings-appearance fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 .settings-appearance legend { color: var(--settings-muted); font-size: 14px; margin-bottom: 8px; padding: 0; }
 .appearance-options, .appearance-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
-.appearance-options label { display: flex; align-items: center; gap: 6px; min-height: 44px; padding: 6px 10px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--surface-2); cursor: pointer; }
-.appearance-options label:has(input:checked) { background: var(--accent-soft); color: var(--accent-deep); }
+.appearance-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: 600px; gap: 12px; }
+.appearance-options label {
+  display: grid; grid-template-columns: auto 1fr; align-items: center; justify-items: start; gap: 8px; min-height: 44px;
+  padding: 11px; border: 1px solid var(--border-strong); border-radius: 11px; background: var(--surface-2); cursor: pointer;
+}
+.theme-sample {
+  grid-column: 1 / -1; grid-row: 1; width: 100%; overflow: hidden; height: 65px;
+  position: relative; display: flex; gap: 4%; align-items: flex-end; padding: 8px 7% 7px 24%;
+  background: linear-gradient(90deg, #ecebf6 17%, #faf9ff 17%); border-radius: 6px;
+  border: 1px solid #86859e38;
+}
+.theme-sample.dark { background: linear-gradient(90deg, #242333 17%, #101016 17%); }
+.theme-sample.system { background: linear-gradient(115deg, #ecebf6 15%, #faf9ff 15% 50%, #101016 50%); }
+.theme-sample::before { content: ""; position: absolute; inset: 10% 7% 52% 24%; background: linear-gradient(95deg, #583d84, #bd96e4 63%, #f2b695); border-radius: 4px; }
+.theme-sample i { flex: 1; height: 42%; border-radius: 3px; background: #a0a5dc; }
+.theme-sample i:nth-child(2) { background: #e3a196; }
+.theme-sample i:nth-child(3) { background: #8db7d9; }
+@media (max-width: 560px) {
+  .appearance-options { gap: 5px; }
+  .appearance-options label { gap: 5px 3px; padding: 6px; font-size: 12px; }
+  .theme-sample { height: 47px; }
+}
+@media (max-width: 365px) {
+  .appearance-options label { display: flex; flex-direction: column; justify-content: center; }
+  .theme-sample { order: -1; }
+}
+.appearance-options label:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-deep); }
 .appearance-options input { width: auto; padding: 0; margin: 0; accent-color: var(--accent-strong); }
 .appearance-actions { margin-top: 12px; }
 .appearance-actions p { margin: 0; }

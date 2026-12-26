@@ -2,11 +2,9 @@
 
 为喜欢的故事留一个位置。面向 Windows 与 Android 的动画、漫画、轻小说与 Galgame 收藏工作台，将作品发现、资源检索、下载整理和离线阅读放在一起。
 
-**[Windows x64 · 0.5.9](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.9)** · **[Android · 0.5.10](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.10)** · [English](README.en.md)
+**[Windows x64 · 0.5.11](https://github.com/CidneyAurum/ACGN-Hub/releases/download/v0.5.11/ACGN-Hub-0.5.11-windows-x64-portable.zip)** · **[Android · 0.5.11](https://github.com/CidneyAurum/ACGN-Hub/releases/download/v0.5.11/ACGN-Hub-0.5.11-android-64bit.apk)** · [English](README.en.md)
 
-**Windows 0.5.9 修复目录联接下的文件创建和漫画选章问题。** 在「更多工具 → 漫画阅读」筛选话数或单行本后，阅读按钮只打开筛选范围内的章节。点「找中文」时可以预览缺号作品的首话，换到较短的译本可以重选起始页。[Windows 0.5.9 使用指南](docs/releases/v0.5.9-usage.md)
-
-**Android 0.5.10 同步 Windows 0.5.9 的漫画阅读与目录修复。** 打开「更多 → 漫画阅读」，筛选章节后可直接阅读匹配话数。点「找中文」可查找其他中文源、预览首话或调整起始页。支持上下滚动、离线阅读和导入 CBZ / ZIP。[漫画使用指南](docs/comic-reader.md) · [Android 0.5.10 下载](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.10)
+**0.5.11 重做了发现页和作品详情。** 首页新增暗夜紫主题、横幅推荐和继续观看。动画可按集数选播，漫画可切换分话与单行本，小说按格式和插图筛选卷册。点击顶栏太阳或月亮可切换明暗。[安装和升级指南](docs/releases/v0.5.11-usage.md)
 
 ## 发现、收藏，再慢慢看
 
@@ -18,27 +16,19 @@
 - **下载后在应用内看**：CBZ 漫画支持长条滚动、单页与全屏；TXT / EPUB 小说支持目录、字号、行距和纸色，EPUB 保留图文顺序；保存进度，并可接续同作品已下载的下一话、卷或集。
 - **带着收藏搬家**：Windows 便携包将资料保存在自己的 `Data` 中。关闭程序后移动完整目录，内部已登记路径和阅读进度随新位置更新。Android 使用应用私有目录，两个平台的资料库独立保存。
 
-暖粉紫电视图标与真实作品封面贯穿界面；没有生成的 AI 角色素材。
-
 ## 界面预览
 
-以下四图为 v0.3.9 正式桌面程序的真实界面，使用独立资料库及公开作品资料。后续版本延续这一视觉方向；这些图片不代表 Android 实机验收。
+以下为 0.5.11 桌面版与 Android 15 模拟器截图，使用公开作品资料和独立测试记录。
 
-| 动画 · 季度发现 | 漫画 · 封面书架 |
-| --- | --- |
-| ![动画季度发现页](docs/screenshots/01-anime.png) | ![漫画发现页](docs/screenshots/02-manga.png) |
-| 轻小说 · 作品发现 | Galgame · 作品发现 |
-| ![轻小说发现页](docs/screenshots/03-novel.png) | ![Galgame 发现页](docs/screenshots/04-galgame.png) |
+![Windows 发现页、继续观看与本季新番](docs/screenshots/v0511-home.png)
 
-下方为最终 v0.5.0 APK 在独立 **Android API 35 模拟器**中的真实截图，使用公开作品资料及隔离资料库。
-
-| Android · 轻小说书架 | Android · 内置阅读 |
-| --- | --- |
-| <img src="docs/screenshots/05-android-novel-shelf.png" alt="Android 轻小说书架" width="280"> | <img src="docs/screenshots/06-android-reader.png" alt="Android 小说内置阅读器" width="280"> |
+| 动画选集 | 漫画目录 | 轻小说卷册 |
+| --- | --- | --- |
+| <img src="docs/screenshots/v0511-android-anime.png" alt="动画续播" width="258"> | <img src="docs/screenshots/v0511-android-manga.png" alt="漫画筛选" width="258"> | <img src="docs/screenshots/v0511-android-novel.png" alt="插图与格式" width="258"> |
 
 ## 下载与首次启动
 
-下载 **Windows x64 便携 ZIP**，完整解压到可写目录后运行 `START-PORTABLE.cmd`。便携目录中的 EXE 也会通过 `ACGN-HUB-PORTABLE` 标记使用同一个 `Data`。升级前请退出旧版，备份 `Data` 并整体复制到新版目录。[Windows 0.5.9 下载](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.9)
+下载 **Windows x64 便携 ZIP**，完整解压到可写目录后运行 `START-PORTABLE.cmd`。便携目录中的 EXE 也会通过 `ACGN-HUB-PORTABLE` 标记使用同一个 `Data`。升级前请退出旧版，备份 `Data` 并整体复制到新版目录。[Windows 0.5.11 下载](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.11)
 
 需要 Microsoft Edge WebView2 Runtime；普通使用无需安装 Node.js、Rust 或独立 aria2。NSIS 安装包作为另一种分发方式提供。Windows 发布架构为 x64。
 
@@ -162,12 +152,11 @@ powershell -NoProfile -File .\src-tauri\scripts\build-android.ps1 -CompactDebug
 
 ## 验证与文档
 
-Windows 0.5.9 已在系统默认临时目录验证目录联接、文件防覆盖和漫画打包。224 项原生测试通过，5 项默认忽略。已验证从 0.5.8 便携资料恢复中文阅读进度。[验证记录](VERIFICATION.md)
-
-Android 0.5.3 在 API 35 x86_64 模拟器中验证升级保留、EPUB 图文阅读及下载。[Android 0.5.3 验证范围](docs/releases/v0.5.3-usage.md#验证结果与范围)
+0.5.11 的验证覆盖 Windows x64、Android 15 x86_64 模拟器、界面回归和原生测试。完整记录和未覆盖范围见[验证记录](VERIFICATION.md)。
 
 | 文档 | 内容 |
 | --- | --- |
+| [0.5.11 双端使用指南](docs/releases/v0.5.11-usage.md) | 主题切换、动画选集、漫画筛选、小说卷册与升级 |
 | [0.5.9 Windows 使用指南](docs/releases/v0.5.9-usage.md) | 目录联接修复、按筛选阅读、预览首话和起始页校验 |
 | [0.5.8 Windows 使用指南](docs/releases/v0.5.8-usage.md) | 中文优先、查找中文版、换源、滚动阅读与便携升级 |
 | [0.5.5 Windows 使用指南](docs/releases/v0.5.5-usage.md) | 便携升级、本地书架与找回、书签批注、离线搜索和资料备份 |

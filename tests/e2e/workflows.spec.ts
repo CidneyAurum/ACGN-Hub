@@ -78,7 +78,7 @@ test("direct source search confirms an exact manga before loading only its chapt
   await page.getByRole("button", { name: "选择作品并查看资源", exact: true }).click();
   await expect(page).toHaveURL(/#\/media\/source/);
   await expect(page.getByRole("heading", { name: "测试漫画", exact: true }).first()).toBeVisible();
-  await expect(page.getByRole("heading", { name: "这部作品的资源", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "章节目录", exact: true })).toBeVisible();
   await expect(page.locator(".subject-resource-item")).toHaveCount(1);
   await expect(page.locator(".subject-resource-item")).toContainText("第 1 话 · 固定章节");
   await expect(page.getByRole("button", { name: /下载章节/ })).toBeVisible();
@@ -327,7 +327,7 @@ test("a reviewed RSS attachment requires a saved work before entering downloads"
 
 test("empty searches and unknown routes remain recoverable", async ({ page, mockNetwork }) => {
   await page.goto("/#/library");
-  await expect(page.getByRole("heading", { name: "这里，等着你喜欢的作品。" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "还没有收藏作品", exact: true })).toBeVisible();
   await page.getByRole("link", { name: "去发现第一部作品", exact: true }).click();
   mockNetwork.searchEmpty = true;
   await page.getByLabel("动画名称").fill("没有匹配的固定结果");

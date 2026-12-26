@@ -1,0 +1,43 @@
+/* Book and visual novel discovery share the same controls and poster rhythm. */
+.catalog-links, .book-section-heading, .gal-section-heading, .book-catalog-actions, .gal-catalog-actions,
+.book-catalog-footer, .gal-catalog-footer, .book-shelf-hint, .book-empty > div, .gal-empty > div {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+}
+.catalog-links { margin: 10px 0 18px; gap: 20px; }
+.catalog-links a, .book-section-heading a, .gal-section-heading a, .book-shelf-hint a,
+.book-empty a, .gal-empty a {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 36px; color: var(--accent-deep);
+  text-decoration: none; font-size: 14px; font-weight: 600;
+}
+a:hover { text-decoration: underline; }
+.book-section-heading, .gal-section-heading, .book-catalog-footer, .gal-catalog-footer { justify-content: space-between; margin: 12px 0; }
+.book-section-heading h2, .gal-section-heading h2 { color: var(--text-strong); font-size: clamp(18px, 1.45vw, 25px); }
+.book-section-heading h2 small { color: var(--text-muted); margin-left: 14px; font-size: 13px; font-weight: 400; }
+button, select {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  padding: 6px 12px; min-height: 36px; border-radius: 8px; border: 0; color: var(--text);
+  background: var(--surface-raised); cursor: pointer; font-size: 13px;
+}
+button:enabled:hover, select:hover { color: var(--accent-deep); background: var(--accent-soft); }
+button:disabled { opacity: .6; cursor: default; }
+.book-catalog-footer, .gal-catalog-footer, .gal-catalog-note, .book-notice, .gal-notice, .book-shelf-hint {
+  color: var(--text-muted); font-size: 13px; line-height: 1.6; margin-bottom: 16px;
+}
+.book-catalog-footer, .gal-catalog-footer { margin: 20px 0 26px; font-size: 12px; }
+footer p { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.book-error, .gal-error { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: var(--red); margin-bottom: 12px; }
+.book-shelf-hint { border-top: 1px solid var(--border); padding: 12px 0; }
+.book-shelf-hint a { margin-left: auto; }
+.book-empty, .gal-empty, .catalog-loading {
+  display: grid; justify-items: center; align-content: center; gap: 12px;
+  min-height: clamp(255px, 20vw, 350px); padding: 22px; color: var(--text-muted);
+  border-radius: 14px; background: linear-gradient(110deg, var(--surface), var(--accent-soft)); text-align: center;
+}
+.book-poster-skeleton, .gal-poster-skeleton { aspect-ratio: 2 / 2.86; border-radius: 10px; background: var(--surface-raised); }
+@media (max-width: 700px) {
+  .catalog-loading { min-height: 185px; }
+  .catalog-links { gap: 16px; margin: 3px 0 9px; }
+  .catalog-links a, button, select { min-height: 44px; }
+  .book-section-heading h2 small { display: none; }
+  .book-catalog-footer, .gal-catalog-footer { gap: 12px; }
+}

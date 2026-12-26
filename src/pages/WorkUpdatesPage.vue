@@ -233,21 +233,21 @@ function timeLabel(value: string): string {
 .updates-header, .updates-work-heading, .updates-filters { justify-content: space-between; }
 .updates-header h1, .updates-work h2, .updates-source h3 { margin: 0; }
 .updates-work-heading h2 { min-width: 0; flex: 1 1 12rem; overflow-wrap: anywhere; }
-.updates-header p, .updates-source-heading p { margin: 0; color: #705d79; }
+.updates-header p, .updates-source-heading p { margin: 0; color: var(--text-muted); }
 .updates-search { flex: 1 1 17rem; min-width: 0; }
 .updates-search input { flex: 1 1 8rem; min-width: 0; width: auto; }
-.updates-sort-note, .updates-mark-note { flex-basis: 100%; margin: 0; font-size: .83rem; color: #705d79; }
+.updates-sort-note, .updates-mark-note { flex-basis: 100%; margin: 0; font-size: .83rem; color: var(--text-muted); }
 .updates-check-scope { margin: 0; overflow-wrap: anywhere; }
-.updates-filters button[aria-pressed="true"] { background: #efe6f5; border-color: #9b80ae; color: #4d3368; }
+.updates-filters button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-deep); }
 .updates-empty, .updates-work, .updates-failures, .updates-paused { padding: 1.25rem; }
 .updates-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
 .updates-list > .updates-work { margin-top: 0; }
 .updates-list--paused { margin-top: .75rem; }
 .updates-paused > summary { cursor: pointer; font-weight: 650; }
-.updates-paused-label, .updates-no-source { color: #705d79; font-size: .83rem; }
+.updates-paused-label, .updates-no-source { color: var(--text-muted); font-size: .83rem; }
 .updates-no-source { margin: .75rem 0 0; }
-.updates-work a, .updates-empty a { color: #674686; }
-.updates-source { border-top: 1px solid #ece4f0; padding-top: .75rem; margin-top: .75rem; }
+.updates-work a, .updates-empty a { color: var(--accent-deep); }
+.updates-source { border-top: 1px solid var(--border); padding-top: .75rem; margin-top: .75rem; }
 .updates-source-heading h3, .updates-source .error-message, .updates-failures li { overflow-wrap: anywhere; }
 .updates-failure-row { margin-top: .55rem; }
 .updates-failure-row .error-message { flex: 1 1 12rem; min-width: 0; margin: 0; overflow-wrap: anywhere; }

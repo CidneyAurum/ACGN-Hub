@@ -319,7 +319,7 @@ async function openBook(work: ComicWork, resume?: string, start?: number) {
   } finally { if (!signal.aborted) loading.value = ""; }
 }
 async function details(book: ComicBook) {
-  try { await openDetails(book, () => book === chapters.value, lookup.value); }
+  try { await openDetails(book, () => book === chapters.value, lookup.value, covers.value.get(comicKey(book.work))); }
   catch (cause) { error.value = comicError(cause); }
 }
 async function importComic() {

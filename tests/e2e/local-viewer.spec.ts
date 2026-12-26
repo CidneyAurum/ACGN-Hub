@@ -1660,3 +1660,42 @@ test("本地漫画笔记暂停接续，并核对文件后返回原页", async ({
   await expect(page.getByRole("alert")).toContainText("文件已变更");
   await expect(stage).not.toBeVisible();
 });
+
+test("作品详情只续读当前作品的已验证成品，文件替换后不复用旧记录", async ({ page }) => {
+  test.skip(process.env.E2E_PREVIEW === "1", "Uses the development native file boundary.");
+  const id = "local:layout";
+  const saved = localTask("detail-resume", "novel", "沿岸航线-第二卷.txt", {
+    reading: { mediaId: id, seriesTitle: "沿岸航线", unitTitle: "第 2 卷", unitNumber: 2 },
+  });
+  const unrelated = localTask("other-work", "novel", "另一部作品.txt", {
+    reading: { mediaId: "local:other", seriesTitle: "另一部作品" },
+  });
+  const original = { kind: "text" as const, sizeBytes: 752, modifiedAt, contentSha256 };
+  const simulation = await simulateViewer(page);
+  simulation.readable.set(saved.outputPath, original);
+  simulation.readable.set(unrelated.outputPath, original);
+  await seedTasks(page, [saved, unrelated]);
+  await page.addInitScript(({ id, key, foreignKey }) => {
+    localStorage.setItem("acgn-hub.media-library.v1", JSON.stringify([{
+      id, title: "沿岸航线", aliases: [], type: "novel", externalIds: [], metadata: {},
+    }]));
+    localStorage.setItem(key, "0.55");
+    localStorage.setItem(foreignKey, "0.71");
+  }, { id, key: localTaskProgressKey(saved, original), foreignKey: localTaskProgressKey(unrelated, original) });
+  await page.goto("/#/media/" + encodeURIComponent(id));
+  const primary = page.locator(".subject-watch-link");
+  await expect(primary).toContainText("继续阅读");
+  await expect(primary).toHaveAttribute("href", /viewer\/local\/detail-resume\?resume=/);
+  await expect(page.locator(".book-position")).toContainText("第 2 卷 · 已读 55%");
+  await expect(page.locator(".offline-books")).not.toContainText("另一部作品");
+  expect(simulation.contentChecked.flat()).not.toContain(unrelated.outputPath);
+  simulation.readable.set(saved.outputPath, { ...original, contentSha256: "b".repeat(64) });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(primary).toContainText("离线阅读");
+  await expect(primary).toHaveAttribute("href", /viewer\/local\/detail-resume$/);
+  await expect(page.locator(".book-position")).not.toContainText("55%");
+  simulation.readable.delete(saved.outputPath);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(primary).toHaveCount(0);
+  await expect(page.locator(".offline-books")).toHaveCount(0);
+});

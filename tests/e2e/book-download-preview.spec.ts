@@ -142,6 +142,13 @@ test("整卷下载预览核对同路径文件，部分失败后只补下载未�
     return tasks.filter((task) => task.reading?.resourceId === id && task.reading.mediaId === mediaId).map(({ stage }) => stage);
   }, { key: tasksKey, id: resourceId(volume), mediaId: workMediaId });
 
+  // Opening the work and opening a download preview are independent checks.
+  // An absent file or a changed fingerprint must not be offered for offline reading.
+  await expect(page.locator(".offline-books a")).toHaveCount(2);
+  await expect(page.locator(".offline-books")).toContainText("第 1 卷");
+  await expect(page.locator(".offline-books")).toContainText("第 4 卷");
+  expect(fileChecks).toEqual(completed.map(({ outputPath }) => ({ path: outputPath, allowedRoot: outputRoot })));
+  fileChecks.length = 0;
   await open.click();
   for (const volume of [legacySaved, verified]) await expect(row(volume).getByText("已下载", { exact: true })).toBeVisible();
   for (const volume of [unverified, replaced]) await expect(row(volume).getByText("有下载记录 · 文件待核对", { exact: true })).toBeVisible();

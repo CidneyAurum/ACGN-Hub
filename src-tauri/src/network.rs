@@ -29,6 +29,20 @@ pub fn manga_request(
     }
 }
 
+// Only the app's WebViews and its configured dev server can read cached media.
+pub(crate) fn is_app_origin(value: &tauri::http::HeaderValue) -> bool {
+    value.to_str().is_ok_and(|origin| {
+        matches!(
+            origin,
+            "http://tauri.localhost"
+                | "https://tauri.localhost"
+                | "tauri://localhost"
+                | "http://127.0.0.1:1420"
+                | "http://localhost:1420"
+        )
+    })
+}
+
 pub fn public_url(url: &reqwest::Url) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -122,6 +136,27 @@ fn transport_error_code(timeout: bool, connect: bool, read: bool, causes: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_media_is_readable_only_by_the_app() {
+        use tauri::http::HeaderValue;
+        for url in [
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "tauri://localhost",
+            "http://127.0.0.1:1420",
+            "http://localhost:1420",
+        ] {
+            assert!(is_app_origin(&HeaderValue::from_static(url)));
+        }
+        for url in [
+            "https://tauri.localhost.example.org",
+            "http://localhost:8080",
+            "null",
+        ] {
+            assert!(!is_app_origin(&HeaderValue::from_static(url)));
+        }
+    }
     #[test]
     fn native_manga_identity_is_scoped_to_the_source_and_its_image_hosts() {
         let client = reqwest::Client::new();
