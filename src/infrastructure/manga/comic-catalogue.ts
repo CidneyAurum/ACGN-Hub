@@ -11,7 +11,7 @@ export async function findComics(config: SourceConfig, keyword: string, signal: 
   const provider = createSourceProvider(config);
   const results = await provider.search({ keyword, signal, aliases: [], mediaType: "manga" });
   return results.map((r) => ({ ...comicWork(config, r.sourceItemId, r.title),
-    detail: String(r.raw?.editionLabel ?? (Array.isArray(r.raw?.authors) ? r.raw?.authors.join(" / ") : "")) }));
+    cover: r.coverUrl, detail: String(r.raw?.editionLabel ?? (Array.isArray(r.raw?.authors) ? r.raw?.authors.join(" / ") : "")) }));
 }
 
 export function singleMatch(works: ComicWork[], title: string) {
@@ -20,6 +20,7 @@ export function singleMatch(works: ComicWork[], title: string) {
 }
 
 export function comicError(cause: unknown) {
+  if (cause instanceof TypeError && /fetch|network/i.test(cause.message)) return "连接失败，请检查网络后重试。";
   if (cause instanceof Error && cause.name !== "ZodError" && cause.message.length < 240 && !cause.message.includes("://")) return cause.message;
   if (typeof cause === "string" && cause.length < 200 && !cause.includes("://")) return cause;
   return "读取失败，请检查来源是否可访问或稍后再试。";

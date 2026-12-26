@@ -614,21 +614,30 @@ body.viewer-immersive { overflow: hidden; }
   #main-content .resource-work-cover { width: 60px; height: 90px; }
 }
 
-/* Shared controls for the comic shelf and native reader dialogs. */
-:where(.comic-hub, .online-comic, .comic-notes, .comic-transfer, .compare) button:not(.primary-button, .tile) {
-  font: inherit;
-  font-size: .86rem;
-  font-weight: 550;
-  border: 1px solid var(--border-strong);
-  border-radius: 10px;
-  padding: 8px 12px;
-  color: var(--text-strong);
-  background: var(--surface);
-  transition: background-color var(--transition), border-color var(--transition);
+/* Shared comic toolbar and dialog controls. */
+:where(.comic-hub, .online-comic, .comic-notes, .comic-transfer, .compare) button:disabled { opacity:.55; cursor:default }
+:where(.online-comic, .comic-notes, .comic-transfer, .compare) button {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  font-size:13px;
+  font-weight:550;
+  min-height:36px;
+  padding:8px 12px;
+  border:1px solid var(--border-strong);
+  border-radius:9px;
+  color:var(--text-strong);
+  background:var(--surface);
 }
-:where(.comic-hub, .online-comic, .comic-notes, .comic-transfer, .compare) button:enabled:hover:not(.primary-button) {
-  border-color: var(--accent);
-  background: var(--surface-hover);
+:where(.online-comic, .comic-notes, .comic-transfer, .compare) button:enabled:hover:not(.primary-button) {
+  border-color:var(--accent);
+  background:var(--surface-hover);
+  color:var(--accent-deep);
 }
-:where(.comic-hub, .online-comic, .comic-notes, .comic-transfer, .compare) button:disabled { opacity: .52; cursor: default; }
-:where(.comic-hub, .online-comic, .comic-notes, .comic-transfer, .compare) input[type=checkbox] { width: auto; }
+button.comic-close {
+  margin-left:auto; display:inline-flex; align-items:center; justify-content:center;
+  width:36px; height:36px; border:none; background:var(--surface-2); border-radius:50%; color:var(--text-muted); padding:0; flex:none;
+}
+button.comic-close:hover { background:var(--surface-raised); color:var(--accent-deep) }
+body:has(dialog:is(.online-comic,.comic-notes,.comic-transfer)[open]) { overflow:hidden }

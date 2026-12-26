@@ -19,6 +19,22 @@ const paths: Record<string, string> = {
   folder: "M3 6h7l2 3h9v11H3z",
   refresh: "M20 7v5h-5M4 17v-5h5M5 8a8 8 0 0 1 13-4l2 3M4 17l2 3a8 8 0 0 0 13-4",
   plus: "M12 5v14M5 12h14",
+  close: "M6 6l12 12M6 18 18 6",
+  back: "M19 12H5m6-6-6 6 6 6",
+  left: "m15 6-6 6 6 6",
+  right: "m9 6 6 6-6 6",
+  down: "m6 9 6 6 6-6",
+  clock: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
+  bookmark: "M6 4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v17l-6-4-6 4z",
+  note: "M13 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-8M9 15l1-4 8-8a2.1 2.1 0 0 1 3 3l-8 8-4 1M16 5l3 3",
+  split: "M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1M12 2v20M6 12h3m-2-2-2 2 2 2m8-2h3m-1-2 2 2-2 2",
+  list: "M8 6h13M8 12h13M8 18h13M3 6h.1M3 12h.1M3 18h.1",
+  sort: "M6 4v16m-3-3 3 3 3-3M11 5h10m-10 5h7m-7 5h4",
+  focus: "M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5",
+  sliders: "M3 7h3m4 0h11M3 17h11m4 0h3M10 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0m8 10a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
+  upload: "M12 16V3m-5 5 5-5 5 5M4 16v5h16v-5",
+  archive: "M3 4h18v5H3zM5 9v11h14V9M10 13h4",
+  star: "m12 3 2.85 5.78L21.2 9.7l-4.6 4.47 1.09 6.33L12 17.51 6.31 20.5l1.09-6.33L2.8 9.7l6.35-.92z",
 };
 </script>
 <template><svg :width="size" :height="size" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="paths[name] || paths.folder" /></svg></template>

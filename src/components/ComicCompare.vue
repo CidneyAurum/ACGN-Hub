@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowReactive } from "vue";
+import AppIcon from "./AppIcon.vue";
 import type { ResourceItem } from "@/domain/resource";
 import { chapterKey, chapterLabel, comicKey, recommend, uniqueChapter, type ComicWork } from "@/domain/comic-reader";
 import { useSourceConfigStore } from "@/stores/source-config";
@@ -19,6 +20,7 @@ interface Row {
   sample?: PageImage; message?: string; loading?: boolean; taskId?: string;
 }
 const modal = ref<HTMLDialogElement>();
+const preview = ref<HTMLElement>();
 const online = shallowReactive<Row[]>([]);
 const offline = shallowReactive<Row[]>([]);
 const rows = computed(() => [...offline, ...online]);
@@ -30,8 +32,19 @@ const sampleRows = computed(() => rows.value.flatMap((row) => row.sample ? [{ ..
 const best = computed(() => recommend(sampleRows.value, store.state.mode)?.row);
 const left = ref(""), right = ref("");
 const first = computed(() => sampleRows.value.find((s) => s.row.id === left.value) ?? sampleRows.value[0]);
-const second = computed(() => sampleRows.value.find((s) => s.row.id === right.value) ?? sampleRows.value.find((s) => s !== first.value));
+const second = computed(() => sampleRows.value.find((s) => s.row.id === right.value && s !== first.value) ?? sampleRows.value.find((s) => s !== first.value));
+function chooseSide(side: string, id: string) {
+  const a = first.value?.row.id ?? "", b = second.value?.row.id ?? "";
+  if (side === "左") { left.value = id; right.value = id === b ? a : b; }
+  else { right.value = id; left.value = id === a ? b : a; }
+}
 const zoom = ref(1), split = ref(50);
+function moveSplit(event: PointerEvent) {
+  const handle = event.currentTarget as HTMLElement;
+  if (!handle.hasPointerCapture(event.pointerId)) return;
+  const rect = handle.parentElement!.getBoundingClientRect();
+  split.value = Math.min(100, Math.max(0, Math.round(100 * (event.clientX - rect.left) / rect.width)));
+}
 let drag: { x: number; y: number; left: number; top: number } | undefined;
 function panStart(event: PointerEvent) {
   if (event.pointerType !== "mouse" || event.button !== 0) return;
@@ -54,6 +67,7 @@ function dispose() {
   for (const row of rows.value) row.sample?.release();
   offline.splice(0); online.splice(0);
   candidate.value = undefined;
+  left.value = ""; right.value = ""; zoom.value = 1; split.value = 50;
 }
 function localSamples() {
   dispose();
@@ -105,6 +119,7 @@ async function run(row: Row, work?: ComicWork, chapter?: ResourceItem) {
   finally { row.loading = false; }
 }
 function compare() {
+  if (!query.value.trim()) return;
   if (samplePage.value !== testPage.value) localSamples();
   else {
     controller.abort(); controller = new AbortController();
@@ -139,86 +154,181 @@ onBeforeUnmount(dispose);
 </script>
 
 <template>
-  <dialog ref="modal" class="compare" aria-label="画质对比与换源" @close="emit('close')" @keydown.stop>
-    <header><h2>画质对比与换源</h2><button @click="modal?.close()">关闭对比</button></header>
-    <template v-if="candidate?.book && candidate.chapter">
-      <h3>{{ candidate.name }} · {{ candidate.book.work.title }}</h3>
-      <p>原进度为 {{ chapterLabel(current) }} 第 {{ page }} 页。版本可能有插页或缺页，请核对后再切换。原版笔记和下载保留。</p>
-      <div class="line">
-        <select v-model="candidate.chapter" aria-label="换源目标章节"><option v-for="c in candidate.book.chapters" :key="c.id" :value="c">{{ chapterLabel(c) }}</option></select>
-        <label>起始页 <input v-model.number="start" type="number" min="1" max="2000" /></label>
+  <dialog ref="modal" class="compare" :class="{ confirming: candidate?.chapter }" aria-label="画质对比与换源"
+    @close="emit('close')" @keydown.stop @keydown.esc="candidate && ($event.preventDefault(), candidate = undefined)"
+    @cancel="candidate && ($event.preventDefault(), candidate = undefined)">
+    <header>
+      <AppIcon name="split" :size="22" /><h2>{{ candidate?.chapter ? "确认阅读位置" : "画质对比与换源" }}</h2>
+      <button v-if="first && !candidate" class="see-sample" @click="preview?.scrollIntoView({ block: 'start' })">看样图</button>
+      <button class="comic-close" aria-label="关闭对比" @click="modal?.close()"><AppIcon name="close" /></button>
+    </header>
+    <div v-if="candidate?.book && candidate.chapter" class="confirm">
+      <h3>{{ candidate.book.work.title }}</h3>
+      <p>当前读到 {{ book.work.source }} · {{ chapterLabel(current) }} · 第 {{ page }} 页</p>
+      <div class="destination">
+        <label>切换至 {{ candidate.name }}
+          <select v-model="candidate.chapter" aria-label="换源目标章节">
+            <option v-for="c in candidate.book.chapters" :key="c.id" :value="c">{{ chapterLabel(c) }}</option>
+          </select>
+        </label>
+        <label>起始页<input v-model.number="start" type="number" min="1" max="2000" /></label>
+      </div>
+      <p>不同版本可能有插页或缺页，请核对章节和页码。笔记和下载会留在原版本。</p>
+      <footer>
+        <button @click="candidate = undefined">取消</button>
+        <button @click="emit('details', candidate.book)">只看详情</button>
         <button class="primary-button" @click="confirm">确认换源</button>
-        <button @click="emit('details', candidate.book)">只看详情</button><button @click="candidate = undefined">取消</button>
-      </div>
-    </template>
+      </footer>
+    </div>
     <template v-else>
-      <div class="line">
-        <input v-model="query" aria-label="换源搜索词" type="search" />
-        <select v-model="targetId" aria-label="对比章节" @change="localSamples"><option v-for="c in book.chapters" :key="c.id" :value="c.id">{{ chapterLabel(c) }}</option></select>
-        <label>第 <input v-model.number="testPage" aria-label="对比页" min="1" max="2000" type="number" /> 页</label>
-        <button @click="localSamples">本地比较</button><button class="primary-button" :disabled="!query.trim()" @click="compare">联网比较并测速</button>
-      </div>
-      <div class="line">
+      <form class="sample-picker" @submit.prevent="compare">
+        <label>作品名<input v-model="query" aria-label="换源搜索词" type="search" /></label>
+        <label>对比章节<select v-model="targetId" aria-label="对比章节" @change="localSamples">
+          <option v-for="c in book.chapters" :key="c.id" :value="c.id">{{ chapterLabel(c) }}</option>
+        </select></label>
+        <label>页码<input v-model.number="testPage" aria-label="对比页" min="1" max="2000" type="number" /></label>
+        <div class="run">
+          <button type="button" @click="localSamples">本地比较</button>
+          <button type="submit" class="primary-button" :disabled="!query.trim()">联网比较并测速</button>
+        </div>
+      </form>
+      <div class="criteria">
         <select :value="store.state.mode" aria-label="推荐偏好" @change="store.save({ mode: ($event.target as HTMLSelectElement).value as typeof store.state.mode })">
           <option value="balanced">综合推荐</option><option value="quality">画质优先</option><option value="speed">速度优先</option>
         </select>
         <label><input type="checkbox" :checked="store.state.includeDex" @change="store.save({ includeDex: !store.state.includeDex })" /> 包含 MangaDex</label>
-        <small>综合按像素 60%、单页速度 40% 计算。测速不含目录和解码，比较不改变阅读进度。</small>
+        <small>{{ store.state.mode === "balanced" ? "像素 60% · 单页速度 40%" : store.state.mode === "quality" ? "按图片像素推荐" : "按单页速度推荐" }}，对比不改变阅读进度。</small>
       </div>
-      <p v-if="!rows.length">没有匹配的本地下载。可联网比较已启用的漫画来源。</p>
-      <article v-for="row in rows" :key="row.id">
-        <b>{{ row.name }} <small v-if="row.taskId">本地</small></b>
-        <select v-if="row.matches.length" :aria-label="row.name + ' 作品'" :disabled="row.loading" :value="row.book?.work.itemId ?? ''" @change="run(row, row.matches.find((w) => w.itemId === ($event.target as HTMLSelectElement).value))">
-          <option disabled value="">选择作品</option><option v-for="work in row.matches" :key="work.itemId" :value="work.itemId">{{ work.title }} #{{ work.itemId }}</option>
-        </select>
-        <select v-if="row.book" :value="row.chapter?.id ?? ''" :aria-label="row.name + ' 章节'" :disabled="row.loading" @change="selectChapter(row, $event)">
-          <option disabled value="">选择章节</option><option v-for="c in row.book.chapters" :key="c.id" :value="c.id">{{ chapterLabel(c) }}</option>
-        </select>
-        <span v-if="row.loading">正在检查…</span><small v-if="row.message">{{ row.message }}</small>
-        <template v-if="row.sample">
-          <span>{{ row.sample.width }} × {{ row.sample.height }} <template v-if="row.sample.speed"> · {{ (row.sample.speed / 1048576).toFixed(2) }} MiB/s</template></span>
-          <strong v-if="best === row && sampleRows.length > 1">推荐</strong>
-        </template>
-        <button v-if="row.chapter || row.taskId && row.sample" :disabled="row.loading" @click="choose(row)">{{ row.taskId ? "打开本地版" : "选用此源" }}</button>
-      </article>
-      <template v-if="first">
-        <div class="line">
-          <select v-for="side in ['左','右']" :key="side" :value="side === '左' ? first.row.id : second?.row.id" :aria-label="side + '侧来源'"
-            @change="side === '左' ? left = ($event.target as HTMLSelectElement).value : right = ($event.target as HTMLSelectElement).value">
-            <option v-for="s in sampleRows" :key="s.row.id" :value="s.row.id">{{ s.row.name }}{{ s.row.taskId ? " · 本地" : "" }}</option>
-          </select>
-          <label>放大 <input v-model.number="zoom" type="range" min="1" max="4" step=".1" /></label>
-          <label v-if="second">分界 <input v-model.number="split" type="range" min="0" max="100" /></label>
-        </div>
-        <div class="zoom" @pointerdown="panStart" @pointermove="panMove" @lostpointercapture="drag = undefined" @dragstart.prevent @wheel.ctrl.prevent="zoom = Math.max(1, Math.min(4, zoom - $event.deltaY / 500))">
-          <div :style="{ width: zoom * 100 + '%' }">
-            <img :src="first.url" :alt="first.row.name" />
-            <img v-if="second" class="overlay" :src="second.url" :alt="second.row.name" :style="{ clipPath: 'inset(0 0 0 ' + split + '%)' }" />
-            <i v-if="second" :style="{ left: split + '%' }"></i>
+      <div class="comparison" :class="{ populated: first }">
+        <section class="versions" aria-label="各来源结果">
+          <p v-if="!rows.length" class="no-samples">没有匹配的本地下载。可联网比较已启用的来源。</p>
+          <article v-for="row in rows" :key="row.id" :class="{ preferred: best === row && sampleRows.length > 1 }">
+            <div class="row-heading">
+              <b>{{ row.name }}</b>
+              <small v-if="row.taskId">本地</small>
+              <small v-else-if="row.id === book.work.configId">当前来源</small>
+              <strong v-if="best === row && sampleRows.length > 1"><AppIcon name="check" :size="14" />推荐</strong>
+            </div>
+            <div v-if="row.matches.length || row.book" class="selectors">
+              <select v-if="row.matches.length" :aria-label="row.name + ' 作品'" :disabled="row.loading" :value="row.book?.work.itemId ?? ''"
+                @change="run(row, row.matches.find((w) => w.itemId === ($event.target as HTMLSelectElement).value))">
+                <option disabled value="">选择作品</option>
+                <option v-for="work in row.matches" :key="work.itemId" :value="work.itemId">{{ work.title }} #{{ work.itemId }}</option>
+              </select>
+              <select v-if="row.book" :value="row.chapter?.id ?? ''" :aria-label="row.name + ' 章节'" :disabled="row.loading" @change="selectChapter(row, $event)">
+                <option disabled value="">选择章节</option><option v-for="c in row.book.chapters" :key="c.id" :value="c.id">{{ chapterLabel(c) }}</option>
+              </select>
+            </div>
+            <div class="measurements">
+              <small v-if="row.loading" role="status">正在检查…</small>
+              <small v-else-if="row.message" class="failure">{{ row.message }}</small>
+              <span v-else-if="row.sample">{{ row.sample.width }} × {{ row.sample.height }} <template v-if="row.sample.speed"> · {{ (row.sample.speed / 1048576).toFixed(2) }} MiB/s</template></span>
+              <button v-if="row.chapter || row.taskId && row.sample" :disabled="row.loading" @click="choose(row)">{{ row.taskId ? "打开本地版" : "选用此源" }}</button>
+            </div>
+          </article>
+        </section>
+        <section v-if="first" ref="preview" class="sample-preview" aria-label="同页预览">
+          <div class="sources">
+            <template v-for="side in ['左','右']" :key="side">
+              <label v-if="side === '左' || second">{{ second ? side : "来源" }}
+                <select :aria-label="side + '侧来源'" :value="side === '左' ? first.row.id : second?.row.id"
+                  @change="chooseSide(side, ($event.target as HTMLSelectElement).value)">
+                  <option v-for="s in sampleRows" :key="s.row.id" :value="s.row.id">{{ s.row.name }}{{ s.row.taskId ? " · 本地" : "" }}</option>
+                </select>
+              </label>
+            </template>
           </div>
-        </div>
-      </template>
+          <div class="zoom" @pointerdown="panStart" @pointermove="panMove" @lostpointercapture="drag = undefined" @dragstart.prevent
+            @wheel.ctrl.prevent="zoom = Math.max(1, Math.min(4, zoom - $event.deltaY / 500))">
+            <div class="sheet" :style="{ width: zoom * 100 + '%', '--ratio': first.width / first.height, '--zoom': zoom }">
+              <img :src="first.url" :alt="first.row.name" />
+              <img v-if="second" class="overlay" :src="second.url" :alt="second.row.name" :style="{ clipPath: 'inset(0 0 0 ' + split + '%)' }" />
+              <i v-if="second" :style="{ left: split + '%' }" aria-hidden="true" @pointerdown.stop="($event.currentTarget as HTMLElement).setPointerCapture($event.pointerId)" @pointermove.stop="moveSplit">
+                <AppIcon name="split" :size="16" />
+              </i>
+            </div>
+          </div>
+          <div class="sliders">
+            <label>放大<input v-model.number="zoom" type="range" min="1" max="4" step=".1" /><output>{{ Math.round(zoom * 100) }}%</output></label>
+            <label v-if="second">分界<input v-model.number="split" type="range" min="0" max="100" /></label>
+          </div>
+        </section>
+      </div>
     </template>
   </dialog>
 </template>
+
 <style scoped>
-.compare { margin:auto; width:min(1060px,96vw); max-height:94dvh; padding:20px; overflow:auto; background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:18px }
-.compare::backdrop { background:#18131ee6 }
-header,.line,article,label { display:flex; flex-wrap:wrap; align-items:center; gap:9px }
-header { justify-content:space-between }
-h2 { margin:0; font-size:1.2rem }
-.line,p { margin:14px 0 }
-article { border-top:1px solid var(--border); padding:10px 0 }
-b { min-width:95px }
-strong { color:var(--green) }
-select,input:not([type=range],[type=checkbox]) { background:var(--surface-2); color:inherit; padding:7px; border:1px solid var(--border); border-radius:9px; max-width:min(195px,100%) }
-input[type=number] { width:70px }
-input[type=checkbox] { width:16px; margin:0 }
-select { width:auto }
-input[type=range] { width:115px }
-.zoom { cursor:grab; overflow:auto; height:52dvh; background:#18151d; overscroll-behavior:contain }
-.zoom div { position:relative; width:100% }
+.compare { width:min(1090px,96vw); margin:auto; max-height:94vh; max-height:94dvh; overflow:auto; padding:0; background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:20px; font-size:14px; text-align:left; overscroll-behavior:contain; --pad:22px }
+.compare::backdrop { background:#100e18be }
+header,footer,.run,.criteria,.row-heading,.measurements,.sources,.sliders { display:flex; align-items:center; gap:9px }
+header { position:sticky; top:0; z-index:3; background:var(--surface); padding:13px var(--pad); border-bottom:1px solid var(--border); color:var(--accent-strong) }
+h2,h3,p { margin:0 }
+h2,h3 { font-size:18px; color:var(--text-strong); overflow-wrap:anywhere }
+small,p { color:var(--text-muted); font-size:12px; line-height:1.65 }
+.sample-picker { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,1fr) 92px auto; align-items:end; gap:12px; padding:17px var(--pad) 12px }
+label { font-size:12px; gap:6px; color:var(--text-muted) }
+input:not([type=range],[type=checkbox]),select { width:100%; min-width:0; height:38px; padding:6px 10px; background:var(--surface-2); color:var(--text-strong); font-size:14px; border-radius:9px; text-overflow:ellipsis }
+.run button,footer button { white-space:nowrap; min-height:38px; font-size:13px; padding:8px 13px }
+.criteria { flex-wrap:wrap; padding:0 var(--pad) 15px; gap:9px 16px; border-bottom:1px solid var(--border) }
+.criteria label,.sources label,.sliders label { display:flex; align-items:center; gap:8px }
+.criteria select { width:auto; font-size:13px; height:34px }
+input[type=checkbox] { width:15px; height:15px; margin:0 }
+.criteria small { margin-left:auto }
+.comparison { display:grid; padding:var(--pad); gap:18px; background:var(--surface-2); grid-template-columns:minmax(0,1fr) }
+.comparison.populated { grid-template-columns:minmax(312px,37%) minmax(0,1fr) }
+.versions { display:grid; gap:10px; align-content:start }
+.no-samples { text-align:center; padding:28px 0; font-size:14px }
+article { display:grid; gap:10px; background:var(--surface); padding:14px; border-radius:13px; border:1px solid var(--border); min-width:0 }
+.preferred { border-color:var(--accent) }
+.row-heading b { color:var(--text-strong); overflow-wrap:anywhere }
+.row-heading strong { display:inline-flex; gap:3px; align-items:center; font-size:12px; color:var(--green); background:var(--success-bg); padding:3px 8px; border-radius:6px; margin-left:auto; flex:none }
+.selectors { display:grid; grid-template-columns:minmax(0,1fr) minmax(103px,34%); gap:8px }
+.selectors select:only-child { grid-column:1/-1 }
+.selectors select,.sources select { font-size:13px; height:34px; padding:4px 6px }
+.measurements { font-variant-numeric:tabular-nums; font-size:12px; color:var(--text-muted); flex-wrap:wrap; overflow-wrap:anywhere }
+.measurements button { background:var(--accent-soft); color:var(--accent-deep); border:none; margin-left:auto; font-size:12px; min-height:32px; white-space:nowrap; padding:7px 11px }
+.failure { color:var(--amber) }
+.see-sample { display:none }
+.sample-preview { scroll-margin-top:65px; display:grid; gap:10px; align-content:start; min-width:0 }
+.sources label,.sliders label { flex:1; white-space:nowrap; min-width:0 }
+.sources select { flex:1; background:var(--surface) }
+.zoom { --height:clamp(280px,94vh - 342px,650px); cursor:grab; overflow:auto; height:var(--height); background:#1c1c25; border-radius:12px; overscroll-behavior:contain; user-select:none }
+.sheet { position:relative; margin:auto; width:100%; max-width:calc(var(--height) * var(--ratio) * var(--zoom,1)) }
 img { display:block; width:100% }
-.overlay,i { position:absolute; top:0; left:0 }
-i { height:100%; width:2px; background:var(--accent); pointer-events:none }
+.overlay { position:absolute; top:0; left:0 }
+.sheet i { position:absolute; top:0; height:100%; width:24px; transform:translateX(-50%); cursor:ew-resize; touch-action:none; display:grid; place-items:center; background:linear-gradient(90deg,transparent 11px,var(--accent) 11px 13px,transparent 13px) }
+.sheet i svg { box-sizing:content-box; padding:6px; color:var(--accent-contrast); background:var(--accent-strong); border-radius:50%; box-shadow:var(--shadow-lift); pointer-events:none }
+.sliders { gap:15px; min-height:34px }
+.sliders input { accent-color:var(--accent-strong); min-width:0; margin:0; padding:0; background:none; border:none; flex:1 }
+.sliders output { color:var(--text-strong); width:34px; font-variant-numeric:tabular-nums }
+.confirming { width:min(485px,94vw) }
+.confirm { display:grid; gap:13px; padding:var(--pad) }
+.confirm p { font-size:13px }
+.destination { display:grid; grid-template-columns:minmax(0,1fr) 90px; gap:12px; background:var(--surface-2); padding:14px; border-radius:12px }
+.destination :is(input,select) { background:var(--surface) }
+footer { justify-content:end; flex-wrap:wrap }
+@media(min-width:801px) {
+  .populated .versions { max-height:clamp(370px,94vh - 255px,740px); overflow:auto; padding-right:4px }
+}
+@media(max-width:800px) {
+  .compare { --pad:14px }
+  .comparison.populated { grid-template-columns:minmax(0,1fr) }
+  .see-sample { display:inline-flex; margin-left:auto; padding:6px 9px; font-size:12px; color:var(--accent-deep); background:var(--accent-soft); border:none }
+  .see-sample + .comic-close { margin-left:0 }
+  .sample-picker { grid-template-columns:minmax(0,1fr) 86px; gap:9px; padding-top:12px }
+  .sample-picker label:first-child,.run { grid-column:1/-1 }
+  .run button { flex:1 1 auto }
+  .criteria small { width:100%; font-size:11px }
+  .criteria { gap:8px }
+  .zoom { --height:55vh }
+  .sliders label { gap:5px }
+  header { padding-block:9px }
+}
+@media(max-width:500px) {
+  .compare { width:100%; height:100%; max-width:none; max-height:none; border-radius:0; border:0 }
+  .compare.confirming { width:94vw; height:auto; max-height:92%; border-radius:17px }
+  .selectors { grid-template-columns:minmax(0,1fr) 103px }
+  footer button { padding:7px 10px }
+}
 </style>

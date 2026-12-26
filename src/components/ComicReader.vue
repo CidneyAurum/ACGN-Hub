@@ -9,6 +9,7 @@ import { useSourceConfigStore } from "@/stores/source-config";
 import { useComicReader } from "@/stores/comic-reader";
 import { comicConfig, comicPages, onlineImage, type ComicBook, type PageImage } from "@/infrastructure/manga/comic-pages";
 import { comicError } from "@/infrastructure/manga/comic-catalogue";
+import AppIcon from "./AppIcon.vue";
 import ComicNotes from "./ComicNotes.vue";
 import ComicCompare from "./ComicCompare.vue";
 
@@ -43,7 +44,39 @@ const index = computed(() => sequence.value.findIndex((r) => r.id === current.va
 const isInitial = computed(() => comicKey(book.value.work) === comicKey(props.initial.work));
 let controller = new AbortController();
 let retry = () => {};
-let touch: number | undefined;
+let touch: { x: number; y: number } | undefined;
+const focus = ref(false);
+const options = ref(false);
+const previewPage = ref<number>();
+const displayPage = computed(() => previewPage.value ?? page.value);
+const pagePercent = computed(() => pageCount.value > 1 ? (displayPage.value - 1) / (pageCount.value - 1) * 100 : 0);
+const lastPage = computed(() => page.value >= pageCount.value && index.value === sequence.value.length - 1);
+
+function toggleFocus() {
+  options.value = false;
+  focus.value = !focus.value;
+  stage.value?.focus({ preventScroll: true });
+}
+function escape(event: Event) {
+  if (!options.value && !focus.value) return;
+  event.preventDefault();
+  if (options.value) options.value = false;
+  else toggleFocus();
+}
+function tap(event: MouseEvent) {
+  if (options.value) { options.value = false; return; }
+  if (!image.value || busy.value || !stage.value) return;
+  const x = event.clientX / stage.value.clientWidth;
+  if (x < .25 || x > .75) change((x < .25) !== reverse.value ? -1 : 1);
+  else toggleFocus();
+}
+function jump(event: Event) {
+  const field = event.target as HTMLInputElement;
+  const number = Number(field.value);
+  field.value = String(page.value);
+  previewPage.value = undefined;
+  if (number !== page.value) void open(book.value, current.value, number);
+}
 
 function toggleFavorite() {
   const rest = store.state.favorites.filter((w) => comicKey(w) !== comicKey(book.value.work));
@@ -60,6 +93,7 @@ watch(() => configValid(book.value), (valid) => {
 
 async function open(target: ComicBook, chapter: ResourceItem, requested: number, refresh = false) {
   compare.value = false;
+  options.value = false; previewPage.value = undefined;
   controller.abort();
   controller = new AbortController();
   const signal = controller.signal;
@@ -104,6 +138,11 @@ function adjacent(delta: number) {
   if (item) void open(book.value, item, 1);
 }
 function keydown(event: KeyboardEvent) {
+  // Some WebViews send a non-cancelable dialog cancel event on a second Escape.
+  if (event.key === "Escape" && (options.value || focus.value)) {
+    escape(event);
+    return;
+  }
   if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement || event.altKey || event.ctrlKey || event.metaKey) return;
   if (["ArrowRight","ArrowLeft","PageDown","PageUp"].includes(event.key)) {
     event.preventDefault();
@@ -112,8 +151,9 @@ function keydown(event: KeyboardEvent) {
 }
 function swipe(event: TouchEvent) {
   if (touch === undefined) return;
-  const dx = event.changedTouches[0].clientX - touch;
-  if (Math.abs(dx) > 64) change(dx < 0 !== reverse.value ? 1 : -1);
+  const dx = event.changedTouches[0].clientX - touch.x;
+  const dy = event.changedTouches[0].clientY - touch.y;
+  if (Math.abs(dx) > 64 && Math.abs(dx) > Math.abs(dy) * 1.4) change(dx < 0 !== reverse.value ? 1 : -1);
   touch = undefined;
 }
 function local(id: string) {
@@ -128,63 +168,142 @@ onMounted(() => {
 onBeforeUnmount(() => { controller.abort(); image.value?.release(); });
 </script>
 <template>
-  <dialog ref="modal" class="online-comic" aria-label="在线漫画阅读器" @close="emit('close')" @keydown="keydown">
-    <header>
-      <button @click="modal?.close()">← 返回</button>
-      <strong>{{ book.work.title }} <small>{{ book.work.source }}</small></strong>
-      <button :aria-pressed="favorite" @click="toggleFavorite">{{ favorite ? "已收藏" : "收藏此版" }}</button>
-      <button :disabled="busy" @click="compare = true">画质对比 / 换源</button>
-      <button @click="notes = true">私人笔记</button>
-      <button v-if="!download || !isInitial" @click="details(book)">详情与下载</button>
-      <button v-if="download && isInitial" :disabled="busy" @click="download(current); modal?.close()">下载本话</button>
-    </header>
-    <main ref="stage" :aria-busy="busy" @touchstart.passive="touch = $event.touches.length === 1 ? $event.touches[0].clientX : undefined" @touchend.passive="swipe">
-      <img v-if="image" :style="{ filter: store.filter }" :class="{ wide: fitWidth }" :src="image.url" :alt="chapterLabel(current) + ' 第 ' + page + ' 页'" draggable="false" />
-      <div v-if="busy" class="status" role="status">正在读取漫画…</div>
-      <div v-else-if="error" class="status" role="alert">{{ error }} <button @click="retry()">重试</button></div>
-      <div v-else-if="store.error || message" class="status" role="status">{{ store.error || message }}</div>
-    </main>
-    <footer>
-      <button :disabled="busy || index <= 0" @click="adjacent(-1)">上一章</button>
-      <select aria-label="在线章节" :value="current.id" :disabled="busy" @change="select"><option v-for="c in book.chapters" :key="c.id" :value="c.id">{{ chapterLabel(c) }}</option></select>
-      <button :disabled="busy || index >= sequence.length - 1" @click="adjacent(1)">下一章</button>
-      <div class="paging"><button :disabled="busy || page <= 1" @click="change(-1)">上一页</button>
-        <input aria-label="在线页码" :value="page" min="1" :max="pageCount || 1" type="number" :disabled="busy || !pageCount" @change="open(book, current, Number(($event.target as HTMLInputElement).value))" />
-        <span>/ {{ pageCount || '…' }}</span>
-        <button :disabled="busy || !image || page === pageCount && index === sequence.length - 1" @click="change(1)">{{ image && page === pageCount && index < sequence.length - 1 ? "接读下一章" : "下一页" }}</button>
+  <dialog ref="modal" class="online-comic" :class="{ focused: focus }" aria-label="在线漫画阅读器"
+    @close="emit('close')" @cancel="escape" @keydown="keydown">
+    <header v-show="!focus" class="reader-top">
+      <button aria-label="返回" title="返回" class="reader-back" @click="modal?.close()"><AppIcon name="back" /></button>
+      <div class="reader-title">
+        <strong :title="book.work.title">{{ book.work.title }}</strong>
+        <small>{{ book.work.source }} · {{ chapterLabel(current) }}</small>
       </div>
-      <select aria-label="画面增强" :value="store.state.filter" @change="store.save({ filter: ($event.target as HTMLSelectElement).value as keyof typeof imageFilters })">
-        <option v-for="(_, name) in imageFilters" :key="name">{{ name }}</option>
-      </select>
-      <button @click="fitWidth = !fitWidth">{{ fitWidth ? "适合高度" : "适合宽度" }}</button>
-      <button :aria-pressed="reverse" @click="reverse = !reverse">{{ reverse ? '右翻左' : '左翻右' }}</button>
+      <nav aria-label="漫画工具" @click="options = false">
+        <button :aria-pressed="favorite" :title="favorite ? '取消收藏' : '收藏此版'" :aria-label="favorite ? '已收藏' : '收藏此版'" @click="toggleFavorite">
+          <AppIcon name="bookmark" :size="18" /><span>{{ favorite ? "已收藏" : "收藏此版" }}</span>
+        </button>
+        <button title="画质对比 / 换源" aria-label="画质对比 / 换源" :disabled="busy" @click="compare = true"><AppIcon name="split" :size="19" /><span>画质对比 / 换源</span></button>
+        <button title="私人笔记" aria-label="私人笔记" @click="notes = true"><AppIcon name="note" :size="18" /><span>私人笔记</span></button>
+        <button v-if="!download || !isInitial" class="reader-download" aria-label="详情与下载" title="详情与下载" @click="details(book)"><AppIcon name="download" :size="18" /><span>详情与下载</span></button>
+        <button v-else class="reader-download" aria-label="下载本话" title="下载本话" :disabled="busy" @click="download(current); modal?.close()"><AppIcon name="download" :size="18" /><span>下载本话</span></button>
+      </nav>
+    </header>
+    <main ref="stage" class="comic-canvas" tabindex="-1" :aria-busy="busy" aria-label="漫画画面" @click="tap"
+      @touchstart.passive="touch = $event.touches.length === 1 ? { x: $event.touches[0].clientX, y: $event.touches[0].clientY } : undefined"
+      @touchend.passive="swipe" @touchcancel="touch = undefined">
+      <img v-if="image" :style="{ filter: store.filter }" :class="{ wide: fitWidth }" :src="image.url" :alt="chapterLabel(current) + ' 第 ' + page + ' 页'" draggable="false" />
+      <div v-if="busy" class="read-status" role="status">正在读取漫画…</div>
+      <div v-else-if="error" class="read-status" role="alert" @click.stop>{{ error }} <button @click="retry()">重试</button></div>
+      <div v-else-if="store.error || message" class="read-status" role="status">{{ store.error || message }}</div>
+    </main>
+    <button v-if="focus" class="exit-focus" title="显示工具栏" aria-label="显示工具栏" @click="toggleFocus">
+      <AppIcon name="focus" :size="16" />{{ page }} / {{ pageCount }}
+    </button>
+    <footer v-show="!focus" class="reader-bottom">
+      <div class="chapter-switch">
+        <button aria-label="上一章" title="上一章" :disabled="busy || index <= 0" @click="adjacent(-1)"><AppIcon name="left" :size="17" /></button>
+        <select aria-label="在线章节" :title="chapterLabel(current)" :value="current.id" :disabled="busy" @change="select">
+          <option v-for="c in book.chapters" :key="c.id" :value="c.id">{{ chapterLabel(c) }}</option>
+        </select>
+        <button aria-label="下一章" title="下一章" :disabled="busy || index >= sequence.length - 1" @click="adjacent(1)"><AppIcon name="right" :size="17" /></button>
+      </div>
+      <div class="paging">
+        <button :disabled="busy || page <= 1" title="上一页" aria-label="上一页" @click="change(-1)">
+          <AppIcon name="left" :size="18" /><span>上一页</span>
+        </button>
+        <div class="page-number">
+          <input aria-label="在线页码" :value="displayPage" min="1" :max="pageCount || 1" type="number" inputmode="numeric" :disabled="busy || !pageCount" @change="jump" @keydown.enter="($event.target as HTMLInputElement).blur()" />
+          <span>/ {{ pageCount || '…' }}</span>
+        </div>
+        <button :disabled="busy || !image || lastPage" :aria-label="image && page === pageCount && !lastPage ? '接读下一章' : '下一页'" @click="change(1)">
+          <span>{{ image && page === pageCount && !lastPage ? "接读下一章" : "下一页" }}</span><AppIcon name="right" :size="18" />
+        </button>
+      </div>
+      <div class="reader-settings">
+        <select class="enhance" aria-label="画面增强" :value="store.state.filter" @change="store.save({ filter: ($event.target as HTMLSelectElement).value as keyof typeof imageFilters })">
+          <option v-for="(_, name) in imageFilters" :key="name">{{ name }}</option>
+        </select>
+        <button aria-label="阅读设置" title="阅读设置" :aria-expanded="options" @click="options = !options"><AppIcon name="sliders" :size="19" /></button>
+        <button title="隐藏工具栏" aria-label="隐藏工具栏" @click="toggleFocus"><AppIcon name="focus" :size="19" /></button>
+        <section v-if="options" aria-label="漫画阅读设置" class="preferences">
+          <strong>阅读设置</strong>
+          <label>画面大小<select v-model="fitWidth"><option :value="false">适合高度</option><option :value="true">适合宽度</option></select></label>
+          <label>翻页方向<select v-model="reverse"><option :value="false">从左到右</option><option :value="true">从右到左</option></select></label>
+          <small>点击画面两侧翻页，点击中间隐藏或显示工具栏。</small>
+        </section>
+      </div>
+      <input type="range" class="page-progress" aria-label="漫画阅读进度" :aria-valuetext="'第 ' + displayPage + ' 页'"
+        min="1" :max="pageCount || 1" :value="displayPage" :disabled="busy || pageCount < 2"
+        :style="{ '--position': pagePercent + '%' }" @input="previewPage = Number(($event.target as HTMLInputElement).value)"
+        @change="jump" @pointercancel="previewPage = undefined" />
     </footer>
     <ComicCompare v-if="compare" :book="book" :current="current" :page="page" @close="compare = false" @switch="open" @local="local" @details="details" />
     <ComicNotes v-if="notes" :location="comicLocation(position)" @close="notes = false" />
   </dialog>
 </template>
+
 <style scoped>
-.online-comic { position:fixed; inset:0; width:100%; height:100%; max-width:none; max-height:none; margin:0; padding:0; border:0; background:var(--surface); color:var(--text); overflow:hidden }
+.online-comic { position:fixed; inset:0; width:100%; height:100%; max-width:none; max-height:none; margin:0; padding:0; border:0; background:var(--surface); color:var(--text); overflow:hidden; --edge:clamp(14px,1.7vw,32px) }
 .online-comic[open] { display:flex; flex-direction:column }
-header,footer,.paging { display:flex; gap:7px; flex-wrap:wrap; align-items:center }
-header,footer { padding:10px 16px }
-strong { margin-right:auto; max-width:48vw; text-overflow:ellipsis; white-space:nowrap; overflow:hidden }
-small { color:var(--text-muted) }
-main { background:#16151c; overflow:auto; flex:1; min-height:0; display:flex; flex-direction:column; align-items:center; position:relative; overscroll-behavior:contain }
-main img { display:block; max-width:100%; height:100%; object-fit:contain; flex:none }
-main img.wide { width:min(100%,1280px); height:auto }
-.status { position:fixed; top:40%; padding:14px 20px; border-radius:14px; max-width:min(95vw,470px); background:var(--surface); box-shadow:0 4px 24px #0004 }
-footer { justify-content:center }
-.paging { margin:0 auto }
-input,select { max-width:185px; border-radius:9px; padding:8px; font:inherit; color:var(--text); background:var(--surface-2); border:1px solid var(--border) }
-input { width:66px }
-select { width:auto }
-button[aria-pressed=true] { color:var(--accent-deep); background:var(--accent-soft) }
-@media (max-width:700px) {
-  header,footer { padding:6px; gap:4px }
-  header button,footer button,select { padding:6px; font-size:.78rem; min-height:34px }
-  strong { max-width:68vw; flex:1 1 65% }
-  .paging { width:100%; order:-1; justify-content:center }
-  select { max-width:36vw }
+.reader-top,.reader-top nav,.reader-bottom,.chapter-switch,.paging,.page-number,.reader-settings { display:flex; align-items:center; gap:8px }
+.reader-top,.reader-bottom { flex:none; padding:10px var(--edge); background:var(--surface); gap:16px }
+.reader-top { padding-top:calc(10px + env(safe-area-inset-top, 0px)); min-height:60px }
+.reader-top nav { gap:5px; flex:none }
+.reader-title { min-width:0; flex:1; display:grid; gap:3px; font-size:15px }
+.reader-title strong,.reader-title small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.reader-title strong { color:var(--text-strong) }
+.reader-title small { font-size:12px; color:var(--text-muted) }
+.reader-top button,.reader-bottom button { min-height:36px; padding:8px 10px; border:0; background:none; flex:none }
+.reader-top button.reader-download,.reader-top button[aria-pressed=true],.reader-bottom button[aria-expanded=true] { background:var(--accent-soft); color:var(--accent-deep) }
+.reader-top button[aria-pressed=true] svg { fill:currentColor }
+.reader-top .reader-back { width:38px; height:38px; border-radius:12px; background:var(--surface-raised); color:var(--accent-deep) }
+.comic-canvas { background:#17171e; overflow:auto; flex:1; min-height:0; display:flex; flex-direction:column; align-items:center; overscroll-behavior:contain; outline:none; user-select:none; cursor:pointer; touch-action:pan-y pinch-zoom }
+.comic-canvas img { display:block; width:100%; height:100%; object-fit:contain; flex:none }
+.comic-canvas img.wide { width:min(100%,1280px); height:auto; margin-block:auto }
+.read-status,.exit-focus { position:fixed; color:white; background:#25252eeb; border:1px solid #ffffff25; border-radius:12px; font-size:14px }
+.read-status { top:50%; transform:translateY(-50%); align-self:center; padding:14px 20px; max-width:min(92vw,450px); text-align:center; overflow-wrap:anywhere }
+.read-status button { margin-left:6px }
+.exit-focus { right:14px; bottom:14px; opacity:.8; padding:7px 12px; font-size:12px; font-variant-numeric:tabular-nums }
+.reader-bottom { position:relative; display:grid; grid-template-columns:1fr auto 1fr; padding-top:14px; padding-bottom:calc(11px + env(safe-area-inset-bottom,0px)); gap:8px }
+.reader-bottom select,.page-number input { font-size:13px; padding:7px; width:auto; max-width:100%; min-width:0; height:36px; border:1px solid var(--border); background:var(--surface-2); border-radius:9px; text-overflow:ellipsis }
+.chapter-switch { gap:2px; min-width:0 }
+.chapter-switch select { max-width:180px; width:auto; min-width:0 }
+.reader-settings { justify-content:end }
+.page-number { font-size:13px; color:var(--text-muted); font-variant-numeric:tabular-nums; white-space:nowrap }
+.page-number input { appearance:textfield; width:54px; text-align:center; font-weight:650 }
+.page-number input::-webkit-inner-spin-button,.page-number input::-webkit-outer-spin-button { appearance:none }
+.paging button { color:var(--accent-deep); background:var(--accent-soft) }
+.preferences { position:absolute; z-index:1; width:min(285px,92vw); right:var(--edge); bottom:calc(100% + 12px); max-height:calc(100dvh - 135px); overflow:auto; display:grid; gap:12px; padding:18px; border:1px solid var(--border); border-radius:15px; box-shadow:0 10px 40px #150f2c44; background:var(--surface); font-size:14px }
+.preferences label { grid-template-columns:1fr 1.5fr; align-items:center }
+.preferences small { font-size:12px; color:var(--text-muted); line-height:1.65 }
+.page-progress { position:absolute; top:-9px; left:0; margin:0; border:0; border-radius:0; cursor:pointer; appearance:none; background:transparent; box-shadow:none; height:20px; padding:0 }
+.page-progress::-webkit-slider-runnable-track { height:4px; background:linear-gradient(to right, var(--accent) var(--position),var(--border-strong) var(--position)) }
+.page-progress::-webkit-slider-thumb { appearance:none; height:12px; width:12px; margin-top:-4px; border-radius:50%; background:var(--accent-strong); box-shadow:0 0 0 2px var(--surface) }
+@media (max-width:900px), (max-height:500px) {
+  .reader-top button span,.paging button span { display:none }
+  .reader-top,.reader-bottom { gap:8px; padding:6px 12px }
+  .reader-bottom { padding-top:9px }
+  .reader-top { min-height:50px }
+  .reader-top nav,.reader-settings { gap:3px }
+  .reader-top button,.reader-bottom button { padding:6px; min-width:36px }
+  .reader-title { font-size:14px }
+  .chapter-switch select { max-width:122px }
+}
+@media(max-width:620px) {
+  .reader-bottom { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px; padding:9px 7px calc(6px + env(safe-area-inset-bottom,0px)) }
+  .reader-top { padding:calc(6px + env(safe-area-inset-top,0px)) 6px 6px; gap:5px }
+  .reader-top nav { gap:0 }
+  .reader-top .reader-back { width:33px; min-width:33px; height:36px }
+  .paging { order:-1; justify-content:center; width:100%; gap:12px }
+  .paging button { min-width:76px }
+  .paging button span { display:inline }
+  .chapter-switch { flex:1 1 110px; min-width:0 }
+  .chapter-switch select { flex:1 }
+  .reader-settings .enhance { width:84px }
+  .preferences { max-height:calc(100dvh - 180px) }
+}
+@media(max-width:365px) {
+  .reader-top button,.reader-bottom button { min-width:32px; padding:4px }
+  .reader-settings .enhance { width:72px }
+  .reader-settings { gap:1px }
+  .paging { gap:5px }
 }
 </style>
