@@ -250,7 +250,7 @@ onBeforeUnmount(dispose);
             <option v-for="c in candidate.book.chapters" :key="c.id" :value="c">{{ chapterLabel(c) }}</option>
           </select>
         </label>
-        <label>起始页<input v-model.number="start" type="number" min="1" :max="startLimit" /></label>
+        <label>起始页<input v-model.number="start" inputmode="numeric" enterkeyhint="done" type="number" min="1" :max="startLimit" /></label>
       </div>
       <p v-if="!validStart" class="failure" role="alert">请输入 1 到 {{ startLimit }} 之间的整数页码。</p>
       <p v-else-if="page > startLimit" class="failure" role="status">目标章节只有 {{ startLimit }} 页，请确认起始页。</p>
@@ -268,7 +268,7 @@ onBeforeUnmount(dispose);
         <label>对比章节<select v-model="targetId" aria-label="对比章节" @change="localSamples">
           <option v-for="c in book.chapters" :key="c.id" :value="c.id">{{ chapterLabel(c) }}</option>
         </select></label>
-        <label>页码<input v-model.number="testPage" aria-label="对比页" required min="1" max="2000" type="number" /></label>
+        <label>页码<input v-model.number="testPage" aria-label="对比页" inputmode="numeric" enterkeyhint="search" required min="1" max="2000" type="number" /></label>
         <div class="run">
           <button v-if="chineseOnly" type="submit" class="primary-button" :disabled="!!adding || !query.trim() || (needSource && !suggestion)">
             {{ needSource && suggestion ? "启用 " + suggestion.name + " 并搜索" : "搜索中文版" }}
@@ -425,8 +425,13 @@ footer { justify-content:end; flex-wrap:wrap }
 }
 @media(max-width:500px) {
   .compare { width:100%; height:100%; max-width:none; max-height:none; border-radius:0; border:0 }
-  .compare.confirming { width:94vw; height:auto; max-height:92%; border-radius:17px }
+  .compare.confirming { width:94vw; height:fit-content; max-height:92%; max-height:92dvh; border-radius:17px }
   .selectors { grid-template-columns:minmax(0,1fr) 103px }
+  .selectors select,.measurements button,.more-chinese button,footer button { min-height:42px }
+  .measurements .failure { flex:1 1 140px }
+  .destination { gap:8px; padding:10px; grid-template-columns:minmax(0,1fr) 78px }
+  .destination label { min-width:0 }
   footer button { padding:7px 10px }
+  .confirm { gap:10px }
 }
 </style>

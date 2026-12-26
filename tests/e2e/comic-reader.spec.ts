@@ -495,7 +495,7 @@ test("滚动遇到失败页只在成功重试后记进度，已读页仍可返�
   await expect.poll(saved).toBe(1);
 });
 
-async function openDexTranslations(page: Page, languages: string[], viewport = { width: 360, height: 720 }, englishChapter = "1") {
+async function openDexTranslations(page: Page, languages: string[], viewport = { width: 360, height: 720 }, englishChapter = "1", extra = false) {
   await page.setViewportSize(viewport);
   await page.addInitScript(() => {
     localStorage.setItem("acgn-hub.source-configs.v1", JSON.stringify([{
@@ -511,6 +511,11 @@ async function openDexTranslations(page: Page, languages: string[], viewport = {
     const data = path === "/manga" ? [work] : path.endsWith("/feed") ? languages.map((lang) => ({
       id: "first-" + lang, attributes: { translatedLanguage: lang, volume: "1", chapter: lang === "en" ? englishChapter : "1", pages: 1 },
     })) : work;
+    if (extra && Array.isArray(data) && path.endsWith("/feed")) {
+      return route.fulfill({ json: { result: "ok", data: [...data, {
+        id: "special", attributes: { translatedLanguage: "en", volume: "1", chapter: "13.5", pages: 1, title: "Extra" },
+      }] } });
+    }
     return route.fulfill({ json: { result: "ok", data } });
   });
   await page.route("https://img.example.test/**", (route) => route.fulfill({ contentType: "image/png", body: image }));
@@ -669,4 +674,49 @@ test("找中文时原站缺当前话仍能启用其他中文源，预览不改�
   await find.getByRole("button", { name: "取消" }).click();
   await find.getByRole("button", { name: "关闭对比" }).click();
   await expect(reader.locator(".reader-title")).toContainText("英文 · 第0话");
+});
+
+test("安卓窄屏换到较短译本时可直接输入页码，确认栏不溢出", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await openCatalogue(page, { pages: 5 });
+  const filter = page.getByRole("searchbox", { name: "筛选漫画章节" });
+  await filter.fill("999");
+  await expect(page.locator(".book-actions .comic-primary")).toBeDisabled();
+  await page.getByRole("button", { name: "清除章节筛选" }).click();
+  await page.getByRole("button", { name: "开始阅读" }).click();
+  const reader = page.locator(".online-comic");
+  const field = reader.getByLabel("在线页码");
+  await field.fill("5");
+  await field.press("Enter");
+  await expect(reader.locator("main img")).toHaveAttribute("alt", "第01话 第 5 页");
+  await reader.getByRole("button", { name: /画质对比/ }).click();
+  const dialog = reader.locator(".compare");
+  await expect(dialog.getByLabel("对比页")).toHaveAttribute("inputmode", "numeric");
+  await dialog.getByRole("button", { name: "联网比较并测速" }).click();
+  const choose = dialog.getByRole("button", { name: "选择起始页" });
+  await expect(choose).toBeEnabled();
+  expect(await choose.evaluate((el) => el.clientHeight)).toBeGreaterThanOrEqual(40);
+  await choose.click();
+  await expect(dialog.getByLabel("起始页")).toHaveAttribute("inputmode", "numeric");
+  await expect(dialog.getByLabel("起始页")).toHaveAttribute("max", "3");
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await dialog.getByLabel("起始页").fill("2");
+  await dialog.getByRole("button", { name: "确认换源" }).click();
+  await expect(reader.locator("main img")).toHaveAttribute("alt", "第1话 第 2 页");
+});
+
+test("手机按数字筛选不混入小数特别篇，仍能直接筛选该特别篇", async ({ page }) => {
+  await openDexTranslations(page, ["en"], { width: 360, height: 720 }, "5", true);
+  const filter = page.getByLabel("筛选漫画章节");
+  const entries = page.locator(".chapter-list button");
+  await filter.fill("5");
+  await expect(entries).toHaveCount(1);
+  await expect(entries).toContainText("第5话");
+  await filter.fill("13.5");
+  await expect(entries).toHaveCount(1);
+  await expect(entries).toContainText("第13.5话");
+  await expect(page.locator(".book-actions .comic-primary")).toContainText("第13.5话");
+  await filter.fill("Extra");
+  await expect(entries).toHaveCount(1);
+  await expect(entries).toContainText("第13.5话");
 });

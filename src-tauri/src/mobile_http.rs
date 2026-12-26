@@ -232,17 +232,7 @@ fn valid_filename(name: &str) -> Result<(), String> {
 fn destination(root: &Path, record: &Record) -> Result<PathBuf, String> {
     valid_filename(&record.filename)?;
     let directory =
-        crate::mobile_files::checked_private_path(root, &record.directory, "安卓下载目录", true)?;
-    let root = fs::canonicalize(root).map_err(|error| error.to_string())?;
-    let ancestor = safe_fs::canonical_existing_ancestor(&directory)?;
-    if !safe_fs::is_path_within(&root, &ancestor) {
-        return Err("下载目录越出应用私有目录".into());
-    }
-    fs::create_dir_all(&directory).map_err(|error| format!("创建下载目录失败：{error}"))?;
-    let directory = fs::canonicalize(directory).map_err(|error| error.to_string())?;
-    if !safe_fs::is_path_within(&root, &directory) {
-        return Err("下载目录越出应用私有目录".into());
-    }
+        crate::mobile_files::ensure_private_directory(root, &record.directory, "安卓下载目录")?;
     Ok(directory.join(&record.filename))
 }
 

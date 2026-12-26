@@ -2,11 +2,11 @@
 
 为喜欢的故事留一个位置。面向 Windows 与 Android 的动画、漫画、轻小说与 Galgame 收藏工作台，将作品发现、资源检索、下载整理和离线阅读放在一起。
 
-**[Windows x64 · 0.5.9](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.9)** · **[Android · 0.5.7](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.7)** · [English](README.en.md)
+**[Windows x64 · 0.5.9](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.9)** · **[Android · 0.5.10](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.10)** · [English](README.en.md)
 
 **Windows 0.5.9 修复目录联接下的文件创建和漫画选章问题。** 在「更多工具 → 漫画阅读」筛选话数或单行本后，阅读按钮只打开筛选范围内的章节。点「找中文」时可以预览缺号作品的首话，换到较短的译本可以重选起始页。[Windows 0.5.9 使用指南](docs/releases/v0.5.9-usage.md)
 
-**Android 0.5.7 新增漫画书架。** 从「更多 → 漫画阅读」聚合搜索、上下滚动、比较页图和换源。优先显示中文源，遇到外语章节可点「找中文」查找已有译本。支持从手机导入 CBZ / ZIP、保存私人笔记和导出备份。[漫画使用指南](docs/comic-reader.md) · [Android 0.5.7 下载](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.7)
+**Android 0.5.10 同步 Windows 0.5.9 的漫画阅读与目录修复。** 打开「更多 → 漫画阅读」，筛选章节后可直接阅读匹配话数。点「找中文」可查找其他中文源、预览首话或调整起始页。支持上下滚动、离线阅读和导入 CBZ / ZIP。[漫画使用指南](docs/comic-reader.md) · [Android 0.5.10 下载](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.10)
 
 ## 发现、收藏，再慢慢看
 

@@ -80,13 +80,14 @@ fn import_comic(
         if known.contains(&digest) {
             return Ok(serde_json::json!({ "duplicate": true }));
         }
-        let dest = root
-            .join("Library/Books/Imported")
-            .join(format!("{digest}.cbz"));
+        let directory = crate::mobile_files::ensure_private_directory(
+            root,
+            &root.join("Library/Books/Imported").to_string_lossy(),
+            "导入目录",
+        )?;
+        let dest = directory.join(format!("{digest}.cbz"));
         let dest = checked_private_path(root, &dest.to_string_lossy(), "漫画副本", true)?;
-        let directory = dest.parent().ok_or("导入目录无效")?;
-        fs::create_dir_all(directory).map_err(|_| "无法创建导入目录")?;
-        if dest.exists() {
+        if dest.try_exists().map_err(|_| "无法核对已有漫画")? {
             // A prior process may have exited between publication and registration.
             let existing = fs::File::open(&dest).map_err(|_| "无法核对已有漫画")?;
             if safe_fs::sha256_reader(existing)

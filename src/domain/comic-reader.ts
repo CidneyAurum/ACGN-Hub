@@ -51,9 +51,14 @@ export function comicLocation(position: ComicPosition): ComicLocation {
     chapterId: position.resourceId, chapter: position.chapter, page: position.page };
 }
 
+// Numbered extras are searchable, but can only be matched across sources by hand.
 export function chapterKey(label: string): string | undefined {
+  if (/番外|特別|特别|特典|附录|外传|外傳|短篇|序章|加筆|加笔|extra|special|oneshot|[上下中]篇|[(（][上下中][)）]/i.test(label.normalize("NFKC"))) return;
+  return comicUnitKey(label);
+}
+
+export function comicUnitKey(label: string): string | undefined {
   const text = label.normalize("NFKC").trim().replace(/([卷巻])(?=第?\s*\d)/g, "$1 ");
-  if (/番外|特別|特别|特典|附录|外传|外傳|短篇|序章|加筆|加笔|extra|special|oneshot|[上下中]篇|[(（][上下中][)）]/i.test(text)) return;
   const chapter = text.match(/(?:^|\s)(?:第\s*)?(\d+(?:\.\d+)?)\s*[话話章回集](?![上下中])/)
     ?? text.match(/(?:^|\s)(?:ch(?:apter)?\.?|話|话)\s*(\d+(?:\.\d+)?)(?=\s|$)/i)
     ?? text.match(/^(\d+(?:\.\d+)?)$/);
@@ -69,8 +74,8 @@ export function matchesComicChapter(label: string, filter: string): boolean {
   if (!query) return true;
   const unit = query.match(/^(?:第)?(\d+(?:\.\d+)?)([话卷章回集])?$/);
   if (!unit) return normalize(label).includes(query);
-  const key = chapterKey(label);
-  if (!key) return normalize(label).includes(query);
+  const key = comicUnitKey(label);
+  if (!key) return false;
   const [kind, number] = key.split(":");
   return Number(number) === Number(unit[1]) && (!unit[2] || kind === (unit[2] === "卷" ? "volume" : "chapter"));
 }

@@ -170,7 +170,10 @@ form select { padding-inline:12px 4px; border-left:1px solid var(--border); bord
   .chapter-list { grid-template-columns:repeat(auto-fill,minmax(78px,1fr)); gap:5px }
   .chapter-tools { margin:12px 0; gap:10px }
   .chapter-options { width:100% }
-  .chapter-options input { flex:1 }
+  .chapter-options input { flex:1; min-width:0 }
+  .chapter-options input,.chapter-options button,.chapter-list button,.chapter-languages .text-link { min-height:42px }
+  .chapter-list p { display:grid; gap:6px; justify-items:center; font-size:13px }
+  .chapter-list p .text-link { padding:8px 14px }
   .chapter-list button,.categories button { padding:9px 6px }
   .book-actions { gap:7px }
   .book-actions button { flex:1 1 auto }

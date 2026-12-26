@@ -14,7 +14,7 @@ import ComicCover from "@/components/ComicCover.vue";
 import ComicReader from "@/components/ComicReader.vue";
 import ComicNotes from "@/components/ComicNotes.vue";
 import AppIcon from "@/components/AppIcon.vue";
-import { chapterKey, chapterLabel, chapterLanguage, compactChapter, isChineseChapter, comicKey, localComicLocation, matchesComicChapter, type ComicWork } from "@/domain/comic-reader";
+import { chapterKey, comicUnitKey, chapterLabel, chapterLanguage, compactChapter, isChineseChapter, comicKey, localComicLocation, matchesComicChapter, type ComicWork } from "@/domain/comic-reader";
 import type { ResourceItem } from "@/domain/resource";
 import { useComicReader, noteMarkdown, noteKey, noteLabel, type ComicNote } from "@/stores/comic-reader";
 import { useSourceConfigStore } from "@/stores/source-config";
@@ -166,7 +166,7 @@ const startLabel = computed(() => {
   if (!first) return "无匹配章节";
   const resume = first.item.id === lastRead.value?.resourceId;
   if (narrowed.value) {
-    const unit = first.key?.split(":");
+    const unit = (first.key ?? comicUnitKey(first.label))?.split(":");
     if (unit) return (resume ? "续读" : "阅读") + (multilingual.value ? first.language + " " : "")
       + "第" + unit[1] + (unit[0] === "volume" ? "卷" : "话");
   }

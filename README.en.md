@@ -2,11 +2,11 @@
 
 A library for anime, manga, light novels and visual novels on Windows and Android. Discover works, compare sources, manage downloads and read your offline collection in one place.
 
-**[Windows x64 · 0.5.9](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.9)** · **[Android · 0.5.7](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.7)** · [中文](README.md)
+**[Windows x64 · 0.5.9](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.9)** · **[Android · 0.5.10](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.10)** · [中文](README.md)
 
 **Windows 0.5.9 fixes file creation through directory junctions and improves manga navigation.** Open More Tools → Manga Reader. Reading now respects chapter filters. Use “找中文” to find existing Chinese editions, preview a first chapter when numbering differs, or choose a valid starting page for a shorter edition. [Windows 0.5.9 user guide (Chinese)](docs/releases/v0.5.9-usage.md)
 
-**Android 0.5.7 adds a manga shelf.** Open More → Manga Reader for multi-source search, continuous scrolling, page comparisons and source switching. Chinese sources appear first. Use “找中文” on a foreign-language chapter to find existing Chinese translations. Import CBZ / ZIP files, take private notes and export backups through the Android file picker. [Android 0.5.7 release](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.7)
+**Android 0.5.10 includes the manga and file handling fixes from Windows 0.5.9.** Open More → Manga Reader to read the filtered chapter, find other Chinese editions, preview chapter one or choose a valid page in a shorter edition. Supports vertical scrolling, offline reading and CBZ / ZIP import. [Android 0.5.10 release](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.10)
 
 ## Features
 

@@ -68,6 +68,23 @@ pub(crate) fn checked_private_path(
     Ok(checked)
 }
 
+/// Downloads and imports share the same native-owned directory boundary.
+/// Recheck the declared spelling after creation so a newly inserted child
+/// alias cannot redirect a private write, even to another library folder.
+pub(crate) fn ensure_private_directory(
+    root: &Path,
+    raw: &str,
+    label: &str,
+) -> Result<PathBuf, String> {
+    let expected = checked_private_path(root, raw, label, true)?;
+    let physical = std::fs::canonicalize(root).map_err(|_| "下载目录不可用")?;
+    let created = crate::safe_fs::create_canonical_dir(&expected, Some(&physical))?;
+    if created != expected || checked_private_path(root, raw, label, false)? != expected {
+        return Err(format!("{label}位置已改变，请重试"));
+    }
+    Ok(created)
+}
+
 fn validated_share_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
     let checked = checked_private_path(root, raw, "导出文件", false)?;
     let root = std::fs::canonicalize(root).map_err(|_| "下载目录不可用")?;
@@ -185,6 +202,34 @@ mod tests {
         std::fs::write(&outside, "private").unwrap();
         assert!(validated_share_path(&files, outside.to_str().unwrap()).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn private_writes_reuse_physical_directories_and_refuse_redirected_children() {
+        let temp = temporary_root("write");
+        let profile = temp.join("actual");
+        let alias = temp.join("declared");
+        let physical = profile.join("files/Files");
+        std::fs::create_dir_all(&physical).unwrap();
+        directory_alias(&profile, &alias);
+        let root = alias.join("files/Files");
+        let create = |path: &Path| ensure_private_directory(&root, path.to_str().unwrap(), "目录");
+        let imported = create(&root.join("Library/Books/Imported")).unwrap();
+        assert_eq!(imported, std::fs::canonicalize(physical.join("Library/Books/Imported")).unwrap());
+        assert_eq!(create(&imported).unwrap(), imported);
+        let occupied = imported.join("existing");
+        std::fs::write(&occupied, b"original").unwrap();
+        assert!(create(&occupied).is_err());
+        assert_eq!(std::fs::read(occupied).unwrap(), b"original");
+        let link = physical.join("Library/link");
+        directory_alias(&physical.join("Library/Books/Imported"), &link);
+        assert!(create(&root.join("Library/link/child")).is_err());
+        assert!(!imported.join("child").exists());
+        assert!(create(&root.join(".http-tasks")).is_err());
+        remove_directory_alias(&link);
+        remove_directory_alias(&alias);
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[cfg(any(unix, windows))]

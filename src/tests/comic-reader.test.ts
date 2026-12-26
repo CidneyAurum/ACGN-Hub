@@ -104,6 +104,10 @@ describe("漫画筛选和连续阅读", () => {
   it.each([
     ["第01话", "第1話", true], ["第12话", "1", false], ["第101話", "01", false],
     ["第01卷", "1话", false], ["第01卷", "1", true], ["第1.5话", "1", false],
+    ["Vol.1 Ch.13.5 · Extra [en]", "5", false], ["Vol.4 Ch.50.5 · Special [en]", "0", false],
+    ["Vol.5 Ch.57.9 · Extra [en]", "5", false], ["Vol.1 Ch.13.5 · Extra [en]", "13.5", true],
+    ["第005話 番外", "第5话", true], ["第3卷 特典", "第03卷", true],
+    ["Oneshot [en] · Group 5", "5", false], ["Vol.1 Ch.13.5 · Extra [en]", "extra", true],
     ["Vol.2 Ch.10.5 · 海边 [zh]", "10.5", true], ["第十话 星光", "星光", true],
   ] as const)("filters %s by %s", (label, filter, expected) => {
     expect(matchesComicChapter(label, filter)).toBe(expected);
@@ -113,6 +117,7 @@ describe("漫画筛选和连续阅读", () => {
     const one = item("第01话", "a"), extra = item("番外", "b"), half = item("第1.5话", "c"), two = item("第02话", "d");
     expect(comicSequence([two, extra, half, one], one)).toEqual([one, half, two]);
     expect(comicSequence([one, extra, two], extra)).toEqual([extra]);
+    expect(uniqueChapter("Vol.1 Ch.13.5 · Extra [en]", [item("第13.5话", "match")])).toBeUndefined();
     expect(chapterKey("第02卷第10話")).toBe("chapter:10");
   });
 });
