@@ -2,9 +2,9 @@
 
 为喜欢的故事留一个位置。面向 Windows 与 Android 的动画、漫画、轻小说与 Galgame 收藏工作台，将作品发现、资源检索、下载整理和离线阅读放在一起。
 
-**[Windows x64 · 0.5.11](https://github.com/CidneyAurum/ACGN-Hub/releases/download/v0.5.11/ACGN-Hub-0.5.11-windows-x64-portable.zip)** · **[Android · 0.5.11](https://github.com/CidneyAurum/ACGN-Hub/releases/download/v0.5.11/ACGN-Hub-0.5.11-android-64bit.apk)** · [English](README.en.md)
+**[Windows x64 · 0.5.12](https://github.com/CidneyAurum/ACGN-Hub/releases/download/v0.5.12/ACGN-Hub-0.5.12-windows-x64-portable.zip)** · **[Android · 0.5.12](https://github.com/CidneyAurum/ACGN-Hub/releases/download/v0.5.12/ACGN-Hub-0.5.12-android-64bit.apk)** · [English](README.en.md)
 
-**0.5.11 重做了发现页和作品详情。** 首页新增暗夜紫主题、横幅推荐和继续观看。动画可按集数选播，漫画可切换分话与单行本，小说按格式和插图筛选卷册。点击顶栏太阳或月亮可切换明暗。[安装和升级指南](docs/releases/v0.5.11-usage.md)
+**0.5.12 修复动画返回路径和 Giri 查找线路的问题。** 首页点动画先看详情，选集后进入播放器。连续返回两次即可回到原列表。分赛段动画支持按总集号匹配片源，观看进度仍按本季记录。[安装和升级指南](docs/releases/v0.5.12-usage.md)
 
 ## 发现、收藏，再慢慢看
 
@@ -28,7 +28,7 @@
 
 ## 下载与首次启动
 
-下载 **Windows x64 便携 ZIP**，完整解压到可写目录后运行 `START-PORTABLE.cmd`。便携目录中的 EXE 也会通过 `ACGN-HUB-PORTABLE` 标记使用同一个 `Data`。升级前请退出旧版，备份 `Data` 并整体复制到新版目录。[Windows 0.5.11 下载](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.11)
+下载 **Windows x64 便携 ZIP**，完整解压到可写目录后运行 `START-PORTABLE.cmd`。便携目录中的 EXE 也会通过 `ACGN-HUB-PORTABLE` 标记使用同一个 `Data`。升级前请退出旧版，备份 `Data` 并整体复制到新版目录。[Windows 0.5.12 下载](https://github.com/CidneyAurum/ACGN-Hub/releases/tag/v0.5.12)
 
 需要 Microsoft Edge WebView2 Runtime；普通使用无需安装 Node.js、Rust 或独立 aria2。NSIS 安装包作为另一种分发方式提供。Windows 发布架构为 x64。
 
@@ -152,10 +152,11 @@ powershell -NoProfile -File .\src-tauri\scripts\build-android.ps1 -CompactDebug
 
 ## 验证与文档
 
-0.5.11 的验证覆盖 Windows x64、Android 15 x86_64 模拟器、界面回归和原生测试。完整记录和未覆盖范围见[验证记录](VERIFICATION.md)。
+0.5.12 的验证覆盖 Windows x64、Android 15 x86_64 模拟器、界面回归和原生测试。完整记录和未覆盖范围见[验证记录](VERIFICATION.md)。
 
 | 文档 | 内容 |
 | --- | --- |
+| [0.5.12 双端使用指南](docs/releases/v0.5.12-usage.md) | 动画返回路径、片源搜索、本季集号与总集号、升级 |
 | [0.5.11 双端使用指南](docs/releases/v0.5.11-usage.md) | 主题切换、动画选集、漫画筛选、小说卷册与升级 |
 | [0.5.9 Windows 使用指南](docs/releases/v0.5.9-usage.md) | 目录联接修复、按筛选阅读、预览首话和起始页校验 |
 | [0.5.8 Windows 使用指南](docs/releases/v0.5.8-usage.md) | 中文优先、查找中文版、换源、滚动阅读与便携升级 |

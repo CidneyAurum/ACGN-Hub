@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Media } from "@/domain/media";
-import { listAnimeFlowEpisode, searchAnimeFlow, type AnimeFlowEpisodeLink } from "@/infrastructure/video/animeflow-catalogue";
+import { GiriKeywordError, listAnimeFlowEpisode, searchAnimeFlow, type AnimeFlowEpisodeLink } from "@/infrastructure/video/animeflow-catalogue";
 import { lookupAutomaticAnimeLines } from "@/infrastructure/video/automatic-anime-lines";
 
 vi.mock(import("@/infrastructure/video/animeflow-catalogue"), async (importOriginal) => ({
@@ -71,6 +71,54 @@ describe("automatic anime lines", () => {
     search.mockResolvedValue([{ id: "11", title: candidate }]);
     await expect(lookupAutomaticAnimeLines(media(title, { aliases }), 2)).resolves.toEqual([]);
     expect(episodes).not.toHaveBeenCalled();
+  });
+
+  it("uses continuous numbers only when a full, unambiguous combined stage title matches", async () => {
+    const target = media("飙马野郎 JOJO的奇妙冒险 第二&第三赛段", {
+      originalTitle: "スティール・ボール・ラン ジョジョの奇妙な冒険 2nd & 3rd STAGE",
+      releaseYear: 2026, aliases: ["SBR", "A long alias ".repeat(6)],
+    });
+    const work = { id: "42", title: "JOJO的奇妙冒险 飙马野郎", year: 2026 };
+    search.mockImplementation(async (_provider, query) => query === "飙马野郎" ? [
+      { ...work, id: "13", title: "JOJO的奇妙冒险 飙马野郎 总集篇" }, work,
+    ] : []);
+    await expect(lookupAutomaticAnimeLines(target, { number: 1, seriesNumber: 2 })).resolves.toHaveLength(1);
+    await lookupAutomaticAnimeLines(target, { number: 11, seriesNumber: 12 });
+    expect(search.mock.calls.map(([, query]) => query)).toEqual([target.title, "飙马野郎"]);
+    expect(episodes.mock.calls.map(([, found, number]) => [found.id, number])).toEqual([["42", 2], ["42", 12]]);
+    await expect(lookupAutomaticAnimeLines(target, 1)).resolves.toEqual([]);
+    expect(episodes).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps local episode numbers for a separate stage or ordinary season catalogue", async () => {
+    for (const title of ["飞翔传说 第2、3阶段", "飞翔传说 第二季"]) {
+      const exact = { id: "43", title };
+      search.mockResolvedValue([{ id: "42", title: "飞翔传说" }, exact]);
+      await lookupAutomaticAnimeLines(media(title), { number: 1, seriesNumber: 13 });
+      expect(episodes).toHaveBeenLastCalledWith("girigiri", exact, 1, undefined);
+    }
+  });
+
+  it("rejects partial titles, acronyms, wrong years and ambiguous matches even with an absolute episode number", async () => {
+    const target = media("飞翔传说 星之轨迹 第二赛段", { releaseYear: 2026, aliases: ["星之轨迹", "ABC"] });
+    for (const rows of [
+      [{ id: "1", title: "星之轨迹" }, { id: "2", title: "ABC" }, { id: "3", title: "飞翔传说 星之轨迹", year: 2002 }],
+      [{ id: "1", title: "飞翔传说 星之轨迹" }, { id: "2", title: "星之轨迹 飞翔传说" }],
+    ]) {
+      search.mockResolvedValue(rows);
+      await expect(lookupAutomaticAnimeLines(target, { number: 1, seriesNumber: 13 })).resolves.toEqual([]);
+    }
+    expect(episodes).not.toHaveBeenCalled();
+  });
+
+  it("continues past a rejected keyword and never compares just a truncated search prefix", async () => {
+    const title = "很长的作品名称".repeat(10);
+    const target = media(title, { originalTitle: "另一种名称" });
+    search.mockRejectedValueOnce(new GiriKeywordError()).mockResolvedValueOnce([{ id: "1", title: target.originalTitle! }]);
+    await expect(lookupAutomaticAnimeLines(target, 1)).resolves.toHaveLength(1);
+    expect(search.mock.calls.map(([, query]) => query)).toEqual([title.slice(0, 50), "另一种名称"]);
+    search.mockResolvedValue([{ id: "1", title: title.slice(0, 50) }]);
+    await expect(lookupAutomaticAnimeLines(media(title), 1)).resolves.toEqual([]);
   });
 
   it("rejects multiple catalogue identities and conflicting authoritative seasons", async () => {

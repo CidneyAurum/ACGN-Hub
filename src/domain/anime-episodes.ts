@@ -3,6 +3,8 @@ import type { Media } from "./media";
 export interface AnimeEpisode {
   id: string;
   number: number;
+  /** Continuous numbering for catalogues that combine separately listed installments. */
+  seriesNumber?: number;
   title: string;
   airDate?: string;
 }

@@ -16,7 +16,6 @@ import { useSearchSessionStore } from "@/stores/search-session";
 import { readTracking, useTrackingStore } from "@/stores/tracking";
 import type { Media } from "@/domain/media";
 import { getMediaRating } from "@/domain/media-rating";
-import { animeSubjectId } from "@/domain/anime-episodes";
 import { getCurrentAnimeSeason, getAnimeSeasonLabel, listAnimeSeasons, type AnimeSeason } from "@/domain/anime-season";
 import { getSeasonDiscovery, type SeasonDiscoveryResult } from "@/infrastructure/metadata/season-discovery-provider";
 
@@ -78,7 +77,7 @@ const schedule = ref<HTMLElement>();
 const following = computed(() => library.items.flatMap((media) => {
   if (media.type !== "anime") return [];
   const progress = readTracking(media);
-  return progress.status === "watching" ? [{ media, progress, hasEpisodeDirectory: Boolean(animeSubjectId(media)) }] : [];
+  return progress.status === "watching" ? [{ media, progress }] : [];
 }).sort((a, b) => (b.progress.updatedAt ?? "").localeCompare(a.progress.updatedAt ?? "")).slice(0, 3));
 const savedByType = computed(() => library.items.filter((item) => item.type === mode.value));
 onMounted(() => {
@@ -187,7 +186,6 @@ function score(media: Media): string | undefined {
   return rating !== undefined && rating > 0 ? rating.toFixed(1) : undefined;
 }
 function mediaLocation(media: Media): string { return "/media/" + encodeURIComponent(media.id); }
-function watchLocation(media: Media): string { return "/watch/" + encodeURIComponent(media.id); }
 function showSchedule(): void {
   schedule.value?.focus({ preventScroll: true });
   schedule.value?.scrollIntoView({ block: "start" });
@@ -224,18 +222,18 @@ function remember(media: Media): void { session.remember([{ media, score: 100, r
           <RouterLink class="anime-text-action" to="/library?status=watching">查看全部 <AppIcon name="right" :size="15" /></RouterLink>
         </header>
         <div class="continue-row">
-          <article v-for="{ media, progress, hasEpisodeDirectory } in following" :key="media.id" class="continue-card">
-            <RouterLink class="continue-preview" :to="hasEpisodeDirectory ? watchLocation(media) : mediaLocation(media)"
-              :aria-label="(hasEpisodeDirectory ? '继续看 ' : '查看 ') + mediaTitles.displayTitle(media)" @click="remember(media)">
+          <article v-for="{ media, progress } in following" :key="media.id" class="continue-card">
+            <RouterLink class="continue-preview" :to="mediaLocation(media)"
+              :aria-label="'查看详情 ' + mediaTitles.displayTitle(media)" @click="remember(media)">
               <MediaPoster :src="media.coverUrl" alt="" />
               <span class="continue-preview-caption">
-                <span v-if="hasEpisodeDirectory" class="continue-play"><AppIcon name="play" :size="16" /></span>
+                <span class="continue-play"><AppIcon name="film" :size="16" /></span>
                 <span>已看 {{ progress.episode }}<template v-if="progress.total"> / {{ progress.total }}</template> 集</span>
               </span>
               <progress v-if="progress.total" :value="progress.episode" :max="progress.total" :aria-label="mediaTitles.displayTitle(media) + '观看进度'"></progress>
             </RouterLink>
             <div class="continue-card-detail">
-              <RouterLink :to="{ path: mediaLocation(media), hash: hasEpisodeDirectory ? '#subject-episodes' : '' }"
+              <RouterLink :to="mediaLocation(media)"
                 :title="mediaTitles.displayTitle(media)" @click="remember(media)">{{ mediaTitles.displayTitle(media) }}</RouterLink>
               <button type="button" class="continue-step" :aria-label="mediaTitles.displayTitle(media) + '进度加一集'"
                 title="进度加一集" @click="nextEpisode(media)"><AppIcon name="plus" :size="15" />1</button>

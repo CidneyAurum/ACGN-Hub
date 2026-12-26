@@ -68,8 +68,8 @@ describe("BangumiProvider", () => {
     );
     const provider = new BangumiProvider({ fetcher: request, minIntervalMs: 0 });
     const expected = [
-      { id: "501", number: 1, title: "Original title" },
-      { id: "502", number: 2, title: "新的一天", airDate: "2026-02-14" },
+      { id: "501", number: 1, seriesNumber: 13, title: "Original title" },
+      { id: "502", number: 2, seriesNumber: 14, title: "新的一天", airDate: "2026-02-14" },
       { id: "504", number: 3, title: "Original title" },
     ];
     await expect(provider.getAnimeEpisodes("bangumi:12345")).resolves.toEqual(expected);

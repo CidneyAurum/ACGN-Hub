@@ -8,6 +8,7 @@ const props = defineProps<{
   mediaId: string;
   title: string;
   episode?: number;
+  seriesNumber?: number;
   sources: readonly AnimeOnlineSource[];
   selected?: AnimeOnlineSource;
   busy?: boolean;
@@ -82,7 +83,7 @@ function toggleSection(next: Section): void {
   changeSection(section.value === next ? undefined : next);
 }
 
-function open(mode?: "address"): void {
+function open(mode?: "address" | "catalogue"): void {
   const element = dialog.value;
   if (!element) return;
   if (!element.open) {
@@ -191,7 +192,7 @@ defineExpose({ open, close });
       <details :open="section === 'catalogue'">
         <summary @click.prevent="toggleSection('catalogue')">手动找源</summary>
         <div v-if="section === 'catalogue'" class="more-content more-catalogue">
-          <AnimeFlowCatalogue :title="title" :episode="episode" :saving="disabled" @play="emit('save', $event)" />
+          <AnimeFlowCatalogue :title="title" :episode="episode" :series-number="seriesNumber" :saving="disabled" @play="emit('save', $event)" />
         </div>
       </details>
 

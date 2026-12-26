@@ -174,6 +174,22 @@ export const useAnimeOnlineStore = defineStore("anime-online", () => {
     });
   }
 
+  async function refreshSource(previous: AnimeOnlineSource, input: AnimeOnlineSourceInput): Promise<void> {
+    const { mediaId, episodeId } = previous;
+    requireScope(mediaId, episodeId);
+    const address = parseAnimeOnlineUrl(input.url, input.kind);
+    if (!address || address.kind === "embed" || !input.catalogueLine) return;
+    const line = input.catalogueLine;
+    await commit((current) => {
+      // A lookup can finish after another window changed, removed or confirmed the selection.
+      const selected = selectedSource(current, mediaId, episodeId);
+      if (!selected || selected.id !== previous.id || selected.url !== previous.url || selected.verifiedEpisode
+        || selected.catalogueLine?.providerId !== line.providerId || selected.catalogueLine.lineKey !== line.lineKey) return;
+      if (episodeSources(current, mediaId, episodeId).some((source) => source.url === address.url)) return;
+      Object.assign(selected, address);
+    });
+  }
+
   async function selectSource(mediaId: string, episodeId: string, id: string): Promise<void> {
     requireScope(mediaId, episodeId);
     await commit((current) => {
@@ -194,5 +210,5 @@ export const useAnimeOnlineStore = defineStore("anime-online", () => {
     });
   }
 
-  return { error, readable, refresh, sourcesFor, selectedFor, preferredLineFor, saveSource, selectSource, removeSource };
+  return { error, readable, refresh, sourcesFor, selectedFor, preferredLineFor, saveSource, refreshSource, selectSource, removeSource };
 });

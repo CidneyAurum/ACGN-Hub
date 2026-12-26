@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { giriLookupError } from "@/infrastructure/video/animeflow-catalogue";
 import { fetchBuiltinAnimeSource, isAnimeSourceTimeout } from "@/infrastructure/video/builtin-anime-transport";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -21,6 +22,13 @@ describe("built-in anime catalogue requests", () => {
     await expect(fetchBuiltinAnimeSource(provider, url)).rejects.toBe(failure);
     expect(request).toHaveBeenCalledExactlyOnceWith("builtin_anime_source_request", { provider, url, method: "GET", body: null });
     expect(isAnimeSourceTimeout(failure)).toBe(timedOut);
+  });
+
+  it("describes connectivity and provider failures without forwarding raw request details", () => {
+    expect(giriLookupError(timeout)).toBe("Giri 查询超时");
+    expect(giriLookupError(new Error("片源返回 HTTP 503。"))).toBe("Giri 暂时不可用（HTTP 503）");
+    expect(giriLookupError("[NETWORK_TLS] https://example.test/?token=private")).toBe("无法与 Giri 建立安全连接");
+    expect(giriLookupError("[NETWORK_DNS] failed")).toBe("无法解析 Giri 域名");
   });
 
   it("keeps caller cancellation distinct from a native timeout", async () => {

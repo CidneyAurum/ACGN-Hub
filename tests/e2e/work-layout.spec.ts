@@ -27,7 +27,10 @@ test("发现页共用分类、真实追番进度和可切换的封面主题", as
   await expect(page.locator(".continue-preview")).toContainText("已看 1");
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
-  await expect(page.locator(".spotlight-primary")).toHaveText("继续观看");
+  await expect(page.locator(".spotlight-primary")).toHaveText("查看详情");
+  await expect(page.locator(".spotlight-primary")).toHaveAttribute("href", /#\/media\/bangumi%3A12345/);
+  await expect(page.locator(".continue-preview")).toHaveAttribute("href", /#\/media\/bangumi%3A12345/);
+  await expect(page.locator(".discovery-page a[href*='/watch/']")).toHaveCount(0);
   await page.getByRole("button", { name: "放送表", exact: true }).click();
   await expect(page.locator("#anime-schedule-title")).toBeFocused();
   await checkWidth(page);

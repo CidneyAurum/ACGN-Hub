@@ -138,6 +138,24 @@ describe("per-episode online source choices", () => {
     expect(restored.selectedFor(mediaId, "12")?.catalogueLine).toEqual(fallback);
   });
 
+  it("refreshes the same automatic URL without losing its id or replacing a later manual choice", async () => {
+    const store = useAnimeOnlineStore();
+    const line = { providerId: "girigiri", lineKey: "work:33:chs" } as const;
+    const original = await store.saveSource(mediaId, "11", { url: hlsUrl, catalogueLine: line });
+    const renewed = { url: hlsUrl + "?renew=1", catalogueLine: line };
+    await store.refreshSource(original, renewed);
+    const current = store.selectedFor(mediaId, "11")!;
+    expect(current).toMatchObject({ id: original.id, url: renewed.url, verifiedEpisode: false });
+    await store.refreshSource(original, { ...renewed, url: hlsUrl + "?stale=1" });
+    expect(store.selectedFor(mediaId, "11")).toEqual(current);
+    const manual = await store.saveSource(mediaId, "11", { url: directUrl });
+    await store.refreshSource(current, { ...renewed, url: hlsUrl + "?renew=2" });
+    expect(store.selectedFor(mediaId, "11")).toEqual(manual);
+    const verified = await store.saveSource(mediaId, "11", { ...renewed, verifiedEpisode: true });
+    await store.refreshSource(verified, { ...renewed, url: hlsUrl + "?renew=3" });
+    expect(store.selectedFor(mediaId, "11")).toEqual(verified);
+  });
+
   it("retires marked Seven Color v1 records while preserving other choices and playback positions", async () => {
     const retired = { providerId: "7sefun", lineKey: "work:42:B" } as const;
     const giri = { providerId: "girigiri", lineKey: "work:33:chs" } as const;

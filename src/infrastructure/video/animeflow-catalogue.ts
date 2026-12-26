@@ -3,7 +3,7 @@ import { isBangumiNumericId, isEpisodeNumber } from "@/domain/anime-episodes";
 import { decodeNovelEntities } from "@/infrastructure/sources/novel-text";
 import { throwIfAborted } from "@/shared/abort-signals";
 import { parseAnimeOnlineUrl } from "./anime-online-sources";
-import { fetchBuiltinAnimeSource } from "./builtin-anime-transport";
+import { fetchBuiltinAnimeSource, isAnimeSourceTimeout } from "./builtin-anime-transport";
 
 export type AnimeFlowSourceId = "girigiri" | "age" | "xfdmnext";
 
@@ -11,6 +11,7 @@ export interface AnimeFlowWork {
   id: string;
   title: string;
   pageUrl?: string;
+  year?: number;
 }
 
 export interface AnimeFlowEpisodeLink {
@@ -87,8 +88,31 @@ function json(body: string): unknown {
   try { return JSON.parse(body); } catch { throw new Error("片源返回了无效的目录数据。"); }
 }
 
-function girigiriInfo(body: string): Record<string, unknown> {
+// Bound the search parameter only. Matching still compares the complete titles.
+export function giriSearchTerm(keyword: string): string {
+  return [...keyword.trim()].slice(0, 50).join("").trimEnd();
+}
+
+export class GiriKeywordError extends Error {
+  constructor() { super("Giri 不接受这个搜索词，请用较短的片名重试。"); }
+}
+
+export function giriLookupError(cause: unknown): string {
+  if (isAnimeSourceTimeout(cause)) return "Giri 查询超时";
+  if (cause instanceof GiriKeywordError) return cause.message;
+  const message = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "";
+  const status = /HTTP (\d{3})\b/u.exec(message)?.[1];
+  if (status) return "Giri 暂时不可用（HTTP " + status + "）";
+  if (message.includes("NETWORK_DNS")) return "无法解析 Giri 域名";
+  if (message.includes("NETWORK_TLS")) return "无法与 Giri 建立安全连接";
+  if (/NETWORK_|连接|Failed to fetch/iu.test(message)) return "无法连接 Giri，请检查网络";
+  if (/目录|响应|返回内容/u.test(message)) return "Giri 未返回有效目录";
+  return "Giri 查询失败，请稍后重试";
+}
+
+function girigiriInfo(body: string, search = false): Record<string, unknown> {
   const response = record(json(body));
+  if (search && String(response.code) === "1001") throw new GiriKeywordError();
   if (response.code !== 1 && response.code !== "1") throw new Error("girigiri 暂时无法返回目录。");
   return record(response.info);
 }
@@ -173,9 +197,14 @@ export async function searchAnimeFlow(sourceId: AnimeFlowSourceId, keyword: stri
   if (query.length > 160 || /[\x00-\x1f\x7f]/.test(query)) throw new Error("请输入有效的番剧名称。");
   switch (sourceId) {
     case "girigiri": {
-      const url = queryUrl(girigiriApi + "get_list", { vod_name: query, offset: "0", limit: "24" });
-      const info = girigiriInfo(await fetchBuiltinAnimeSource(sourceId, url, { signal }));
-      return records(info.rows).flatMap((row) => basicWork(row, "vod_id", "vod_name"));
+      const url = queryUrl(girigiriApi + "get_list", { vod_name: giriSearchTerm(query), offset: "0", limit: "24" });
+      const info = girigiriInfo(await fetchBuiltinAnimeSource(sourceId, url, { signal }), true);
+      return records(info.rows).flatMap((row) => {
+        const [work] = basicWork(row, "vod_id", "vod_name");
+        if (!work) return [];
+        const year = Number(row.vod_year);
+        return [Number.isInteger(year) && year >= 1900 && year <= 2999 ? { ...work, year } : work];
+      });
     }
     case "age": {
       const url = queryUrl(ageHomepage + "/search", { query });

@@ -204,7 +204,11 @@ export class BangumiProvider implements MetadataProvider {
           if (known && known.number !== number) throw new BangumiProviderError("invalid_response", "Bangumi 剧集编号不一致");
           const airDate = episode.airdate?.trim();
           const title = episode.name_cn?.trim() || episode.name?.trim() || "";
-          catalogue.set(id, { id, number, title, ...(airDate && /^\d{4}-\d{2}-\d{2}$/.test(airDate) ? { airDate } : {}) });
+          catalogue.set(id, {
+            id, number, title,
+            ...(isEpisodeNumber(episode.sort) && episode.sort > number ? { seriesNumber: episode.sort } : {}),
+            ...(airDate && /^\d{4}-\d{2}-\d{2}$/.test(airDate) ? { airDate } : {}),
+          });
         }
       } while (offset < total);
       const occurrences = new Map<number, number>();

@@ -354,6 +354,18 @@ function matchesExactSourceConfig(target: Media, config: SourceConfig, providerI
   return config.id === sourceConfigId && (typeof revision !== "string" || revision === sourceEndpointRevision(config)) &&
     (typeof sourceProviderId !== "string" || sourceProviderId === providerId);
 }
+const previousPage = computed(() => {
+  const back = router.options.history.state.back;
+  if (typeof back === "string" && back !== route.fullPath && !back.startsWith("/watch/")) return back;
+});
+const returnLabel = computed(() => {
+  const path = previousPage.value?.split(/[?#]/)[0];
+  if (!path || path === "/") return "返回发现";
+  if (path === "/library") return "返回我的收藏";
+  if (path === "/search") return "返回作品搜索";
+  if (path === "/resources") return "返回资源搜索";
+  return "返回上一页";
+});
 const searchReturnLocation = computed(() => {
   const current = media.value;
   if (!exactSource.value || !current) return "/search";
@@ -1482,9 +1494,10 @@ function isAbsoluteWindowsPath(value: string): boolean {
   <div ref="detailPage" class="subject-detail-page" :data-kind="media?.type" :style="coverColors" :class="{ 'anime-detail-page': watchPath }">
     <Teleport to="#subject-back">
       <nav class="subject-breadcrumb" aria-label="返回搜索">
-        <button v-if="!exactSource && router.options.history.state.back" type="button" aria-label="返回上一页" title="返回上一页" @click="router.back()">
+        <button v-if="!exactSource && previousPage" type="button" aria-label="返回上一页" :title="returnLabel" @click="router.back()">
           <AppIcon name="back" :size="22" />
         </button>
+        <RouterLink v-else-if="!exactSource && watchPath" to="/" replace aria-label="返回发现" title="返回发现"><AppIcon name="back" :size="22" /></RouterLink>
         <RouterLink v-else :to="searchReturnLocation" :aria-label="exactSource ? '← 返回资源搜索' : '← 返回作品搜索'"
           :title="exactSource ? '返回资源搜索' : '返回作品搜索'"><AppIcon name="back" :size="22" /></RouterLink>
       </nav>

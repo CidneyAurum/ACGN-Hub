@@ -5,14 +5,14 @@ import AnimeStreamPlayer from "@/components/AnimeStreamPlayer.vue";
 import AppIcon from "@/components/AppIcon.vue";
 import AnimeWatchMore from "@/components/AnimeWatchMore.vue";
 import { defaultEpisode, isScheduled, lastEpisodePrefix, lastPlayedEpisode, positionPrefix } from "@/shared/anime-resume";
-import { animeSubjectId, type AnimeEpisode } from "@/domain/anime-episodes";
+import type { AnimeEpisode } from "@/domain/anime-episodes";
 import { unassignedAnimeEpisode, type AnimeOnlineCatalogueLine, type AnimeOnlineSource, type AnimeOnlineSourceInput } from "@/domain/anime-online";
 import { reachesAnimeWatchThreshold } from "@/domain/anime-playback";
 import type { Media } from "@/domain/media";
 import { loadAnimeEpisodes } from "@/infrastructure/metadata/anime-episode-catalogue";
 import { BangumiProvider } from "@/infrastructure/metadata/bangumi-provider";
 import { lookupAutomaticAnimeLines, type AutomaticAnimeLine } from "@/infrastructure/video/automatic-anime-lines";
-import { isAnimeSourceTimeout } from "@/infrastructure/video/builtin-anime-transport";
+import { giriLookupError } from "@/infrastructure/video/animeflow-catalogue";
 import { useAnimeOnlineStore } from "@/stores/anime-online";
 import { useMediaLibraryStore } from "@/stores/media-library";
 import { useMediaTitlesStore } from "@/stores/media-titles";
@@ -62,9 +62,20 @@ const episodeQuery = ref("");
 const currentEpisode = computed(() => episodes.value.find((entry) => entry.id === episodeKey.value));
 const currentIndex = computed(() => episodes.value.findIndex((entry) => entry.id === episodeKey.value));
 const displayTitle = computed(() => work.value ? titles.displayTitle(work.value) : "在线观看");
-const detailLocation = computed(() => work.value
-  ? { path: "/media/" + encodeURIComponent(work.value.id), hash: animeSubjectId(work.value) ? "#subject-episodes" : "" }
-  : { path: "/" });
+// Treat the player as a child of this work. Pushing another detail entry
+// here used to make the next Back land in the player again.
+const detailLocation = computed(() => typeof route.params.id === "string" && route.params.id
+  ? "/media/" + encodeURIComponent(route.params.id) : "/");
+function leavePlayer(event: MouseEvent): void {
+  if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  const back = router.options.history.state.back;
+  if (typeof back === "string" && back.startsWith("/media/") && router.resolve(back).params.id === route.params.id) {
+    router.back();
+  } else {
+    void router.replace(detailLocation.value);
+  }
+}
 const currentSources = computed(() => work.value ? online.sourcesFor(work.value.id, episodeKey.value) : []);
 const selectedSource = computed(() => work.value ? online.selectedFor(work.value.id, episodeKey.value) : undefined);
 const hasPreview = computed(() => !!work.value && online.sourcesFor(work.value.id, unassignedAnimeEpisode).length > 0);
@@ -94,7 +105,7 @@ function watched(episode: AnimeEpisode): boolean {
 }
 
 function episodeLabel(episode: AnimeEpisode): string {
-  return "第 " + episode.number + " 集" + (episode.title ? " · " + episode.title : "");
+  return "第 " + episode.number + " 集" + (episode.seriesNumber ? " · 总第 " + episode.seriesNumber + " 集" : "") + (episode.title ? " · " + episode.title : "");
 }
 
 function episodeFromRoute(): AnimeEpisode | undefined {
@@ -246,17 +257,25 @@ async function findLines(): Promise<void> {
   lookupPending.value = true;
   let lines: AutomaticAnimeLine[];
   try {
-    lines = await lookupAutomaticAnimeLines(media, episode.number, search.controller.signal);
+    lines = await lookupAutomaticAnimeLines(media, episode, search.controller.signal);
   } catch (cause) {
-    if (currentLookup(search)) lookupFailureMessage.value = isAnimeSourceTimeout(cause) ? "Giri 查询超时" : "Giri 查询失败";
+    if (currentLookup(search)) lookupFailureMessage.value = giriLookupError(cause);
     return;
   } finally {
     if (currentLookup(search)) lookupPending.value = false;
   }
   if (!currentLookup(search)) return;
   automaticLines.value = lines;
-  if (selectedSource.value || sourceBusy.value) return;
-  const first = lines.find((line) => sameLine(preferred, line)) ?? lines[0];
+  if (sourceBusy.value) return;
+  const selected = selectedSource.value;
+  if (selected) {
+    const refreshed = lines.find((line) => sameLine(selected.catalogueLine, line));
+    if (refreshed && selected.url !== refreshed.url && !selected.verifiedEpisode) {
+      await changeSource(() => online.refreshSource(selected, lineInput(refreshed)), true);
+    }
+    return;
+  }
+  const first = lines.find((line) => sameLine(preferred, line)) ?? lines.find((line) => line.label === "简中") ?? lines[0];
   if (first) await changeSource((scope) => online.saveSource(scope.mediaId, scope.episodeId, lineInput(first), { ifEmpty: true }));
 }
 
@@ -278,7 +297,7 @@ function closeOnOutside(event: PointerEvent): void {
   if (lineOpen.value && event.target instanceof Node && !lineMenu.value?.contains(event.target)) closeLines();
 }
 
-function openMore(mode?: "address"): void {
+function openMore(mode?: "address" | "catalogue"): void {
   closeLines();
   actionError.value = "";
   moreOptions.value?.open(mode);
@@ -423,13 +442,14 @@ onBeforeUnmount(() => {
 <template>
   <section class="anime-watch">
     <header class="watch-header">
-      <RouterLink class="watch-back" :to="detailLocation" :aria-label="work ? '作品详情' : '返回发现'" :title="work ? '作品详情' : '返回发现'">
-        <AppIcon name="arrow" :size="19" />
-      </RouterLink>
+      <a class="watch-back" :href="router.resolve(detailLocation).href" aria-label="返回作品详情" title="返回作品详情" @click="leavePlayer">
+        <AppIcon name="back" :size="20" /><span>返回详情</span>
+      </a>
       <div class="watch-heading">
         <h1>{{ displayTitle }}</h1>
         <p v-if="work">{{ currentTitle }}</p>
       </div>
+      <RouterLink class="watch-home" to="/" replace aria-label="回到发现首页" title="回到发现首页"><AppIcon name="home" :size="19" /></RouterLink>
       <button v-if="currentEpisode" class="watch-button watch-status" type="button" :disabled="marking"
         :aria-pressed="alreadyWatched" :aria-label="alreadyWatched ? '已看' : '标为已看'" @click="writeWatched(!alreadyWatched)">
         <AppIcon name="check" :size="16" /> <span>{{ alreadyWatched ? '已看' : '标为已看' }}</span>
@@ -453,6 +473,7 @@ onBeforeUnmount(() => {
             <strong>{{ lookupFailureMessage || (currentEpisode && isScheduled(currentEpisode) ? '该集尚未放送' : currentEpisode ? '没有找到可播放线路' : '选择剧集即可播放') }}</strong>
             <div class="watch-actions">
               <button v-if="currentEpisode && !isScheduled(currentEpisode)" class="watch-button" type="button" @click="findLines">重新查找</button>
+              <button v-if="currentEpisode && !isScheduled(currentEpisode)" class="watch-button watch-search" type="button" @click="openMore('catalogue')">搜索片源</button>
               <button class="watch-button" type="button" @click="openMore('address')">添加地址</button>
             </div>
           </div>
@@ -498,6 +519,7 @@ onBeforeUnmount(() => {
             <p v-else-if="!lineChoices.length">当前没有可用线路。</p>
             <div class="watch-line-actions">
               <button v-if="currentEpisode && !isScheduled(currentEpisode)" type="button" :disabled="!!lookupPending" @click="findLines">重新查找</button>
+              <button v-if="currentEpisode" type="button" @click="openMore('catalogue')">搜索片源</button>
               <button type="button" @click="openMore()">更多线路选项</button>
             </div>
           </div>
@@ -530,7 +552,7 @@ onBeforeUnmount(() => {
         </div>
       </aside>
     </div>
-    <AnimeWatchMore v-if="work" ref="moreOptions" :media-id="work.id" :title="displayTitle" :episode="currentEpisode?.number"
+    <AnimeWatchMore v-if="work" ref="moreOptions" :media-id="work.id" :title="displayTitle" :episode="currentEpisode?.number" :series-number="currentEpisode?.seriesNumber"
       :sources="currentSources" :selected="selectedSource" :busy="sourceBusy" :readable="online.readable" :error="actionError || online.error"
       @save="saveFromMore" @remove="removeSource" />
   </section>
@@ -539,8 +561,10 @@ onBeforeUnmount(() => {
 <style scoped>
 .anime-watch { max-width: 1630px; min-width: 0; margin-inline: auto; color: var(--text); }
 .watch-header { display: flex; align-items: center; gap: 11px; margin: 0 0 13px; }
-.watch-back, .watch-more-button { display: grid; flex: none; place-items: center; width: 38px; height: 38px; border: 0; border-radius: 8px; background: transparent; color: var(--text-muted); }
-.watch-back svg { transform: rotate(180deg); }
+.watch-back, .watch-home, .watch-more-button { display: grid; flex: none; place-items: center; width: 38px; height: 38px; border: 0; border-radius: 8px; background: transparent; color: var(--text-muted); }
+.watch-back, .watch-home { text-decoration: none; color: var(--text); background: var(--surface-raised); }
+.watch-back { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding-inline: 13px; width: auto; font-size: 14px; }
+.watch-home:hover { color: var(--accent-deep); background: var(--surface-hover); }
 .watch-heading { min-width: 0; flex: 1; }
 .watch-heading h1 { margin: 0; color: var(--text-strong); font-size: clamp(20px, 2vw, 29px); line-height: 1.16; overflow-wrap: anywhere; }
 .watch-heading p { margin: 4px 0 0; color: var(--text-muted); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
@@ -590,13 +614,17 @@ onBeforeUnmount(() => {
 .watch-error { margin: 5px 0; color: var(--red); font-size: 13px; overflow-wrap: anywhere; }
 .watch-source-error { padding-inline: 6px; }
 .watch-stage-message { display: grid; justify-items: center; gap: 10px; }
+.watch-stage-message .watch-actions { justify-content: center; }
+.watch-actions .watch-search { color: var(--accent-deep); background: var(--accent-soft); }
 .watch-spinner { width: 24px; height: 24px; border: 2px solid var(--border-strong); border-top-color: var(--accent-strong); border-radius: 50%; animation: watch-spin .8s linear infinite; }
 @keyframes watch-spin { to { transform: rotate(360deg); } }
 .anime-watch :is(button, a, select, input):focus-visible { outline: 2px solid var(--accent-deep); outline-offset: 1px; }
 @media (max-width: 720px) {
   .watch-layout { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .watch-header { gap: 7px; margin-bottom: 9px; }
-  .watch-back, .watch-more-button { width: 44px; height: 44px; }
+  .watch-back, .watch-home, .watch-more-button { width: 44px; height: 44px; padding-inline: 0; }
+  .watch-back span { display: none; }
+  .watch-heading h1 { font-size: 17px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
   .watch-status { width: 44px; }
   .watch-status span { display: none; }
   .watch-heading p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }

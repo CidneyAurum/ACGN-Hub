@@ -6,7 +6,6 @@ import type { Media } from "@/domain/media";
 import { getMediaRating } from "@/domain/media-rating";
 import { useMediaTitlesStore } from "@/stores/media-titles";
 import { useSearchSessionStore } from "@/stores/search-session";
-import { useTrackingStore } from "@/stores/tracking";
 import CoverScene from "./CoverScene.vue";
 import AppIcon from "./AppIcon.vue";
 
@@ -20,7 +19,6 @@ const props = defineProps<{
 defineEmits<{ "toggle-save": [media: Media] }>();
 const titles = useMediaTitlesStore();
 const session = useSearchSessionStore();
-const tracking = useTrackingStore();
 const highlights = computed(() => props.items.slice(0, 5));
 const picked = ref(0);
 watch(() => highlights.value[0]?.id, () => { picked.value = 0; });
@@ -30,7 +28,6 @@ const details = computed(() => "/media/" + encodeURIComponent(featured.value.id)
 const watchable = computed(() => !!animeSubjectId(featured.value));
 const rating = computed(() => getMediaRating(featured.value));
 const saved = computed(() => props.isSaved(featured.value.id));
-const watching = computed(() => saved.value && tracking.get(featured.value).status === "watching");
 const saveLabel = computed(() => saved.value ? "取消收藏" : watchable.value ? "加入想看" : "加入收藏");
 const subtitle = computed(() => featured.value.description?.replace(/\s+/g, " ").trim()
   || (featured.value.originalTitle !== title.value ? featured.value.originalTitle : ""));
@@ -68,11 +65,8 @@ function finishSwipe(event: TouchEvent): void {
       <h2 id="anime-spotlight-title" aria-live="polite">{{ title }}</h2>
       <p v-if="subtitle" class="spotlight-description">{{ subtitle }}</p>
       <div class="spotlight-actions">
-        <RouterLink v-if="watchable" class="spotlight-primary" :to="'/watch/' + encodeURIComponent(featured.id)" @click="remember">
-          <AppIcon name="play" :size="18" />{{ watching ? '继续观看' : '在线观看' }}
-        </RouterLink>
-        <RouterLink v-else class="spotlight-primary" :to="details" @click="remember">
-          探索这部作品 <AppIcon name="arrow" :size="17" />
+        <RouterLink class="spotlight-primary" :to="details" @click="remember">
+          {{ watchable ? '查看详情' : '探索这部作品' }} <AppIcon name="arrow" :size="17" />
         </RouterLink>
         <button type="button" class="spotlight-wish" :disabled="saving.has(featured.id)" :aria-pressed="saved"
           :title="saveLabel" :aria-label="saveLabel + title" @click="$emit('toggle-save', featured)">
@@ -115,7 +109,7 @@ function finishSwipe(event: TouchEvent): void {
 }
 .spotlight-primary { padding: 0 23px; color: #211431; background: #c4a4ff; font-weight: 700; font-size: 15px; }
 .spotlight-primary:hover { background: #ddcaff; transform: translateY(-1px); }
-.spotlight-primary svg:first-child, .spotlight-wish[aria-pressed="true"] svg { fill: currentColor; }
+.spotlight-wish[aria-pressed="true"] svg { fill: currentColor; }
 .spotlight-wish { width: 44px; background: #100e2466; color: #fff; border: 1px solid #ffffff6b; backdrop-filter: blur(7px); }
 .spotlight-wish[aria-pressed="true"], .spotlight-wish:hover { color: #decbff; background: #30214dcc; }
 .spotlight-select { position: absolute; bottom: 1px; left: 50%; transform: translateX(-50%); display: flex; }

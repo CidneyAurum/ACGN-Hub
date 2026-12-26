@@ -50,7 +50,6 @@ button:disabled { cursor: default; opacity: .55; }
   color: #fff; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums;
 }
 .continue-play { display: grid; place-items: center; width: 25px; height: 25px; border-radius: 50%; background: #14121ca8; }
-.continue-play svg { fill: currentColor; }
 .continue-preview progress {
   display: block; position: absolute; left: 10px; bottom: 7px; border: none;
   width: calc(100% - 20px); height: 4px; appearance: none; border-radius: 10px; overflow: hidden;

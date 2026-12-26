@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  animeFlowSources, listAnimeFlowEpisode, searchAnimeFlow,
+  animeFlowSources, GiriKeywordError, listAnimeFlowEpisode, searchAnimeFlow,
 } from "@/infrastructure/video/animeflow-catalogue";
 import { fetchBuiltinAnimeSource } from "@/infrastructure/video/builtin-anime-transport";
 
@@ -30,6 +30,17 @@ describe("AnimeFlow built-in catalogue adapters", () => {
     expect(sourceId).toBe("girigiri");
     expect(Object.fromEntries(new URL(url).searchParams)).toEqual({ vod_name: "番剧 & 第2季", offset: "0", limit: "24" });
     expect(options?.signal).toBe(signal);
+  });
+
+  it("limits Giri searches to 50 Unicode characters without splitting a surrogate pair", async () => {
+    const keyword = "a".repeat(49) + "🌟 longer title";
+    fetchSource.mockResolvedValueOnce(JSON.stringify({ code: 1, info: { rows: [
+      { vod_id: 11, vod_name: keyword, vod_year: "2026" },
+    ] } }));
+    await expect(searchAnimeFlow("girigiri", keyword)).resolves.toEqual([{ id: "11", title: keyword, year: 2026 }]);
+    expect(new URL(fetchSource.mock.calls[0][1]).searchParams.get("vod_name")).toBe("a".repeat(49) + "🌟");
+    fetchSource.mockResolvedValueOnce(JSON.stringify({ code: 1001, msg: "参数错误" }));
+    await expect(searchAnimeFlow("girigiri", keyword)).rejects.toBeInstanceOf(GiriKeywordError);
   });
 
   it("uses the explicit girigiri episode label and keeps direct and HLS lines with their original URLs", async () => {

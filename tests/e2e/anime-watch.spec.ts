@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
-import { animeTitle, expect, publicVideoBvid, publicVideoTitle, publicVideoUrl, test } from "./fixtures";
+import { bangumiDetailsFixture } from "../../src/tests/fixtures/bangumi";
+import { animeTitle, expect, openHome, searchAnime, publicVideoBvid, publicVideoTitle, publicVideoUrl, test } from "./fixtures";
 
 const detailRoute = "/#/media/bangumi%3A12345";
 const watchRoute = "/#/watch/bangumi%3A12345";
@@ -75,6 +76,123 @@ function watchControls(page: Page) {
 function sectionToggle(page: Page, name: string) {
   return watchControls(page).more.locator("summary").filter({ hasText: new RegExp("^" + name + "(?:\\s|$)") });
 }
+
+test("home opens details first and two Back actions leave the player and then the work", async ({ page }) => {
+  await openHome(page);
+  const origin = page.url();
+  await page.locator(".spotlight-wish").click();
+  await expect(page.locator(".spotlight-wish")).toHaveAttribute("aria-pressed", "true");
+  await page.locator(".spotlight-primary").click();
+  await expect(page.locator(".subject-hero h1")).toHaveText(animeTitle);
+  await page.getByRole("button", { name: /标记下一集/ }).click();
+  await expect(page.locator(".subject-tracking")).toContainText("已看 1");
+  await page.locator(".subject-watch-link").click();
+  await expect(watchControls(page).episode(2)).toHaveAttribute("aria-current", "true");
+  await page.getByRole("button", { name: "下一集", exact: true }).click();
+  await expect(page).toHaveURL(/episode=8003$/);
+  await page.getByRole("link", { name: "返回作品详情" }).click();
+  await expect(page).toHaveURL(/#\/media\/bangumi%3A12345$/);
+  await expect(page.locator(".subject-breadcrumb button")).toHaveAttribute("title", "返回发现");
+  await page.locator(".subject-breadcrumb button").click();
+  await expect(page).toHaveURL(origin);
+  await page.locator(".continue-preview").click();
+  await expect(page).toHaveURL(/#\/media\/bangumi%3A12345$/);
+  await page.locator(".episode-tile").first().click();
+  await expect(page).toHaveURL(/episode=8001$/);
+  await page.locator(".watch-back").click();
+  await page.locator(".subject-breadcrumb button").click();
+  await expect(page).toHaveURL(origin);
+});
+
+test("leaving playback preserves the search query on mobile", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  await searchAnime(page);
+  const search = page.url();
+  await page.locator(".poster-results-grid").getByRole("link", { name: "查看" + animeTitle, exact: true }).click();
+  await page.locator(".subject-watch-link").click();
+  await page.locator(".watch-back").click();
+  await page.locator(".subject-breadcrumb button").click();
+  await expect(page).toHaveURL(search);
+  await expect(page.locator(".poster-results-grid")).toContainText(animeTitle);
+});
+
+test("direct watch opens the parent once even after changing episodes", async ({ page }) => {
+  await page.goto(watchRoute);
+  await watchControls(page).episode(2).click();
+  await expect(page).toHaveURL(/episode=8002$/);
+  await page.locator(".watch-back").click();
+  await expect(page).toHaveURL(/#\/media\/bangumi%3A12345$/);
+  await page.getByRole("link", { name: "返回发现", exact: true }).click();
+  await expect(page.locator(".discovery-page")).toBeVisible();
+});
+
+test("a combined stage uses Giri 02 and 12 for local episodes 1 and 11 without changing progress ids", async ({ page }) => {
+  const requested = await mockDirectStreams(page);
+  const title = "飙马野郎 JOJO的奇妙冒险 第二&第三赛段";
+  await page.route("https://api.bgm.tv/v0/subjects/639938", (route) => route.fulfill({ json: {
+    ...bangumiDetailsFixture, id: 639938, name_cn: title, date: "2026-09-25", eps: 11,
+    name: "スティール・ボール・ラン ジョジョの奇妙な冒険 2nd & 3rd STAGE",
+    infobox: [{ key: "别名", value: [{ v: "JoJo's Bizarre Adventure Part 7: Steel Ball Run 2nd-3rd STAGE" }, { v: "SBR" }] }],
+  } }));
+  const data = Array.from({ length: 11 }, (_, i) => ({
+    id: 8801 + i, type: 0, subject_id: 639938, ep: i + 1, sort: i + 2,
+    name: "旅途 " + (i + 1), name_cn: "旅途 " + (i + 1), airdate: "2024-01-01",
+  }));
+  await page.route("https://api.bgm.tv/v0/episodes?**", (route) => route.fulfill({ json: { data, total: 11, limit: 100, offset: 0 } }));
+  const queries: string[] = [];
+  await page.route(girigiriSearchUrl, (route) => {
+    const query = new URL(route.request().url()).searchParams.get("vod_name")!;
+    queries.push(query);
+    const rows = query === "飙马野郎" ? [{ vod_id: 42, vod_name: "JOJO的奇妙冒险 飙马野郎", vod_year: "2026" }] : [];
+    return route.fulfill({ json: { code: 1, info: { rows } } });
+  });
+  await page.route(girigiriDetailUrl, (route) => route.fulfill({ json: { code: 1, info: {
+    vod_id: 42, vod_play_from: "cht$$$chs",
+    vod_play_url: "02$" + alternativeStream + "$$$先行01$" + alternativeStream + "#02$" + primaryStream
+      + "#11$" + nextAlternativeStream + "#12$" + nextPrimaryStream,
+  } } }));
+  await page.goto("/#/media/bangumi%3A639938");
+  await page.locator(".episode-tile").first().click();
+  const { video, lineTrigger, more, moreTrigger } = watchControls(page);
+  await expect(video).toHaveAttribute("src", primaryStream);
+  await expect(video).toHaveJSProperty("videoWidth", 96);
+  await expect(lineTrigger).toContainText("简中");
+  await expect(page.locator(".watch-heading")).toContainText("第 1 集 · 总第 2 集");
+  await expect(page).toHaveURL(/episode=8801$/);
+  await page.locator(".watch-episode").last().click();
+  await expect(video).toHaveAttribute("src", nextPrimaryStream);
+  await expect(video).toHaveJSProperty("videoWidth", 96);
+  await expect(page).toHaveURL(/episode=8811$/);
+  expect([...requested]).toEqual([primaryStream, nextPrimaryStream]);
+  expect(queries).toEqual([title, "飙马野郎"]);
+  await moreTrigger.click();
+  await sectionToggle(page, "手动找源").click();
+  await expect(more.getByRole("searchbox")).toHaveValue("飙马野郎");
+  await expect(more.getByRole("spinbutton")).toHaveValue("12");
+  await more.getByRole("button", { name: "本季 11" }).click();
+  await expect(more.getByRole("spinbutton")).toHaveValue("11");
+});
+
+test("Giri failure offers a direct manual search and discards stale results after an edit", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.route(girigiriSearchUrl, (r) => r.fulfill({ json: { code: 1001, msg: "参数错误" } }));
+  await page.goto(watchRoute);
+  const { player, more } = watchControls(page);
+  await expect(player).toContainText("Giri 不接受这个搜索词");
+  await player.getByRole("button", { name: "搜索片源" }).click();
+  await mockGirigiriMainLine(page, [primaryStream, alternativeStream]);
+  await more.getByRole("button", { name: "搜索作品", exact: true }).click();
+  const choice = more.getByRole("button", { name: animeTitle, exact: true });
+  await choice.click();
+  await expect(more.getByRole("list", { name: "第 1 集的内置线路" })).toBeVisible();
+  await more.getByRole("spinbutton").fill("2");
+  await expect(more.getByRole("list", { name: "第 1 集的内置线路" })).toHaveCount(0);
+  await choice.click();
+  await expect(more.getByRole("list", { name: "第 2 集的内置线路" })).toBeVisible();
+  await more.getByRole("searchbox").fill("修改名称");
+  await expect(choice).toHaveCount(0);
+  await expect(more.getByRole("list", { name: "第 2 集的内置线路" })).toHaveCount(0);
+});
 
 test("plays HTTPS video in app and restores the episode and chosen line on a narrow screen", async ({ page }) => {
   const requests = await mockDirectStreams(page);

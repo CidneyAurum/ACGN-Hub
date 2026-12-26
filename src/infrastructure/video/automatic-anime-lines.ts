@@ -1,9 +1,9 @@
-import { isEpisodeNumber } from "@/domain/anime-episodes";
+import { isEpisodeNumber, type AnimeEpisode } from "@/domain/anime-episodes";
 import { foldUnambiguousHanTitle } from "@/domain/han-title-variants";
 import type { Media } from "@/domain/media";
 import { MemoryCache } from "@/infrastructure/metadata/memory-cache";
 import { throwIfAborted } from "@/shared/abort-signals";
-import { listAnimeFlowEpisode, searchAnimeFlow, type AnimeFlowWork } from "./animeflow-catalogue";
+import { GiriKeywordError, giriSearchTerm, listAnimeFlowEpisode, searchAnimeFlow, type AnimeFlowWork } from "./animeflow-catalogue";
 import { parseAnimeOnlineUrl } from "./anime-online-sources";
 
 const providerId = "girigiri";
@@ -37,6 +37,7 @@ const partMarker = /第\s*([0-9一二两兩三四五六七八九十]{1,3})\s*(?:
 const numberedTitleEnding = /(?:[ .:_-]+(0?[2-9]|[1-9]\d|ii|iii|iv|v|vi|vii|viii|ix|x)|(?<=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])([2-9]))$/iu;
 const compilationTitle = /[总總総]集[篇編编]?|合集|合輯|[导導]演剪[辑輯](?:版)?|\b(?:recap|compilation|director'?s cut)\b/iu;
 const arcTitle = /(?:[篇編章]|편|\b(?:arc|chapter|saga))["'」』)\]]*$/iu;
+const stageSuffix = /\s*(?:第\s*[0-9一二两兩三四五六七八九十]{1,3}(?:\s*[&、和至-]\s*第?\s*[0-9一二两兩三四五六七八九十]{1,3})*\s*(?:[赛賽]段|[阶階]段)|\b\d{1,2}(?:st|nd|rd|th)(?:\s*[&-]\s*\d{1,2}(?:st|nd|rd|th))*\s+stage)$/iu;
 const tokens = /\u001f(?:s(?:\d+|final)|p\d+)\u001f/gu;
 
 function ordinal(value: string): number | undefined {
@@ -99,6 +100,10 @@ function matchingTitles(media: Media): TitleIdentity[] {
   const part = [...parts][0];
   const compilation = primary.some((title) => title.compilation);
   // A broad alias on a named arc or a title with its own subtitle can point to the first season.
+  // A stage-less alias (especially an acronym) is not a separate season match.
+  if (primary.some(({ query }) => stageSuffix.test(query))) {
+    return primary.filter(({ query }) => stageSuffix.test(query));
+  }
   const namedArc = primary.some(({ query }) => arcTitle.test(query));
   const aliases = namedArc ? [] : media.aliases.flatMap((title) => {
     const alias = identifyTitle(title);
@@ -108,33 +113,82 @@ function matchingTitles(media: Media): TitleIdentity[] {
   return [...primary, ...aliases].filter((title) => title.season === season && title.part === part && title.compilation === compilation);
 }
 
-async function matchingWork(media: Media, signal?: AbortSignal): Promise<AnimeFlowWork | undefined> {
+interface CatalogueMatch {
+  work: AnimeFlowWork;
+  combined: boolean;
+}
+
+// Some directories use a single entry for numbered stages and put the franchise
+// before the subtitle. A short query can find it, but only the full name can match.
+function combinedTitles(identities: TitleIdentity[]): TitleIdentity[] {
+  return identities.flatMap(({ query }) => {
+    if (!stageSuffix.test(query)) return [];
+    const base = query.replace(stageSuffix, "").trim();
+    const words = base.split(" ");
+    const names = [base];
+    if (words.length === 2 && words.every((word) => word.length >= 3)) names.push(words[1] + " " + words[0]);
+    return names.flatMap((name) => identifyTitle(name) ?? []);
+  });
+}
+
+export function giriStageKeyword(title: string): string | undefined {
+  const query = title.normalize("NFKC").trim();
+  if (!stageSuffix.test(query)) return;
+  const base = query.replace(stageSuffix, "").trim();
+  const first = base.split(" ")[0];
+  return giriSearchTerm(first.length >= 3 ? first : base || query);
+}
+
+async function matchingWork(media: Media, allowCombined: boolean, signal?: AbortSignal): Promise<CatalogueMatch | undefined> {
   const identities = matchingTitles(media);
   if (!identities.length) return;
+  const combined = allowCombined ? combinedTitles(identities) : [];
   const keys = new Set(identities.map(({ key }) => key));
-  const cacheKey = JSON.stringify([media.id, [...keys].sort()]);
-  const cached = catalogues.get<AnimeFlowWork>(cacheKey);
+  const combinedKeys = new Set(combined.map(({ key }) => key));
+  const cacheKey = JSON.stringify([media.id, media.releaseYear, [...keys].sort(), [...combinedKeys].sort()]);
+  const cached = catalogues.get<CatalogueMatch>(cacheKey);
   if (cached) return cached;
 
   const knownNames = [...new Set(identities.map(({ query }) => query))];
   const queries = [...new Set([
-    ...knownNames.slice(0, 3),
+    knownNames[0],
+    ...(combined.length ? [giriStageKeyword(knownNames[0]) ?? knownNames[0]] : []),
+    ...knownNames.slice(1, 3),
+    ...combined.map(({ query }) => query),
     ...identities.flatMap(({ query, base }) => [query, compactCjk(query), base]),
-  ])].slice(0, maxQueries);
+  ].map(giriSearchTerm))].slice(0, maxQueries);
+  let rejected: GiriKeywordError | undefined;
   for (const query of queries) {
-    const works = await searchAnimeFlow(providerId, query, signal);
+    let works: AnimeFlowWork[];
+    try {
+      works = await searchAnimeFlow(providerId, query, signal);
+    } catch (cause) {
+      throwIfAborted(signal);
+      if (!(cause instanceof GiriKeywordError)) throw cause;
+      rejected = cause;
+      continue;
+    }
     throwIfAborted(signal);
-    const matching = new Map(works.flatMap((work) => {
+    const exact = new Map<string, AnimeFlowWork>();
+    const merged = new Map<string, AnimeFlowWork>();
+    for (const work of works) {
       const title = identifyTitle(work.title);
-      return title && keys.has(title.key) ? [[work.id, work] as const] : [];
-    }));
+      if (!title) continue;
+      if (keys.has(title.key)) exact.set(work.id, work);
+      else if (combinedKeys.has(title.key) && (!work.year || !media.releaseYear || work.year === media.releaseYear)) {
+        merged.set(work.id, work);
+      }
+    }
+    const matching = exact.size ? exact : merged;
     if (matching.size > 1) return;
     const work = matching.values().next().value;
     if (work) {
-      catalogues.set(cacheKey, work, catalogueTtl);
-      return work;
+      const match = { work, combined: !exact.size };
+      catalogues.set(cacheKey, match, catalogueTtl);
+      return match;
     }
   }
+  if (rejected) throw rejected;
 }
 
 function lineLabel(name: string): string {
@@ -148,12 +202,15 @@ function lineLabel(name: string): string {
 }
 
 export async function lookupAutomaticAnimeLines(
-  media: Media, episodeNumber: number, signal?: AbortSignal,
+  media: Media, episode: number | Pick<AnimeEpisode, "number" | "seriesNumber">, signal?: AbortSignal,
 ): Promise<AutomaticAnimeLine[]> {
   throwIfAborted(signal);
-  if (media.type !== "anime" || !isEpisodeNumber(episodeNumber)) return [];
-  const work = await matchingWork(media, signal);
-  if (!work) return [];
+  const { number, seriesNumber } = typeof episode === "number" ? { number: episode } : episode;
+  if (media.type !== "anime" || !isEpisodeNumber(number)) return [];
+  const match = await matchingWork(media, isEpisodeNumber(seriesNumber) && seriesNumber > number, signal);
+  if (!match) return [];
+  const { work } = match;
+  const episodeNumber = match.combined && seriesNumber ? seriesNumber : number;
   throwIfAborted(signal);
   const links = (await listAnimeFlowEpisode(providerId, work, episodeNumber, signal)).slice(0, maxLines)
     .map((entry) => {
